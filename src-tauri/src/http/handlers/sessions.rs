@@ -469,6 +469,12 @@ pub async fn create_session(
     let (status, Json(mut response)) = match mode.as_str() {
         "hive" => {
             let prefs_snapshot = state.session_controller.read().snapshot_model_preferences();
+            #[cfg(test)]
+            crate::session::SessionController::test_sync_hook(
+                &req.project_path,
+                "http-preferences-captured",
+                None,
+            );
             let queen_model = req
                 .default_model
                 .clone()
@@ -478,6 +484,16 @@ pub async fn create_session(
 
             let principal_cli_overridden = req.principal_cli.is_some();
             let uses_snapshot_principal = !principal_cli_overridden && !has_shared_agent_override;
+            let worker_count = req.worker_count.unwrap_or(1);
+            if req.workers.is_none()
+                && worker_count > 0
+                && uses_snapshot_principal
+                && req.principal_model.is_some()
+            {
+                return Err(ApiError::bad_request(
+                    "principal_cli is required when principal_model overrides the generated Hive workers",
+                ));
+            }
             let principal_cli = req.principal_cli.unwrap_or_else(|| {
                 if has_shared_agent_override {
                     default_cli.clone()
@@ -505,7 +521,6 @@ pub async fn create_session(
                 }
             });
 
-            let worker_count = req.worker_count.unwrap_or(1);
             let worker_config = AgentConfig {
                 cli: principal_cli,
                 model: principal_model,
@@ -573,21 +588,20 @@ pub async fn create_session(
                 work_graph_parameters: req.work_graph_parameters,
             };
 
-            let output = dispatch_session_action(
-                &state,
-                "session.launch_hive_v2",
-                serde_json::to_value(config).map_err(|e| {
-                    ApiError::internal(format!("Failed to serialize launch config: {}", e))
-                })?,
-            )
-            .await?;
+            let mut ctx = ActionContext::new(Caller::Http, Arc::clone(&state));
+            ctx.hive_launch_preferences = Some(prefs_snapshot);
+            let output = state
+                .registry()
+                .dispatch(
+                    "session.launch_hive_v2",
+                    &ctx,
+                    serde_json::to_value(config).map_err(|e| {
+                        ApiError::internal(format!("Failed to serialize launch config: {}", e))
+                    })?,
+                )
+                .await?;
 
             let launch_response = launch_response_from_action_output(&output, "Session created")?;
-            state
-                .session_controller
-                .read()
-                .set_session_model_preferences_snapshot(&launch_response.session_id, prefs_snapshot);
-
             Ok((StatusCode::CREATED, Json(launch_response)))
         }
         "fusion" => {
@@ -852,20 +866,15 @@ pub async fn list_sessions(
 fn session_model_preferences_snapshot(
     state: &AppState,
     session_id: &str,
-) -> ModelPreferencesSnapshot {
-    let from_controller = state
+) -> Result<ModelPreferencesSnapshot, ApiError> {
+    let snapshot = state
         .session_controller
         .read()
-        .get_session_model_preferences_snapshot(session_id);
-    from_controller
-        .or_else(|| {
-            state
-                .storage
-                .load_model_preferences_snapshot(session_id)
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_else(|| builtin_model_preferences_snapshot(None, None, None))
+        .get_session_model_preferences_snapshot(session_id)
+        .map_err(|_| {
+            ApiError::internal(crate::session::SessionController::FROZEN_MODEL_PREFERENCES_UNAVAILABLE)
+        })?;
+    Ok(snapshot.unwrap_or_else(|| builtin_model_preferences_snapshot(None, None, None)))
 }
 
 /// GET /api/model-preferences - Live preview or session-scoped frozen snapshot (#475).
@@ -898,7 +907,7 @@ pub async fn get_model_preferences(
         )));
     }
 
-    Ok(Json(session_model_preferences_snapshot(&state, session_id)))
+    Ok(Json(session_model_preferences_snapshot(&state, session_id)?))
 }
 
 /// GET /api/sessions/{id} - Get session details
@@ -910,7 +919,7 @@ pub async fn get_session(
         dispatch_session_action(&state, "session.get_info", serde_json::json!({ "id": id }))
             .await?;
     let info: SessionInfo = decode_action_output("session.get_info", output)?;
-    let model_preferences_snapshot = session_model_preferences_snapshot(&state, &id);
+    let model_preferences_snapshot = session_model_preferences_snapshot(&state, &id)?;
     Ok(Json(SessionDetailResponse {
         info,
         model_preferences_snapshot,
@@ -1802,6 +1811,193 @@ mod model_preferences_http_tests {
         project
     }
 
+    fn create_hive_request(body: Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/sessions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_round_one_generated_model_override_requires_principal_cli() {
+        let project = init_git_project();
+        let storage_root = tempfile::tempdir().unwrap();
+        let pref_path = storage_root.path().join("test-preferences.json");
+        std::fs::write(&pref_path, FIXTURE_PREFERENCES_JSON).unwrap();
+        let (app, controller, _) =
+            crate::http::tests::setup_test_app_with_controller_at(storage_root.path().to_path_buf())
+                .await;
+        controller.read().set_model_preferences_path_override(Some(pref_path));
+        let mut body = serde_json::json!({
+            "project_path": project.path(), "mode": "hive", "principal_model": "gpt-6.2-sol",
+            "worker_count": 1, "with_evaluator": false, "smoke_test": true,
+        });
+        let response = app.clone().oneshot(create_hive_request(body.clone())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("principal_cli"));
+        assert!(controller.read().list_sessions().is_empty());
+
+        body["principal_cli"] = serde_json::json!("codex");
+        let response = app.oneshot(create_hive_request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let sessions = controller.read().list_sessions();
+        assert_eq!(sessions[0].default_principal_cli.as_deref(), Some("codex"));
+        assert_eq!(sessions[0].default_principal_model.as_deref(), Some("gpt-6.2-sol"));
+    }
+
+    #[tokio::test]
+    async fn review_round_one_capture_is_shared_by_live_and_planning_launches() {
+        for planning in [false, true] {
+            let project = init_git_project();
+            let storage_root = tempfile::tempdir().unwrap();
+            let pref_path = storage_root.path().join("test-preferences.json");
+            std::fs::write(&pref_path, FIXTURE_PREFERENCES_JSON).unwrap();
+            let (app, controller, storage) = crate::http::tests::setup_test_app_with_controller_at(
+                storage_root.path().to_path_buf(),
+            ).await;
+            controller.read().set_model_preferences_path_override(Some(pref_path.clone()));
+            let expected = controller.read().resolve_live_model_preferences();
+            let changed = FIXTURE_PREFERENCES_JSON.replace("gemini-4-neon-high", "gemini-4-argon-high");
+            let project_path = project.path().to_str().unwrap();
+            crate::session::SessionController::test_sync_hook(
+                project_path, "http-preferences-captured",
+                Some(Box::new(move || std::fs::write(pref_path, changed).unwrap())),
+            );
+            let response = app.clone().oneshot(create_hive_request(serde_json::json!({
+                "project_path": project_path, "mode": "hive", "with_planning": planning,
+                "worker_count": 1, "with_evaluator": false, "smoke_test": true,
+            }))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let created: Value = serde_json::from_slice(&bytes).unwrap();
+            let id = created["session_id"].as_str().unwrap();
+            let session = controller.read().get_session(id).unwrap();
+            assert_eq!(session.default_principal_model.as_deref(), Some("gemini-4-neon-high"));
+            assert_eq!(controller.read().get_session_principal_slots(id)[0].model.as_deref(), Some("gemini-4-neon-high"));
+            let saved = storage.load_model_preferences_snapshot(id).unwrap().unwrap();
+            assert_eq!(saved.source.content_sha256, expected.source.content_sha256);
+            let session_dir = project.path().join(".hive-manager").join(id);
+            if planning {
+                std::fs::write(session_dir.join("plan.md"), "# Plan\n").unwrap();
+                controller.read().continue_after_planning(id).unwrap();
+            }
+            for file in ["prompts/queen-prompt.md", "tools/spawn-worker.md"] {
+                let docs = std::fs::read_to_string(session_dir.join(file))
+                    .unwrap_or_else(|error| panic!("{file}: {error}"));
+                assert!(docs.contains("gemini-4-neon-high"), "{file}");
+                assert!(!docs.contains("gemini-4-argon-high"), "{file}");
+            }
+            let expected = serde_json::to_value(saved).unwrap();
+            for uri in [format!("/api/sessions/{id}"), format!("/api/model-preferences?session_id={id}")] {
+                let response = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json.get("model_preferences_snapshot").unwrap_or(&json), &expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_round_one_slot_backfill_failure_keeps_planning_session_intact() {
+        let project = init_git_project();
+        let storage_root = tempfile::tempdir().unwrap();
+        let pref_path = storage_root.path().join("test-preferences.json");
+        std::fs::write(&pref_path, FIXTURE_PREFERENCES_JSON).unwrap();
+        let (app, controller, storage) = crate::http::tests::setup_test_app_with_controller_at(
+            storage_root.path().to_path_buf(),
+        ).await;
+        controller.read().set_model_preferences_path_override(Some(pref_path));
+        let response = app.oneshot(create_hive_request(serde_json::json!({
+            "project_path": project.path(), "mode": "hive", "with_planning": true,
+            "with_evaluator": false, "smoke_test": true,
+            "workers": [
+                {"cli": "antigravity", "model": "gemini-4-neon-high"},
+                {"cli": "codex", "model": "gpt-6.2-sol", "flags": ["-c", "model_reasoning_effort=\"high\""]},
+            ],
+        }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let session = controller.read().list_sessions().pop().unwrap();
+        let id = &session.id;
+        std::fs::write(project.path().join(".hive-manager").join(id).join("plan.md"), "# Plan\n").unwrap();
+        let slots_path = storage.session_dir(id).join("principal-slots.json");
+        std::fs::remove_file(&slots_path).unwrap();
+        std::fs::create_dir(&slots_path).unwrap();
+        let (_, cold, _) = crate::http::tests::setup_test_app_with_controller_at(
+            storage_root.path().to_path_buf(),
+        ).await;
+        cold.read().insert_test_session(session.clone());
+
+        let err = cold.read().continue_after_planning(id).unwrap_err();
+        assert!(err.contains("principal slots"), "{err}");
+        let after = cold.read().get_session(id).unwrap();
+        assert_eq!(after.state, session.state);
+        assert_eq!(after.agents.iter().map(|agent| &agent.id).collect::<Vec<_>>(),
+            session.agents.iter().map(|agent| &agent.id).collect::<Vec<_>>());
+        assert!(cold.read().get_session_principal_slots(id).is_empty());
+
+        std::fs::remove_dir(slots_path).unwrap();
+        cold.read().continue_after_planning(id).unwrap();
+        let (_, restored, _) = crate::http::tests::setup_test_app_with_controller_at(
+            storage_root.path().to_path_buf(),
+        ).await;
+        let slots = restored.read().get_session_principal_slots(id);
+        assert_eq!(slots[1].cli, "codex");
+        assert_eq!(slots[1].model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(slots[1].flags, ["-c", "model_reasoning_effort=\"high\""]);
+    }
+
+    #[tokio::test]
+    async fn review_round_one_peer_writers_preserve_frozen_tool_docs() {
+        let project = init_git_project();
+        let storage_root = tempfile::tempdir().unwrap();
+        let pref_path = storage_root.path().join("test-preferences.json");
+        std::fs::write(&pref_path, FIXTURE_PREFERENCES_JSON).unwrap();
+        let (app, controller, storage) = crate::http::tests::setup_test_app_with_controller_at(
+            storage_root.path().to_path_buf(),
+        ).await;
+        controller.read().set_model_preferences_path_override(Some(pref_path));
+        let response = app.oneshot(create_hive_request(serde_json::json!({
+            "project_path": project.path(), "mode": "hive", "with_evaluator": false,
+            "worker_count": 1, "smoke_test": true,
+        }))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let session = controller.read().list_sessions().pop().unwrap();
+        let id = &session.id;
+        let path = project.path().join(".hive-manager").join(id).join("tools/spawn-worker.md");
+        let expected = std::fs::read_to_string(&path).unwrap();
+        assert!(expected.contains("gemini-4-neon-high") && expected.contains("gemini-pro-orchestrator"));
+        let controller = controller.read();
+        controller.launch_evaluator(id, AgentConfig::default(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        controller.launch_prince(id, AgentConfig::default(), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        controller.add_planner(id, AgentConfig::default(), "Design".into(), Vec::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        drop(controller);
+
+        let (_, cold, _) = crate::http::tests::setup_test_app_with_controller_at(
+            storage_root.path().to_path_buf(),
+        ).await;
+        cold.read().insert_test_session(session.clone());
+        std::fs::write(storage.session_dir(id).join("model-preferences.json"), b"{ corrupt").unwrap();
+        let cold = cold.read();
+        for result in [
+            cold.launch_evaluator(id, AgentConfig::default(), true),
+            cold.launch_prince(id, AgentConfig::default(), true),
+            cold.add_planner(id, AgentConfig::default(), "Design".into(), Vec::new()),
+        ] {
+            assert!(result.unwrap_err().contains("frozen model preferences"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+        let unchanged = cold.get_session(id).unwrap();
+        assert_eq!(unchanged.state, session.state);
+        assert_eq!(unchanged.agents.len(), session.agents.len());
+    }
+
     #[tokio::test]
     async fn create_session_without_principal_cli_uses_fixture_snapshot_and_exposes_it() {
         let project = init_git_project();
@@ -1939,7 +2135,7 @@ mod model_preferences_http_tests {
     }
 
     #[tokio::test]
-    async fn missing_preference_file_and_pre_pr_sessions_report_builtin_without_failing() {
+    async fn review_round_one_corrupt_and_missing_frozen_preferences_have_distinct_statuses() {
         let storage_root = tempfile::tempdir().unwrap();
         let missing_dir = tempfile::tempdir().unwrap();
         let missing_path = missing_dir.path().join("absent-preferences.json");
@@ -2000,6 +2196,21 @@ mod model_preferences_http_tests {
             no_git: false,
         };
         storage.save_session(&persisted).unwrap();
+
+        let sidecar = storage.session_dir(legacy_id).join("model-preferences.json");
+        std::fs::write(&sidecar, b"{ corrupt snapshot").unwrap();
+        for uri in [
+            format!("/api/model-preferences?session_id={legacy_id}"),
+            format!("/api/sessions/{legacy_id}"),
+        ] {
+            let response = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(body.contains("frozen model preferences"), "{body}");
+            assert!(!body.contains(".json"), "{body}");
+        }
+        std::fs::remove_file(sidecar).unwrap();
 
         let legacy_prefs = app
             .clone()

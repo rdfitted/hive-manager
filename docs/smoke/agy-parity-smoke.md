@@ -94,11 +94,15 @@ Record **PASS** or **FAIL** for each check in the sign-off table below.
 1. Wait until `worker-2` (standard `agy`) and `worker-3` (orchestrator `agy`) are **idle** at the composer prompt (not actively generating).
 2. Send an inject to `worker-2` (and optionally `worker-3`) and inspect the response JSON:
    ```powershell
-   $body = '{"message":"Smoke ping: reply ACK on the shared channel and stay ready."}'
-   curl.exe -fsS -X POST "http://localhost:18800/api/sessions/<SESSION_ID>/agents/<SESSION_ID>-worker-2/inject" `
-     -H "Content-Type: application/json" -d $body
+   $sessionId = '<SESSION_ID>'
+   $body = @{
+     target_agent_id = "$sessionId-worker-2"
+     message = 'Smoke ping: reply ACK on the shared channel and stay ready.'
+   } | ConvertTo-Json -Compress
+   $body | curl.exe -fsS -X POST "http://localhost:18800/api/sessions/$sessionId/inject" `
+     -H 'Content-Type: application/json' --data-binary '@-'
    ```
-   *(If `worker-2` was mid-turn when injected, note that `agy 1.5.19` writes queued messages to `history.jsonl` at Enter; per #475, a busy-seat queued inject stays `transcript-pending` rather than false-confirming turn start, so run this check against an **idle** `agy` seat.)*
+   If the composer was busy, `agy 1.5.19` can record the queued message in `history.jsonl` at Enter. A matching row in that case yields `transcript-pending-busy` with `submit_confirmed: null`.
 
 **Pass Criteria:**
 - Response returns HTTP `200` with:

@@ -4018,6 +4018,51 @@ async fn test_add_worker_explicit_cli_overrides_session_default() {
 }
 
 #[tokio::test]
+async fn review_round_one_corrupt_frozen_preferences_prevent_worker_dispatch() {
+    let project = TempDir::new().unwrap();
+    init_git_repo_for_launch_fixture(project.path());
+    let root = TempDir::new().unwrap();
+    let (app, controller, storage) = setup_test_app_with_controller_at(root.path().to_path_buf()).await;
+    let id = "corrupt-frozen-preferences";
+    let mut session = make_test_session(id, project.path().to_str().unwrap());
+    session.default_principal_cli = Some("codex".into());
+    session.default_principal_model = Some("gpt-6-sol".into());
+    controller.read().insert_test_session(session.clone());
+    let live = root.path().join("live-preferences.json");
+    std::fs::write(&live, r#"{"schema_version":1,"roles":{"principal_design":{"prefer":[{"cli":"antigravity","model":"gemini-4-neon-high"}]}}}"#).unwrap();
+    controller.read().set_model_preferences_path_override(Some(live));
+    storage.create_session_dir(id).unwrap();
+    let sidecar = storage.session_dir(id).join("model-preferences.json");
+    std::fs::write(&sidecar, b"{ invalid").unwrap();
+    let request = || Request::builder()
+        .method("POST")
+        .uri(format!("/api/sessions/{id}/workers"))
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"role_type":"principal_design"}"#))
+        .unwrap();
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("frozen model preferences"), "{body}");
+    assert!(!body.contains(".json"), "{body}");
+    assert_eq!(controller.read().get_session(id).unwrap().agents.len(), session.agents.len());
+    let db = Arc::new(crate::storage::ApplicationStateDb::open(storage.base_dir()).unwrap());
+    assert!(crate::storage::QueueRepo::new(db).rows_for_session(id).unwrap().is_empty());
+
+    std::fs::remove_file(sidecar).unwrap();
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["cli"], "codex");
+    let session = controller.read().get_session(id).unwrap();
+    let worker_id = body["worker_id"].as_str().unwrap();
+    let worker = session.agents.iter().find(|agent| agent.id == worker_id).unwrap();
+    assert_eq!(worker.config.model.as_deref(), Some("gpt-6-sol"));
+}
+
+#[tokio::test]
 async fn test_add_worker_rejects_removed_clis() {
     // The legacy gemini CLI and the retired providers must fail VALID_CLIS
     // validation in handlers/mod.rs — the lockstep partner of adapters/mod.rs.

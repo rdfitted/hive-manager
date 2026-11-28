@@ -58,13 +58,6 @@
     return parts.length > 0 ? parts.join(' · ') : undefined;
   }
 
-  function formatOrchestratorDetail(slot: ModelPreferenceLineupSlot): string | null {
-    const planner = slot.orchestrator?.planner;
-    const executor = slot.orchestrator?.executor;
-    if (planner && executor) return `${planner} → ${executor}`;
-    return planner || executor || null;
-  }
-
   function showSlotEffort(slot: ModelPreferenceLineupSlot): boolean {
     if (!slot.effort) return false;
     return !slot.model.toLowerCase().endsWith(`-${slot.effort.toLowerCase()}`);
@@ -104,8 +97,6 @@
 
   <ol class="lineup-grid" aria-label="Resolved default principal lineup">
     {#each lineup as slot (slot.slot)}
-      {@const orchestratorDetail = formatOrchestratorDetail(slot)}
-      {@const isOrchestrator = Boolean(slot.orchestrator) || isOrchestratorPresetModel(slot.cli, slot.model)}
       <li class="lineup-slot lattice-forced-colors-boundary">
         <div class="slot-top">
           <span class="slot-badge">{slot.slot}</span>
@@ -120,12 +111,9 @@
             <span class="slot-effort">{slot.effort}</span>
           {/if}
         </div>
-        {#if isOrchestrator}
+        {#if isOrchestratorPresetModel(slot.cli, slot.model)}
           <div class="slot-orchestrator">
             <span class="orchestrator-hint">plans, then executes</span>
-            {#if orchestratorDetail}
-              <span class="orchestrator-pair">{orchestratorDetail}</span>
-            {/if}
           </div>
         {/if}
       </li>
@@ -288,11 +276,6 @@
   .orchestrator-hint {
     font-weight: 600;
     color: var(--accent);
-  }
-
-  .orchestrator-pair {
-    font-family: var(--font-mono);
-    overflow-wrap: anywhere;
   }
 
   .preference-notes,

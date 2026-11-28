@@ -19,6 +19,7 @@ type LaunchTierPolicyFields = Pick<
 export type CodingPrincipalFormConfig = AgentConfig & {
   selectedRole: string;
   promptTemplateOverride?: string | null;
+  generatedSlot?: number;
 };
 
 export type ModelPreferencesSourceKind = 'file' | 'builtin';
@@ -375,72 +376,37 @@ export function createDefaultCodingPrincipal(
   index: number,
   preferences?: ModelPreferencesResponse | null,
 ): CodingPrincipalFormConfig {
-  if (preferences) {
-    const lineupSlot = preferences.defaultLineup[index];
-    if (lineupSlot) {
-      return {
-        cli: lineupSlot.cli,
-        model: lineupSlot.model,
-        flags: [...lineupSlot.flags],
-        label: `Coding Principal ${index + 1}`,
-        selectedRole: 'principal',
-        promptTemplateOverride: null,
-      };
-    }
-    if (preferences.sessionPrincipal.source === 'file') {
-      return {
-        cli: preferences.sessionPrincipal.cli,
-        model: preferences.sessionPrincipal.model,
-        flags: [...preferences.sessionPrincipal.flags],
-        label: `Coding Principal ${index + 1}`,
-        selectedRole: 'principal',
-        promptTemplateOverride: null,
-      };
-    }
-  }
-  const slot = OFFLINE_FALLBACK_PRINCIPAL_LINEUP[index] ?? defaultRoles.principal;
+  const sessionPrincipal = preferences?.sessionPrincipal;
+  const resolved = preferences?.defaultLineup[index]
+    ?? (sessionPrincipal?.source === 'file' ? sessionPrincipal : undefined);
+  const slot = resolved ?? OFFLINE_FALLBACK_PRINCIPAL_LINEUP[index] ?? defaultRoles.principal;
   return {
     cli: slot.cli,
     model: slot.model,
-    flags: [],
+    flags: resolved ? [...resolved.flags] : [],
     label: `Coding Principal ${index + 1}`,
     selectedRole: 'principal',
     promptTemplateOverride: null,
+    generatedSlot: index,
   };
 }
 
-function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((entry, idx) => entry === right[idx]);
-}
-
-export function isUntouchedDefaultCodingPrincipals(
-  principals: ReadonlyArray<CodingPrincipalFormConfig>,
-): boolean {
-  return principals.length > 0 && principals.every((principal, index) => {
-    const fallback = createDefaultCodingPrincipal(index);
-    return principal.cli === fallback.cli
-      && principal.model === fallback.model
-      && principal.label === fallback.label
-      && principal.selectedRole === fallback.selectedRole
-      && (principal.promptTemplateOverride ?? null) === fallback.promptTemplateOverride
-      && sameStringArray(principal.flags ?? [], fallback.flags ?? []);
-  });
-}
-
-export function hydrateUntouchedCodingPrincipals(
+export function hydrateGeneratedCodingPrincipals(
   principals: CodingPrincipalFormConfig[],
-  preferences: ModelPreferencesResponse,
+  preferences: ModelPreferencesResponse | null,
 ): CodingPrincipalFormConfig[] {
-  if (!isUntouchedDefaultCodingPrincipals(principals)) return principals;
-  return principals.map((_, index) => createDefaultCodingPrincipal(index, preferences));
+  return principals.map((principal) => principal.generatedSlot === undefined
+    ? principal
+    : createDefaultCodingPrincipal(principal.generatedSlot, preferences));
 }
 
 export function nextCodingPrincipalIndex(
-  principals: Array<Pick<AgentConfig, 'label'>>,
+  principals: Array<Pick<CodingPrincipalFormConfig, 'label' | 'generatedSlot'>>,
 ): number {
   const usedLabels = new Set(principals.map((principal) => principal.label));
+  const usedSlots = new Set(principals.map((principal) => principal.generatedSlot));
   let index = 0;
-  while (usedLabels.has(`Coding Principal ${index + 1}`)) index += 1;
+  while (usedSlots.has(index) || usedLabels.has(`Coding Principal ${index + 1}`)) index += 1;
   return index;
 }
 

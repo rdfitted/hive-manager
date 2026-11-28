@@ -6,7 +6,7 @@ import {
   createDefaultCodingPrincipal,
   createDefaultHiveFormState,
   createSessionPrincipalConfig,
-  hydrateUntouchedCodingPrincipals,
+  hydrateGeneratedCodingPrincipals,
   nextCodingPrincipalIndex,
   normalizeModelPreferences,
   OFFLINE_FALLBACK_PRINCIPAL_LINEUP,
@@ -265,6 +265,7 @@ describe('default Hive launch contract', () => {
         label: 'Coding Principal 1',
         selectedRole: 'principal',
         promptTemplateOverride: null,
+        generatedSlot: 0,
       },
       {
         cli: 'antigravity',
@@ -273,6 +274,7 @@ describe('default Hive launch contract', () => {
         label: 'Coding Principal 2',
         selectedRole: 'principal',
         promptTemplateOverride: null,
+        generatedSlot: 1,
       },
       {
         cli: 'antigravity',
@@ -281,6 +283,7 @@ describe('default Hive launch contract', () => {
         label: 'Coding Principal 3',
         selectedRole: 'principal',
         promptTemplateOverride: null,
+        generatedSlot: 2,
       },
       {
         cli: 'codex',
@@ -289,6 +292,7 @@ describe('default Hive launch contract', () => {
         label: 'Coding Principal 4',
         selectedRole: 'principal',
         promptTemplateOverride: null,
+        generatedSlot: 3,
       },
     ]);
 
@@ -301,16 +305,18 @@ describe('default Hive launch contract', () => {
     });
   });
 
-  it('hydrates untouched offline principals while preserving operator edits', () => {
-    const untouchedTwo = createDefaultHiveFormState().codingPrincipals.slice(0, 2);
-    expect(hydrateUntouchedCodingPrincipals(untouchedTwo, modelPreferencesContractFixture).map((p) => [p.cli, p.model]))
-      .toEqual([
-        ['antigravity', 'gemini-4-neon-high'],
-        ['antigravity', 'gemini-pro-orchestrator'],
-      ]);
+  it('hydrates each generated principal by its original slot and preserves explicit rows', () => {
+    const offline = createDefaultHiveFormState().codingPrincipals;
+    const edited = { ...offline[1], cli: 'claude', model: 'opus', flags: [], generatedSlot: undefined };
+    const rows = [offline[2], edited, offline[0]];
+    const hydrated = hydrateGeneratedCodingPrincipals(rows, modelPreferencesContractFixture);
 
-    const edited = createDefaultHiveFormState().codingPrincipals;
-    edited[1] = { ...edited[1], cli: 'claude', model: 'opus', flags: [] };
-    expect(hydrateUntouchedCodingPrincipals(edited, modelPreferencesContractFixture)).toBe(edited);
+    expect(hydrated.map((p) => [p.cli, p.model, p.flags, p.generatedSlot])).toEqual([
+      ['antigravity', 'gemini-4-carbon-high', [], 2],
+      ['claude', 'opus', [], undefined],
+      ['antigravity', 'gemini-4-neon-high', [], 0],
+    ]);
+    expect(hydrated[1]).toBe(edited);
+    expect(hydrateGeneratedCodingPrincipals(hydrated, null)).toEqual(rows);
   });
 });

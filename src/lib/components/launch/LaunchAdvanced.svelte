@@ -30,6 +30,7 @@
   export let showAdvanced: boolean;
   export let showHiveAdvanced: boolean;
   export let launching: boolean;
+  export let preferencesPending = false;
   export let withPlanning: boolean;
   export let withEvaluator: boolean;
   export let withSoloEvaluator: boolean;
@@ -373,7 +374,7 @@
             type="button"
             class="lattice-btn lattice-btn--warning lattice-btn--dashed"
             on:click={handleSmokeTest}
-            disabled={launching || !projectPath.trim()}
+            disabled={launching || preferencesPending || !projectPath.trim()}
             title={mode === 'research'
               ? 'Quick smoke test: the Queen spawns one researcher with a trivial task and reports back — no wiki load or capture'
               : 'Quick test to validate the entire flow: planning phase, task check-off, and agent spawning'}
@@ -381,7 +382,7 @@
             Smoke Test
           </button>
           {/if}
-          <button data-launch-owned type="submit" class="lattice-btn lattice-btn--primary lattice-btn--filled" disabled={launching || !projectPath.trim() || mode === 'templates'} aria-busy={launching}>
+          <button data-launch-owned type="submit" class="lattice-btn lattice-btn--primary lattice-btn--filled" disabled={launching || preferencesPending || !projectPath.trim() || mode === 'templates'} aria-busy={launching}>
             {launching ? 'Launching...' : 'Launch'}
           </button>
         </div>

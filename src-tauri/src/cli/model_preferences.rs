@@ -7,7 +7,9 @@
 //! a launch: they fall back to built-in defaults with structured warnings.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -227,17 +229,28 @@ pub fn default_model_preferences_path() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        if let Some(override_path) = std::env::var_os("HIVE_MODEL_PREFERENCES_PATH")
-            .filter(|value| !value.is_empty())
-        {
-            return Some(PathBuf::from(override_path));
-        }
         let preferred = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let fallback = if cfg!(windows) { "HOME" } else { "USERPROFILE" };
-        std::env::var_os(preferred)
-            .or_else(|| std::env::var_os(fallback))
-            .map(|home| PathBuf::from(home).join(".claude").join("model-preferences.json"))
+        choose_model_preferences_path(
+            std::env::var_os("HIVE_MODEL_PREFERENCES_PATH"),
+            std::env::var_os(preferred),
+            std::env::var_os(fallback),
+        )
     }
+}
+
+fn choose_model_preferences_path(
+    override_path: Option<OsString>,
+    preferred_home: Option<OsString>,
+    secondary_home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    preferred_home
+        .filter(|value| !value.is_empty())
+        .or_else(|| secondary_home.filter(|value| !value.is_empty()))
+        .map(|home| PathBuf::from(home).join(".claude").join("model-preferences.json"))
 }
 
 /// Preview the live preference file without stamping `snapshotAt`.
@@ -296,6 +309,14 @@ pub fn resolve_model_preferences_from_path(
     path: Option<&Path>,
     snapshot_at: Option<String>,
 ) -> ModelPreferencesSnapshot {
+    resolve_preferences_with_after_read(path, snapshot_at, || {})
+}
+
+fn resolve_preferences_with_after_read(
+    path: Option<&Path>,
+    snapshot_at: Option<String>,
+    after_read: impl FnOnce(),
+) -> ModelPreferencesSnapshot {
     let Some(path) = path else {
         return builtin_model_preferences_snapshot(
             None,
@@ -310,8 +331,8 @@ pub fn resolve_model_preferences_from_path(
     };
 
     let path_str = path.to_string_lossy().into_owned();
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
+    let (bytes, mtime) = match read_preferences_file(path, after_read) {
+        Ok(source) => source,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return builtin_model_preferences_snapshot(
                 Some(path_str.clone()),
@@ -340,10 +361,6 @@ pub fn resolve_model_preferences_from_path(
         }
     };
 
-    let mtime = fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .map(|ts| DateTime::<Utc>::from(ts).to_rfc3339());
     let content_sha256 = sha256_hex(&bytes);
 
     let raw: RawPreferencesFile = match serde_json::from_slice(&bytes) {
@@ -384,6 +401,10 @@ pub fn resolve_model_preferences_from_path(
         .map(|model| model.trim().to_ascii_lowercase())
         .filter(|model| !model.is_empty())
         .collect();
+    let eligible_presets: Vec<&PresetDefinition> = preset_catalogue()
+        .iter()
+        .filter(|preset| !is_excluded_model(&never_set, preset.model))
+        .collect();
 
     let mut roles = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -397,6 +418,16 @@ pub fn resolve_model_preferences_from_path(
         for candidate in &role_entry.prefer {
             match validate_candidate(candidate, &never_set) {
                 Ok(valid) => {
+                    if is_unmapped_orchestrator_effort(&valid, candidate) {
+                        notes.push(PreferenceNote {
+                            code: "agy_orchestrator_effort_annotation".to_string(),
+                            role: Some(role_name.clone()),
+                            message: format!(
+                                "Antigravity model '{}' accepts 'high' as an annotation with no effective mapping.",
+                                valid.model
+                            ),
+                        });
+                    }
                     if !is_set_role && resolved.is_none() {
                         resolved = Some(valid.clone());
                     }
@@ -458,8 +489,33 @@ pub fn resolve_model_preferences_from_path(
         }
     }
 
-    let session_principal = resolve_session_principal(&roles, &mut notes);
-    let default_lineup = build_default_lineup(&roles);
+    let codex_fallback = select_codex_fallback(&eligible_presets).map(preset_lineup_slot);
+    let default_lineup =
+        build_default_lineup(&roles, &never_set, &eligible_presets, codex_fallback.as_ref());
+    if default_lineup.is_empty() {
+        return builtin_model_preferences_snapshot(
+            Some(path_str),
+            Some(PreferenceWarning {
+                code: PreferenceWarningCode::NeverListed,
+                role: None,
+                message: "Model preferences exclude every model in the preset catalogue. Using offline built-in defaults.".to_string(),
+            }),
+            snapshot_at,
+        );
+    }
+    if !default_lineup.iter().any(|slot| slot.cli == "codex") {
+        warnings.push(PreferenceWarning {
+            code: PreferenceWarningCode::NeverListed,
+            role: None,
+            message: "Model preferences leave no eligible Codex fallback. Using the eligible lineup without a Codex seat."
+                .to_string(),
+        });
+    }
+    let session_principal = resolve_session_principal(
+        &roles,
+        &mut notes,
+        codex_fallback.as_ref().unwrap_or(&default_lineup[0]),
+    );
 
     ModelPreferencesSnapshot {
         source: ModelPreferencesSource {
@@ -477,6 +533,44 @@ pub fn resolve_model_preferences_from_path(
         notes,
         warnings,
     }
+}
+
+fn read_preferences_file(
+    path: &Path,
+    after_read: impl FnOnce(),
+) -> io::Result<(Vec<u8>, Option<String>)> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    after_read();
+    // The handle still refers to the bytes we read if the pathname was replaced.
+    let mtime = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(|ts| DateTime::<Utc>::from(ts).to_rfc3339());
+    Ok((bytes, mtime))
+}
+
+fn is_antigravity_orchestrator(model: &str) -> bool {
+    matches!(
+        model,
+        "gemini-pro-orchestrator"
+            | "gemini-pro-orchestrator-neon"
+            | "gemini-pro-orchestrator-argon"
+    )
+}
+
+fn is_unmapped_orchestrator_effort(
+    resolved: &ResolvedModelPreference,
+    candidate: &RawPreferenceCandidate,
+) -> bool {
+    resolved.cli == "antigravity"
+        && is_antigravity_orchestrator(&resolved.model)
+        && candidate
+            .effort
+            .as_deref()
+            .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("high"))
 }
 
 fn validate_candidate(
@@ -520,7 +614,17 @@ fn validate_candidate(
         }
     };
 
-    let resolved_effort = effort.or_else(|| extract_effort_suffix(preset.model).map(str::to_string));
+    if is_excluded_model(never_set, preset.model) {
+        return Err((
+            CandidateSkipReason::NeverListed,
+            format!("Skipped never-listed model '{}' for CLI '{cli}'.", preset.model),
+        ));
+    }
+    let resolved_effort = if cli == "antigravity" && is_antigravity_orchestrator(preset.model) {
+        None
+    } else {
+        effort.or_else(|| extract_effort_suffix(preset.model).map(str::to_string))
+    };
 
     Ok(ResolvedModelPreference {
         cli: cli.to_string(),
@@ -533,6 +637,10 @@ fn validate_candidate(
     })
 }
 
+fn is_excluded_model(never_set: &HashSet<String>, model: &str) -> bool {
+    never_set.contains(&model.to_ascii_lowercase())
+}
+
 fn is_never_listed(
     never_set: &HashSet<String>,
     cli: &str,
@@ -540,8 +648,7 @@ fn is_never_listed(
     normalized_model: &str,
     effort: Option<&str>,
 ) -> bool {
-    if never_set.contains(&raw_model.to_ascii_lowercase())
-        || never_set.contains(&normalized_model.to_ascii_lowercase())
+    if is_excluded_model(never_set, raw_model) || is_excluded_model(never_set, normalized_model)
     {
         return true;
     }
@@ -566,6 +673,12 @@ fn match_antigravity_preset(
         .collect();
 
     if let Some(&preset) = agy_presets.iter().find(|preset| preset.model == model) {
+        if is_antigravity_orchestrator(model) && effort.is_some_and(|value| value != "high") {
+            return Err((
+                CandidateSkipReason::EffortUnavailable,
+                format!("Antigravity model '{model}' has no effective effort mapping."),
+            ));
+        }
         if let (Some(suffix), Some(requested)) = (extract_effort_suffix(model), effort) {
             if suffix != requested {
                 return Err((
@@ -708,8 +821,10 @@ fn match_cursor_preset(
         .collect();
 
     if let Some(&preset) = cursor_presets.iter().find(|preset| preset.model == model) {
-        if let (Some(suffix), Some(requested)) = (extract_effort_suffix(model), effort) {
-            if suffix != requested {
+        match (effort, extract_effort_suffix(model)) {
+            (None, _) => return Ok(preset),
+            (Some(requested), Some(suffix)) if requested == suffix => return Ok(preset),
+            (Some(requested), Some(suffix)) => {
                 return Err((
                     CandidateSkipReason::EffortUnavailable,
                     format!(
@@ -717,18 +832,18 @@ fn match_cursor_preset(
                     ),
                 ));
             }
+            (Some(_), None) => {}
         }
-        return Ok(preset);
     }
 
-    if let Some(requested) = effort {
+    let base = strip_effort_suffix(model);
+    if let Some(requested) = effort.filter(|_| model == base) {
         let mapped = format!("{model}-{requested}");
         if let Some(&preset) = cursor_presets.iter().find(|preset| preset.model == mapped) {
             return Ok(preset);
         }
     }
 
-    let base = strip_effort_suffix(model);
     let prefix = format!("{base}-");
     if cursor_presets
         .iter()
@@ -768,6 +883,7 @@ fn strip_effort_suffix(model: &str) -> &str {
 fn resolve_session_principal(
     roles: &BTreeMap<String, ResolvedRolePreferences>,
     notes: &mut Vec<PreferenceNote>,
+    fallback: &LineupSlot,
 ) -> SessionPrincipalPreference {
     if let Some(resolved) = roles
         .get("principal")
@@ -791,7 +907,7 @@ fn resolve_session_principal(
         notes.push(PreferenceNote {
             code: "r4_principal_role_mapped".to_string(),
             role: Some("principal_design".to_string()),
-            message: "Preference file defines no 'principal' role; using the first valid entry of 'principal_design' as the default session principal.".to_string(),
+            message: "The 'principal' role has no valid candidate. Using the first valid entry of 'principal_design' as the default session principal.".to_string(),
         });
         return SessionPrincipalPreference {
             role: "principal_design".to_string(),
@@ -804,7 +920,19 @@ fn resolve_session_principal(
         };
     }
 
-    builtin_session_principal()
+    SessionPrincipalPreference {
+        role: fallback.role.clone(),
+        source: if fallback.role == "builtin" {
+            ModelPreferencesSourceKind::Builtin
+        } else {
+            ModelPreferencesSourceKind::File
+        },
+        cli: fallback.cli.clone(),
+        model: fallback.model.clone(),
+        effort: fallback.effort.clone(),
+        flags: fallback.flags.clone(),
+        preset_id: fallback.preset_id.clone(),
+    }
 }
 
 pub fn builtin_session_principal() -> SessionPrincipalPreference {
@@ -866,7 +994,12 @@ pub fn builtin_default_lineup() -> Vec<LineupSlot> {
     ]
 }
 
-fn build_default_lineup(roles: &BTreeMap<String, ResolvedRolePreferences>) -> Vec<LineupSlot> {
+fn build_default_lineup(
+    roles: &BTreeMap<String, ResolvedRolePreferences>,
+    never_set: &HashSet<String>,
+    eligible_presets: &[&PresetDefinition],
+    codex_fallback: Option<&LineupSlot>,
+) -> Vec<LineupSlot> {
     let valid_for = |role_name: &str| -> Vec<&PreferenceCandidateReport> {
         roles
             .get(role_name)
@@ -905,12 +1038,11 @@ fn build_default_lineup(roles: &BTreeMap<String, ResolvedRolePreferences>) -> Ve
         picked.push((role_name.to_string(), codex_entry));
     }
 
-    let mut seen: HashSet<(String, String, Vec<String>)> = HashSet::new();
     let mut slots: Vec<LineupSlot> = Vec::with_capacity(4);
     for (role_name, entry) in picked {
-        let key = (entry.cli.clone(), entry.model.clone(), entry.flags.clone());
-        if seen.insert(key) {
-            slots.push(LineupSlot {
+        push_distinct_lineup_slot(
+            &mut slots,
+            LineupSlot {
                 slot: String::new(),
                 role: role_name,
                 cli: entry.cli.clone(),
@@ -919,40 +1051,97 @@ fn build_default_lineup(roles: &BTreeMap<String, ResolvedRolePreferences>) -> Ve
                 flags: entry.flags.clone(),
                 preset_id: entry.preset_id.clone(),
                 orchestrator: entry.orchestrator.clone(),
-            });
-        }
+            },
+        );
     }
 
-    // Pad to 4 from built-in lineup, ensuring at least one codex seat for vendor diversity.
-    let builtin = builtin_default_lineup();
-    if slots.len() < 4 {
-        for fallback in &builtin {
-            if slots.len() >= 4 {
-                break;
-            }
-            let key = (
-                fallback.cli.clone(),
-                fallback.model.clone(),
-                fallback.flags.clone(),
-            );
-            if seen.insert(key) {
-                slots.push(fallback.clone());
-            }
-        }
-    }
-    while slots.len() < 4 {
-        slots.push(builtin[slots.len() % builtin.len()].clone());
-    }
-
-    if !slots.iter().any(|slot| slot.cli == "codex") {
-        slots[3] = builtin[1].clone();
-    }
-
+    pad_default_lineup(&mut slots, never_set, eligible_presets, codex_fallback);
     for (index, slot) in slots.iter_mut().enumerate() {
         slot.slot = format!("P{}", index + 1);
     }
-
     slots
+}
+
+fn select_codex_fallback<'a>(presets: &[&'a PresetDefinition]) -> Option<&'a PresetDefinition> {
+    let mut ordinary = presets
+        .iter()
+        .copied()
+        .filter(|preset| preset.provider == "codex" && preset.flags.is_empty());
+    ordinary
+        .clone()
+        .find(|preset| Some(preset.model) == CliRegistry::default_model("codex"))
+        .or_else(|| ordinary.clone().find(|preset| preset.model == "gpt-6-sol"))
+        .or_else(|| ordinary.next())
+}
+
+fn preset_lineup_slot(preset: &PresetDefinition) -> LineupSlot {
+    LineupSlot {
+        slot: String::new(),
+        role: "builtin".to_string(),
+        cli: preset.provider.to_string(),
+        model: preset.model.to_string(),
+        effort: extract_effort_suffix(preset.model).map(str::to_string),
+        flags: preset.flags.iter().map(|flag| (*flag).to_string()).collect(),
+        preset_id: Some(preset.id.to_string()),
+        orchestrator: None,
+    }
+}
+
+fn push_distinct_lineup_slot(slots: &mut Vec<LineupSlot>, candidate: LineupSlot) {
+    if slots.len() < 4
+        && !slots.iter().any(|slot| {
+            slot.cli == candidate.cli && slot.model == candidate.model && slot.flags == candidate.flags
+        })
+    {
+        slots.push(candidate);
+    }
+}
+
+fn pad_default_lineup(
+    slots: &mut Vec<LineupSlot>,
+    never_set: &HashSet<String>,
+    eligible_presets: &[&PresetDefinition],
+    codex_fallback: Option<&LineupSlot>,
+) {
+    let builtin = builtin_default_lineup();
+    let eligible_builtin: Vec<&LineupSlot> = builtin
+        .iter()
+        .filter(|slot| !is_excluded_model(never_set, &slot.model))
+        .collect();
+    for fallback in &eligible_builtin {
+        push_distinct_lineup_slot(slots, (*fallback).clone());
+    }
+    if eligible_builtin.len() == builtin.len() {
+        while slots.len() < 4 {
+            slots.push(builtin[slots.len()].clone());
+        }
+    }
+
+    if let Some(codex) = codex_fallback.filter(|_| !slots.iter().any(|slot| slot.cli == "codex")) {
+        slots.truncate(3);
+        slots.push(codex.clone());
+    }
+
+    for preset in eligible_presets.iter().filter(|preset| preset.flags.is_empty()) {
+        if slots.len() == 4 {
+            break;
+        }
+        push_distinct_lineup_slot(slots, preset_lineup_slot(preset));
+    }
+    // An allowlisted model still takes precedence over offline defaults if
+    // every remaining catalogue row requires flags.
+    if slots.is_empty() {
+        slots.extend(eligible_presets.first().map(|preset| preset_lineup_slot(preset)));
+    }
+
+    // A valid file can leave fewer than four distinct eligible seats.
+    let eligible_seats = slots.len();
+    if eligible_seats == 0 {
+        return;
+    }
+    while slots.len() < 4 {
+        slots.push(slots[slots.len() % eligible_seats].clone());
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1050,6 +1239,212 @@ mod tests {
         let path = dir.path().join("model-preferences.json");
         fs::write(&path, contents).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn renamed_preference_fixture_keeps_original_bytes_and_mtime() {
+        let old_contents = r#"{"schema_version":1,"updated":"original"}"#;
+        let (dir, path) = write_fixture(old_contents);
+        let replacement = dir.path().join("replacement.json");
+        fs::write(&replacement, r#"{"schema_version":1,"updated":"replacement"}"#).unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let new_mtime = old_mtime + std::time::Duration::from_secs(86_400);
+        for (fixture, modified) in [(&path, old_mtime), (&replacement, new_mtime)] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(fixture)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+
+        let snapshot = resolve_preferences_with_after_read(Some(&path), None, || {
+            fs::rename(&path, dir.path().join("original.json")).unwrap();
+            fs::rename(&replacement, &path).unwrap();
+        });
+        let expected_mtime = DateTime::<Utc>::from(old_mtime).to_rfc3339();
+        let expected_hash = sha256_hex(old_contents.as_bytes());
+        assert_eq!(snapshot.source.updated.as_deref(), Some("original"));
+        assert_eq!(snapshot.source.content_sha256.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(snapshot.source.mtime.as_deref(), Some(expected_mtime.as_str()));
+    }
+
+    #[test]
+    fn invalid_explicit_principal_reports_no_valid_candidate() {
+        let (_dir, path) = write_fixture(r#"{
+            "schema_version": 1,
+            "roles": {
+                "principal": {"prefer": [{"cli":"codex","model":"not-in-the-catalogue"}]},
+                "principal_design": {"prefer": [{"cli":"antigravity","model":"gemini-4-neon-high"}]}
+            }
+        }"#);
+        let snapshot = resolve_model_preferences_from_path(Some(&path), None);
+
+        assert_eq!(snapshot.session_principal.role, "principal_design");
+        assert_eq!(snapshot.session_principal.model, "gemini-4-neon-high");
+        assert_eq!(snapshot.roles["principal"].candidates[0].reason, Some(CandidateSkipReason::UnknownModel));
+        assert!(snapshot.warnings.iter().any(|warning| {
+            warning.code == PreferenceWarningCode::UnknownModel && warning.role.as_deref() == Some("principal")
+        }));
+        assert!(snapshot.notes.iter().any(|note| {
+            note.code == "r4_principal_role_mapped"
+                && note.role.as_deref() == Some("principal_design")
+                && note.message.contains("'principal' role has no valid candidate")
+        }));
+    }
+
+    #[test]
+    fn cursor_effort_requires_a_matching_catalogue_variant() {
+        let (_dir, path) = write_fixture(r#"{
+            "schema_version": 1,
+            "roles": {"principal_design": {"prefer": [
+                {"cli":"cursor","model":"composer-2.5","effort":"ultra"},
+                {"cli":"cursor","model":"composer-2.5"},
+                {"cli":"cursor","model":"gemini-4-argon","effort":"high"},
+                {"cli":"cursor","model":"gemini-4-argon-high","effort":"high"},
+                {"cli":"cursor","model":"gemini-4-argon-high","effort":"low"}
+            ]}}
+        }"#);
+        let snapshot = resolve_model_preferences_from_path(Some(&path), None);
+        let role = &snapshot.roles["principal_design"];
+
+        assert_eq!(role.candidates[0].reason, Some(CandidateSkipReason::EffortUnavailable));
+        assert!(snapshot.warnings.iter().any(|warning| {
+            warning.code == PreferenceWarningCode::EffortUnavailable && warning.message.contains("composer-2.5")
+        }));
+        let resolved = role.resolved.as_ref().unwrap();
+        assert_eq!(resolved.model, "composer-2.5");
+        assert_eq!(resolved.effort, None);
+        for candidate in &role.candidates[2..4] {
+            assert_eq!(candidate.status, CandidateStatus::Ok);
+            assert_eq!(candidate.model, "gemini-4-argon-high");
+            assert_eq!(candidate.effort.as_deref(), Some("high"));
+        }
+        assert_eq!(role.candidates[4].reason, Some(CandidateSkipReason::EffortUnavailable));
+    }
+
+    #[test]
+    fn empty_preference_path_inputs_do_not_shadow_an_available_home() {
+        let available_home = "fixture-home";
+        let expected = PathBuf::from(available_home).join(".claude").join("model-preferences.json");
+        assert_eq!(
+            choose_model_preferences_path(Some("".into()), Some("".into()), Some(available_home.into())),
+            Some(expected)
+        );
+        assert_eq!(choose_model_preferences_path(None, Some("".into()), Some("".into())), None);
+        assert_eq!(
+            choose_model_preferences_path(Some("override.json".into()), Some("preferred".into()), Some(available_home.into())),
+            Some(PathBuf::from("override.json"))
+        );
+    }
+
+    #[test]
+    fn agy_orchestrator_high_is_an_annotation_without_effective_effort() {
+        let (_dir, path) = write_fixture(r#"{
+            "schema_version": 1,
+            "roles": {"principal_design": {"prefer": [
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-neon","effort":"ultra"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-neon","effort":"high"},
+                {"cli":"antigravity","model":"gemini-4-argon","effort":"high"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-argon","effort":"high"}
+            ]}}
+        }"#);
+        let snapshot = resolve_model_preferences_from_path(Some(&path), None);
+        let role = &snapshot.roles["principal_design"];
+
+        assert_eq!(role.candidates[0].reason, Some(CandidateSkipReason::EffortUnavailable));
+        let resolved = role.resolved.as_ref().unwrap();
+        assert_eq!(resolved.model, "gemini-pro-orchestrator-neon");
+        assert!(resolved.flags.is_empty());
+        assert_eq!(resolved.effort, None);
+        assert_eq!(serde_json::to_value(resolved).unwrap()["effort"], serde_json::Value::Null);
+        assert!(snapshot.notes.iter().any(|note| {
+            note.role.as_deref() == Some("principal_design")
+                && note.message.contains("high")
+                && note.message.contains("no effective mapping")
+        }));
+        assert_eq!(role.candidates[2].effort.as_deref(), Some("high"));
+        for &index in &[1, 3, 4] {
+            let candidate = &role.candidates[index];
+            assert_eq!(candidate.status, CandidateStatus::Ok);
+            assert_eq!(candidate.effort, None);
+            assert!(candidate.flags.is_empty());
+        }
+    }
+
+    fn resolve_with_excluded_models(never: Vec<&str>) -> ModelPreferencesSnapshot {
+        let fixture = serde_json::json!({"schema_version": 1, "never": never});
+        let (_dir, path) = write_fixture(&fixture.to_string());
+        resolve_model_preferences_from_path(Some(&path), None)
+    }
+
+    #[test]
+    fn never_listed_builtin_codex_is_replaced_in_principal_and_lineup() {
+        let snapshot = resolve_with_excluded_models(vec!["  GPT-6.2-SOL  "]);
+        assert_eq!(snapshot.source.kind, ModelPreferencesSourceKind::File);
+        assert_eq!(snapshot.session_principal.cli, "codex");
+        assert_eq!(snapshot.session_principal.model, "gpt-6-sol");
+        assert!(snapshot.session_principal.flags.is_empty());
+        assert_eq!(snapshot.default_lineup.len(), 4);
+        assert!(snapshot.default_lineup.iter().all(|slot| slot.model != "gpt-6.2-sol"));
+        assert!(snapshot.default_lineup.iter().any(|slot| slot.cli == "codex" && slot.model == "gpt-6-sol"));
+
+        let snapshot = resolve_with_excluded_models(vec!["gpt-6.2-sol", "gpt-6-sol"]);
+        let first_allowed = preset_catalogue().iter().find(|preset| {
+            preset.provider == "codex" && preset.flags.is_empty()
+                && !["gpt-6.2-sol", "gpt-6-sol"].contains(&preset.model)
+        }).unwrap();
+        assert_eq!(snapshot.session_principal.model, first_allowed.model);
+        assert!(snapshot.default_lineup.iter().any(|slot| slot.preset_id.as_deref() == Some(first_allowed.id)));
+    }
+
+    #[test]
+    fn no_permitted_codex_uses_first_eligible_lineup_slot_and_warns() {
+        let codex = preset_catalogue().iter()
+            .filter(|preset| preset.provider == "codex")
+            .map(|preset| preset.model)
+            .collect();
+        let snapshot = resolve_with_excluded_models(codex);
+        assert_eq!(snapshot.source.kind, ModelPreferencesSourceKind::File);
+        assert_eq!(snapshot.default_lineup.len(), 4);
+        assert!(snapshot.default_lineup.iter().all(|slot| slot.cli != "codex"));
+        let first = &snapshot.default_lineup[0];
+        assert_eq!(snapshot.session_principal.cli, first.cli);
+        assert_eq!(snapshot.session_principal.model, first.model);
+        assert!(snapshot.warnings.iter().any(|warning| {
+            warning.code == PreferenceWarningCode::NeverListed && warning.message.contains("Codex")
+        }));
+    }
+
+    #[test]
+    fn fully_excluded_catalogue_warns_and_uses_offline_defaults() {
+        let all_models = preset_catalogue().iter().map(|preset| preset.model).collect();
+        let snapshot = resolve_with_excluded_models(all_models);
+        assert_eq!(snapshot.source.kind, ModelPreferencesSourceKind::Builtin);
+        assert_eq!(snapshot.session_principal, builtin_session_principal());
+        assert_eq!(snapshot.default_lineup, builtin_default_lineup());
+        assert!(snapshot.warnings.iter().any(|warning| {
+            warning.code == PreferenceWarningCode::NeverListed
+                && warning.message.contains("every model in the preset catalogue")
+                && warning.message.contains("offline")
+        }));
+    }
+
+    #[test]
+    fn flagged_only_catalogue_preserves_the_remaining_permitted_model() {
+        let allowed = "gpt-5.5";
+        let excluded = preset_catalogue()
+            .iter()
+            .filter(|preset| preset.model != allowed)
+            .map(|preset| preset.model)
+            .collect();
+        let snapshot = resolve_with_excluded_models(excluded);
+        assert_eq!(snapshot.source.kind, ModelPreferencesSourceKind::File);
+        assert_eq!(snapshot.session_principal.model, allowed);
+        assert!(!snapshot.session_principal.flags.is_empty());
+        assert_eq!(snapshot.default_lineup.len(), 4);
+        assert!(snapshot.default_lineup.iter().all(|slot| slot.model == allowed));
     }
 
     #[test]

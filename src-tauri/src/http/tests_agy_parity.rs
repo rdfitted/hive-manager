@@ -100,8 +100,24 @@ async fn post_json(app: Router, uri: &str, body: Value) -> (StatusCode, Value) {
         .unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        panic!(
+            "POST {uri} returned {status}. JSON decode failed ({error}). Response body was {:?}",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
     (status, json)
+}
+
+#[tokio::test]
+#[should_panic(expected = "returned 200 OK. JSON decode failed")]
+async fn post_json_rejects_plain_text_success_reply() {
+    let app = Router::new().route(
+        "/inject",
+        axum::routing::post(|| async { (StatusCode::OK, "plain-text injection reply") }),
+    );
+
+    post_json(app, "/inject", json!({})).await;
 }
 
 async fn get_json(app: Router, uri: &str) -> (StatusCode, Value) {
@@ -247,6 +263,31 @@ async fn agy_inject_reaches_transcript_confirmed_from_fixture_history_when_idle(
 }
 
 #[tokio::test]
+async fn agy_inject_rejects_the_old_smoke_route_and_missing_target() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (_temp, _state, app) =
+        setup_agy_inject_hive(workspace.path().to_path_buf(), AGY_PTY_COMPOSER_EMPTY);
+    let body = json!({"message": "Check 4 parity probe"}).to_string();
+    for (uri, status) in [
+        (
+            format!("/api/sessions/{SESSION_ID}/agents/{AGENT_ID}/inject"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/api/sessions/{SESSION_ID}/inject"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let request = Request::post(uri.as_str())
+            .header("content-type", "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "POST {uri}");
+    }
+}
+
+#[tokio::test]
 async fn agy_inject_busy_composer_stays_transcript_pending_busy() {
     let mut busy_pty = AGY_PTY_COMPOSER_EMPTY.to_vec();
     busy_pty.extend_from_slice(
@@ -283,7 +324,11 @@ async fn agy_inject_busy_composer_stays_transcript_pending_busy() {
     writer.await.unwrap();
 
     assert_eq!(status, StatusCode::OK, "inject failed: {response}");
-    assert_eq!(response["submit_confirmed"], Value::Null, "{response}");
+    assert_eq!(
+        response.get("submit_confirmed"),
+        Some(&Value::Null),
+        "{response}"
+    );
     assert_eq!(
         response["submit_confirmation_basis"],
         "transcript-pending-busy"
@@ -333,10 +378,12 @@ async fn agy_inject_wrong_workspace_history_never_confirms() {
     writer.await.unwrap();
 
     assert_eq!(status, StatusCode::OK, "inject failed: {response}");
-    assert_ne!(
-        response["submit_confirmed"],
-        json!(true),
-        "wrong-workspace history line must never confirm: {response}"
+    assert!(
+        matches!(
+            response.get("submit_confirmed"),
+            Some(Value::Null | Value::Bool(false))
+        ),
+        "wrong-workspace history line must have unconfirmed or pending evidence: {response}"
     );
     assert_ne!(
         response["submit_confirmation_basis"], "transcript-confirmed",

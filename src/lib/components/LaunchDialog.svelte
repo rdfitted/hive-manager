@@ -1,10 +1,10 @@
 <script lang="ts">
   import { Dialog, HiveMark } from '$lib/components/ui';
   import LaunchAdvanced from './launch/LaunchAdvanced.svelte';
-  import { automaticAdversarialLaneCount, buildHiveLaunchConfig, createDefaultCodingPrincipal, createDefaultHiveFormState, hydrateUntouchedCodingPrincipals, MAX_CODING_PRINCIPALS, nextCodingPrincipalIndex, type CodingPrincipalFormConfig, type ModelPreferencesResponse, type TierRoutingPolicy } from './hiveLaunch';
+  import { automaticAdversarialLaneCount, buildHiveLaunchConfig, createDefaultCodingPrincipal, createDefaultHiveFormState, fetchModelPreferences, hydrateGeneratedCodingPrincipals, MAX_CODING_PRINCIPALS, nextCodingPrincipalIndex, type CodingPrincipalFormConfig, type ModelPreferencesResponse, type TierRoutingPolicy } from './hiveLaunch';
   import { predefinedRoles, normalizeTierLadderPreview, type SessionMode, type WorkGraphParameterRow, type TierLadderPreviewCell, type TierLadderOmission } from './launch/launchForm';
   import './launch/launchForm.css';
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { fetchCliHealth, type CliHealthMap } from './AgentConfigEditor.svelte';
   import ModelPreferenceSummary from './launch/ModelPreferenceSummary.svelte';
@@ -175,10 +175,43 @@
 
   const defaultHiveForm = createDefaultHiveFormState();
   let modelPreferences: ModelPreferencesResponse | null = null;
-  function handleModelPreferencesResolved(resolved: ModelPreferencesResponse) {
-    modelPreferences = resolved;
-    if (composerPreset === 'custom') codingPrincipals = hydrateUntouchedCodingPrincipals(codingPrincipals, resolved);
+  let modelPreferencesLoading = false;
+  let modelPreferencesError: string | null = null;
+  let modelPreferencesRequested = false;
+  let modelPreferencesRequestId = 0;
+
+  async function loadModelPreferences() {
+    const requestId = ++modelPreferencesRequestId;
+    modelPreferencesRequested = true;
+    modelPreferencesLoading = true;
+    try {
+      const resolved = await fetchModelPreferences();
+      if (!show || requestId !== modelPreferencesRequestId) return;
+      modelPreferences = resolved;
+      codingPrincipals = hydrateGeneratedCodingPrincipals(codingPrincipals, resolved);
+    } catch (err: unknown) {
+      if (!show || requestId !== modelPreferencesRequestId) return;
+      modelPreferencesError = err instanceof Error ? err.message : 'Model preferences endpoint unavailable';
+      codingPrincipals = hydrateGeneratedCodingPrincipals(codingPrincipals, null);
+    } finally {
+      if (show && requestId === modelPreferencesRequestId) modelPreferencesLoading = false;
+    }
   }
+
+  function syncModelPreferences(visible: boolean, currentMode: SessionMode) {
+    if (!visible) {
+      modelPreferencesRequestId += 1;
+      modelPreferencesRequested = false;
+      modelPreferencesLoading = false;
+      modelPreferences = null;
+      modelPreferencesError = null;
+    } else if (currentMode === 'hive' && !modelPreferencesRequested) {
+      void loadModelPreferences();
+    }
+  }
+
+  $: syncModelPreferences(show, mode);
+  onDestroy(() => { modelPreferencesRequestId += 1; });
   let queenConfig: AgentConfig = defaultHiveForm.queenConfig;
   let plannerConfig: AgentConfig = defaultHiveForm.plannerConfig;
   let tierPolicy: TierRoutingPolicy = {
@@ -206,9 +239,9 @@
     };
   }
 
-  // A Hive starts with one visible coding principal. Native delegation policy,
-  // not a fixed specialist roster, controls how the team grows at runtime.
   let codingPrincipals: LaunchWorkerConfig[] = defaultHiveForm.codingPrincipals;
+  $: preferencesPending = mode === 'hive' && modelPreferencesLoading
+    && codingPrincipals.some((principal) => principal.generatedSlot !== undefined);
   let workspaceStrategy = defaultHiveForm.workspaceStrategy;
   let queenDelegationMode: DelegationMode = defaultHiveForm.queenDelegationMode;
   let principalDelegationMode: DelegationMode = defaultHiveForm.principalDelegationMode;
@@ -519,7 +552,7 @@
   }
 
   async function handleSubmit(smokeTest: boolean = false) {
-    if (launching) return;
+    if (launching || preferencesPending) return;
     if (!projectPath.trim()) return;
     if (mode === 'templates') {
       error = 'Choose a template before launching.';
@@ -692,7 +725,6 @@
     void templates.fetchTemplates();
   }
   $: if (!show) {
-    modelPreferences = null;
     showAdvanced = false;
     error = '';
     tierLadderRequestId += 1;
@@ -721,7 +753,7 @@
   {mode} bind:projectPath bind:sessionName
   bind:sessionColor bind:prompt bind:soloTask
   bind:error {launchError} bind:showPreview
-  bind:showAdvanced bind:showHiveAdvanced {launching}
+  bind:showAdvanced bind:showHiveAdvanced {launching} {preferencesPending}
   bind:withPlanning bind:withEvaluator bind:withSoloEvaluator
   {tierLadderLoading} {presentation} bind:queenConfig bind:plannerConfig
   bind:soloConfig bind:evaluatorConfig {judgeAgentConfig}
@@ -760,6 +792,7 @@
           templatesLoading={$templates.loading}
           templatesError={$templates.error}
           {launching}
+          {preferencesPending}
           error={error || launchError}
           onmode={setComposerMode}
           onworkers={setComposerWorkers}
@@ -777,7 +810,9 @@
           oncancel={presentation === 'inline' ? undefined : handleClose}
         />
     {/if}
-    {#if mode === 'hive'}<ModelPreferenceSummary onresolve={handleModelPreferencesResolved} />{/if}
+    {#if mode === 'hive'}
+      <ModelPreferenceSummary preferences={modelPreferences} loading={modelPreferencesLoading} error={modelPreferencesError} />
+    {/if}
   </div>
 {/snippet}
 

@@ -1270,6 +1270,7 @@ mod tests {
             "launch_hive",
             "launch_solo",
             "launch_hive_v2",
+            "launch_hive_v2_with_preferences",
             "launch_research",
             "launch_fusion",
             "launch_debate",

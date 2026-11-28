@@ -5,6 +5,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use crate::delivery::{self, Confirmation, Delivery};
@@ -41,12 +42,19 @@ const SUBMIT_CONFIRMATION_MIN_SPAN: Duration = Duration::from_millis(250);
 
 struct PreWriteActivityBaseline {
     pty_size: Option<(u16, u16)>,
+    input_fence: Option<(uuid::Uuid, u64)>,
     pty_observation_available: bool,
     change_offsets: Vec<Duration>,
     observation_elapsed_ms: u64,
 }
 
 impl PreWriteActivityBaseline {
+    /// The initial submit is the only admission allowed after this fence.
+    fn submitted_input_revision(&self, instance: uuid::Uuid) -> Option<u64> {
+        self.input_fence.filter(|(current, _)| *current == instance)
+            .and_then(|(_, revision)| revision.checked_add(1))
+    }
+
     fn receiver_busy(&self) -> Option<bool> {
         self.pty_observation_available
             .then_some(pre_write_activity_is_sustained(&self.change_offsets))
@@ -221,6 +229,7 @@ async fn observe_pre_write_activity(state: &AppState, agent_id: &str) -> PreWrit
     let Some(mut previous) = state.pty_manager.read().recent_output(agent_id) else {
         return PreWriteActivityBaseline {
             pty_size: None,
+            input_fence: None,
             pty_observation_available: false,
             change_offsets: Vec::new(),
             observation_elapsed_ms: 0,
@@ -245,8 +254,10 @@ async fn observe_pre_write_activity(state: &AppState, agent_id: &str) -> PreWrit
         }
     }
 
+    let manager = state.pty_manager.read();
     PreWriteActivityBaseline {
-        pty_size: state.pty_manager.read().pty_size(agent_id),
+        pty_size: manager.pty_size(agent_id),
+        input_fence: manager.input_fence(agent_id),
         pty_observation_available,
         change_offsets,
         observation_elapsed_ms: observation_started.elapsed().as_millis() as u64,
@@ -356,9 +367,12 @@ fn staged_text_in_pty(
     if !agy {
         return staged_text_visible(manager.recent_output(agent_id).as_deref(), nonce);
     }
+    agy_staged_text(&manager, agent_id, instance, nonce)
+}
+
+fn agy_staged_text(manager: &crate::pty::PtyManager, agent_id: &str, instance: uuid::Uuid, nonce: &str) -> bool {
     let Some(size) = manager.pty_size(agent_id) else { return false };
     let Some(output) = manager.output_since(agent_id, instance, 0) else { return false };
-    drop(manager);
     AntigravityAdapter::composer_has_staged_text(&output.data, size, nonce)
 }
 
@@ -580,34 +594,44 @@ fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &st
 /// worker. Recheck history and the current composer before issuing another Enter.
 async fn write_submit_retry(
     state: &Arc<AppState>, agent_id: &str, instance: uuid::Uuid, keystroke: &'static [u8],
-    agy: Option<(&SharedConfirmation, &str, SystemTime)>,
+    agy: Option<(&SharedConfirmation, &str, SystemTime, u64)>,
 ) -> Result<Option<Delivery>, String> {
     let manager = Arc::clone(&state.pty_manager);
     let target = agent_id.to_owned();
     let deadline = Instant::now() + TRANSCRIPT_POLL;
-    let recheck = agy.map(|(reader, nonce, since)| {
-        (Arc::clone(state), Arc::clone(reader), nonce.to_owned(), since)
-    });
-    let write = tokio::task::spawn_blocking(move || {
-        if let Some((state, reader, nonce, since)) = recheck {
-            let mut reader = reader.lock();
-            let delivery = delivery::confirm(&mut reader, &nonce, since);
-            if !delivery.is_pending() || reader.may_have_recorded_message(&nonce)
-                || !staged_text_in_pty(&state, &target, instance, &nonce, true)
-                || Instant::now() >= deadline
-            {
-                return Ok(Some(delivery));
-            }
-        }
-        manager.read().write_instance(&target, instance, keystroke).map(|()| None)
-    });
-    let written = if agy.is_some() {
-        match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), write).await {
+    let written = if let Some((reader, nonce, since, revision)) = agy {
+        let reader = Arc::clone(reader);
+        let nonce = nonce.to_owned();
+        // The writer and timeout race for this one permit. Once claimed, the
+        // request joins the write so its receipt includes the actual attempt.
+        let permit = Arc::new(AtomicBool::new(true));
+        let writer_permit = Arc::clone(&permit);
+        let mut write = tokio::task::spawn_blocking(move || {
+            let delivery = {
+                let mut reader = reader.lock();
+                let delivery = delivery::confirm(&mut reader, &nonce, since);
+                if !delivery.is_pending() || reader.may_have_recorded_message(&nonce) {
+                    return Ok(Some(delivery));
+                }
+                delivery
+            };
+            let manager = manager.read();
+            let wrote = manager.retry_staged_submit(
+                &target, (instance, revision),
+                || agy_staged_text(&manager, &target, instance, &nonce),
+                || Instant::now() < deadline && writer_permit.swap(false, Ordering::AcqRel),
+            )?;
+            Ok((!wrote).then_some(delivery))
+        });
+        match tokio::time::timeout_at(deadline.into(), &mut write).await {
             Ok(result) => result,
-            Err(_) => return Ok(Some(Delivery::pending())),
+            Err(_) if permit.swap(false, Ordering::AcqRel) => return Ok(Some(Delivery::pending())),
+            Err(_) => write.await,
         }
     } else {
-        write.await
+        tokio::task::spawn_blocking(move || {
+            manager.read().write_instance(&target, instance, keystroke).map(|()| None)
+        }).await
     };
     match written {
         Ok(Ok(result)) => Ok(result),
@@ -643,7 +667,9 @@ async fn observe_injection_with_retry(
     let cli = agent_cli(state, session_id, agent_id);
     let codex = cli.as_deref() == Some("codex");
     let agy = matches!(cli.as_deref(), Some("antigravity" | "agy"));
-    let retry_gate = || codex || staged_text_in_pty(state, agent_id, receipt.instance_id, nonce, agy);
+    let agy_revision = agy.then(|| pre_write_baseline.submitted_input_revision(receipt.instance_id)).flatten();
+    let retry_gate = || codex || ((!agy || agy_revision.is_some())
+        && staged_text_in_pty(state, agent_id, receipt.instance_id, nonce, agy));
     let retry_keystroke = if codex { CodexAdapter::QUEUE_KEY } else { SUBMIT_KEYSTROKE };
     let screen = observe_submit(state, agent_id, receipt.submit_keystroke_issued,
         receipt.pty_output_after_write.as_deref(), &pre_write_baseline.change_offsets);
@@ -681,7 +707,7 @@ async fn observe_injection_with_retry(
             }
             let result = write_submit_retry(
                 state, agent_id, receipt.instance_id, retry_keystroke,
-                agy.then_some((&reader, nonce, since)),
+                agy_revision.map(|revision| (&reader, nonce, since, revision)),
             ).await;
             match result {
                 Ok(Some(rechecked)) => verdict = rechecked,
@@ -1525,6 +1551,118 @@ mod tests {
             state.pty_manager.read().record_output_for_test(AGENT_ID, format!("\n> {nonce}").as_bytes());
             nonce
         })
+    }
+
+    fn start_staged_agy_inject(state: &Arc<AppState>, app: Router) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+        let mut session = state.session_controller.read().get_session(SESSION_ID).unwrap();
+        session.agents.iter_mut().find(|agent| agent.id == AGENT_ID).unwrap().config.cli = "antigravity".into();
+        state.session_controller.read().insert_test_session(session);
+        let history = state.storage.base_dir().join("transcript-test-home/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("history.jsonl"), []).unwrap();
+        let pty = state.pty_manager.read();
+        pty.resize(AGENT_ID, 120, 40).unwrap();
+        pty.record_output_for_test(AGENT_ID, include_bytes!("../../delivery/fixtures/agy-pty-composer-empty.bin"));
+        drop(pty);
+        install_single_read_window(state);
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let fixture_state = Arc::clone(&state);
+            let stage = tokio::spawn(async move {
+                let nonce = written_nonce(&fixture_state).await;
+                let screen = format!("\x1b[2J\x1b[H> {nonce}\r\n────\r\n? for shortcuts\r\n");
+                assert!(AntigravityAdapter::composer_has_staged_text(screen.as_bytes(), (120, 40), &nonce));
+                fixture_state.pty_manager.read().record_output_for_test(AGENT_ID, screen.as_bytes());
+            });
+            let response = post_inject(app, "/api/sessions/inject-test/inject",
+                json!({"target_agent_id":AGENT_ID,"message":"stalled Agy composer"})).await;
+            stage.await.unwrap();
+            response
+        })
+    }
+
+    fn enter_writes(state: &AppState) -> usize {
+        writes(state).iter().filter(|bytes| bytes.as_slice() == SUBMIT_KEYSTROKE).count()
+    }
+
+    #[tokio::test]
+    async fn agy_retry_timeout_cancels_enter_waiting_for_the_writer() {
+        let (_temp, app, state) = setup_test_app();
+        let session = state.pty_manager.read().session_for_writer_test(AGENT_ID);
+        let (release, held) = std::sync::mpsc::channel();
+        let (locked, locked_rx) = tokio::sync::oneshot::channel();
+        let (holder, holder_rx) = tokio::sync::oneshot::channel();
+        install_before_submit_retry_hook(&state, async move {
+            let worker = tokio::task::spawn_blocking(move || session.with_writer_for_test(|| {
+                locked.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).expect("test releases the writer");
+            }));
+            locked_rx.await.unwrap();
+            holder.send(worker).unwrap();
+        });
+
+        let (status, response) = tokio::time::timeout(Duration::from_secs(5), start_staged_agy_inject(&state, app))
+            .await.expect("unclaimed retry returns while the writer is held").unwrap();
+        let writer = tokio::time::timeout(Duration::from_secs(1), holder_rx)
+            .await.expect("retry reached the writer barrier").unwrap();
+        let manager = Arc::clone(&state.pty_manager);
+        let input = tokio::task::spawn_blocking(move || manager.read().write(AGENT_ID, b"intervening input").unwrap());
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        input.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["submit_confirmation_basis"], "transcript-pending");
+        assert_eq!(response["submit_attempts"], 1);
+        assert_eq!(enter_writes(&state), 1, "a timed-out retry must never reach the PTY");
+    }
+
+    #[tokio::test]
+    async fn agy_retry_timeout_waits_for_claimed_enter_and_reports_its_byte() {
+        let (_temp, app, state) = setup_test_app();
+        let session = state.pty_manager.read().session_for_writer_test(AGENT_ID);
+        let retry = Arc::clone(&session);
+        let (armed, armed_rx) = tokio::sync::oneshot::channel();
+        install_before_submit_retry_hook(&state, async move {
+            retry.pause_submit_after_payload_for_test();
+            armed.send(()).unwrap();
+        });
+        let mut injection = start_staged_agy_inject(&state, app);
+        tokio::time::timeout(Duration::from_secs(5), armed_rx)
+            .await.expect("retry armed the claimed-writer barrier").unwrap();
+        let claimed = Arc::clone(&session);
+        assert!(tokio::task::spawn_blocking(move || claimed.wait_for_submit_payload_for_test()).await.unwrap());
+        let response = tokio::time::timeout(TRANSCRIPT_POLL + Duration::from_millis(100), &mut injection).await;
+        session.resume_submit_for_test();
+        assert!(response.is_err(), "the response must wait for the claimed writer");
+        let (status, response) = injection.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["submit_attempts"], 2);
+        assert_eq!(response["submit_bytes_written"], 2);
+        assert_eq!(response["submit_retry_keystroke"], "enter");
+        assert_eq!(enter_writes(&state), 2);
+    }
+
+    #[tokio::test]
+    async fn agy_staged_retry_fast_path_writes_one_enter() {
+        let (_temp, app, state) = setup_test_app();
+        let (status, response) = start_staged_agy_inject(&state, app).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["submit_attempts"], 2);
+        assert_eq!(response["submit_bytes_written"], 2);
+        assert_eq!(enter_writes(&state), 2);
+    }
+
+    #[tokio::test]
+    async fn agy_staged_retry_skips_an_intervening_input_revision() {
+        let (_temp, app, state) = setup_test_app();
+        let manager = Arc::clone(&state.pty_manager);
+        install_before_submit_retry_hook(&state, async move {
+            manager.read().write(AGENT_ID, b"intervening input").unwrap();
+        });
+        let (status, response) = start_staged_agy_inject(&state, app).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["submit_attempts"], 1);
+        assert_eq!(enter_writes(&state), 1);
     }
 
     #[tokio::test]

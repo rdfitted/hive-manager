@@ -99,9 +99,18 @@ describe('LaunchComposer controls', () => {
     expect(view.onsmoke).toHaveBeenCalledOnce();
     expect(view.onlaunch).not.toHaveBeenCalled();
   });
-  it.each([{ launching: true }, { projectPath: ' ' }, { mode: 'templates' }])('disables Smoke and Launch together for %j', (overrides) => {
+  it.each([{ launching: true }, { preferencesPending: true }, { projectPath: ' ' }, { mode: 'templates' }])('disables Smoke and Launch together for %j', (overrides) => {
     const view = composer('hive', overrides);
     for (const name of ['Launch', 'Smoke Test']) expect((view.getByRole('button', { name: new RegExp(`^${name}`) }) as HTMLButtonElement).disabled).toBe(true);
+  });
+  it('suppresses native form submit and keyboard shortcuts while preferences are pending', async () => {
+    const view = composer('hive', { preferencesPending: true });
+    const launch = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    const editor = view.getByLabelText('What would you like to work on?');
+    await fireEvent.submit(launch.form!);
+    await fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+    await fireEvent.keyDown(editor, { key: 'Enter', metaKey: true });
+    expect(view.onlaunch).not.toHaveBeenCalled();
   });
   it.each(['ctrlKey', 'metaKey'])('%s+Enter launches; plain Enter and IME Enter do not', async (modifier) => {
     const view = composer();

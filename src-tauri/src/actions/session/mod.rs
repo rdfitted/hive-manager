@@ -727,9 +727,13 @@ impl Action for LaunchHiveV2 {
         let config: HiveLaunchConfig = deserialize_input(input)?;
         let session = {
             let controller = ctx.state.session_controller.read();
-            controller
-                .launch_hive_v2(config)
-                .map_err(ActionError::from)?
+            match &ctx.hive_launch_preferences {
+                Some(snapshot) => {
+                    controller.launch_hive_v2_with_preferences(config, Some(snapshot.clone()))
+                }
+                None => controller.launch_hive_v2(config),
+            }
+            .map_err(ActionError::from)?
         };
         serde_json::to_value(session)
             .map_err(|e| ActionError::internal(format!("Failed to serialize session: {}", e)))

@@ -18,6 +18,7 @@
   export let templatesLoading = false;
   export let templatesError: string | null = null;
   export let launching = false;
+  export let preferencesPending = false;
   export let error = '';
   export let onmode: (mode: string) => void;
   export let onvalue: (value: string) => void;
@@ -58,16 +59,25 @@
 
   $: projectName = projectPath.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Choose folder';
   $: minWorkers = mode === 'fusion' || mode === 'debate' ? Math.min(2, workerCount) : 1;
+  $: submitDisabled = launching || preferencesPending || !projectPath.trim() || mode === 'templates';
+
+  function handleSubmit() {
+    if (!preferencesPending) onlaunch();
+  }
+
+  function handleSmoke() {
+    if (!submitDisabled) onsmoke();
+  }
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
       event.preventDefault();
-      if (!launching && projectPath.trim() && mode !== 'templates') onlaunch();
+      if (!submitDisabled) onlaunch();
     }
   }
 </script>
 
-<form class="launch-composer" class:landing on:submit|preventDefault={onlaunch}>
+<form class="launch-composer" class:landing on:submit|preventDefault={handleSubmit}>
   <label class="task-label" for="launch-task">What would you like to work on?</label>
   <div class="composer-input lattice-forced-colors-boundary" role="group" aria-label="Launch composer" on:pointerdown={focusCard}>
     <textarea
@@ -174,9 +184,9 @@
         <button type="button" class="lattice-btn lattice-btn--ghost" on:click={onadvanced} disabled={launching}>Advanced</button>
       {/if}
       <span class="hint quiet-hint" id="launch-submit-hint">Ctrl/Cmd+Enter to launch · Enter for a new line</span>
-      {#if showSmoke}<button type="button" class="lattice-btn lattice-btn--secondary smoke" on:click={onsmoke} disabled={launching || !projectPath.trim() || mode === 'templates'}>Smoke Test</button>{/if}
+      {#if showSmoke}<button type="button" class="lattice-btn lattice-btn--secondary smoke" on:click={handleSmoke} disabled={submitDisabled}>Smoke Test</button>{/if}
       {#if oncancel}<button type="button" class="lattice-btn lattice-btn--secondary" on:click={oncancel} disabled={launching}>Cancel</button>{/if}
-      <button type="submit" class="lattice-btn composer-send" title="Launch (Ctrl/Cmd+Enter)" disabled={launching || !projectPath.trim() || mode === 'templates'} aria-busy={launching}>
+      <button type="submit" class="lattice-btn composer-send" title="Launch (Ctrl/Cmd+Enter)" disabled={submitDisabled} aria-busy={launching}>
         {#if landing}<Glyph name="send" size={14} /><span class="sr-only">{launching ? 'Launching...' : 'Launch'}</span>{:else}{launching ? 'Launching...' : 'Launch'}{/if}
       </button>
     </div>

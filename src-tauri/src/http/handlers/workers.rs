@@ -335,36 +335,82 @@ fn parent_plan_task_id(state: &AppState, session_id: &str, parent_id: &str) -> O
 fn resolve_worker_execution_for_request(
     state: &AppState,
     session: &Session,
-    parent_id: Option<&str>,
-    task_id: Option<&str>,
-    requested_model: Option<&str>,
-    requested_flags: Option<&[String]>,
-) -> Option<ResolvedWorkerExecution> {
-    if !session.execution_policy.tier_policy.enabled {
-        return None;
+    graph: Option<&TaskGraph>,
+    request: &AddWorkerRequest,
+    bound_selection: Option<(&str, &str, &[String])>,
+) -> Result<Option<ResolvedWorkerExecution>, ApiError> {
+    let policy = &session.execution_policy.tier_policy;
+    if !policy.enabled {
+        return Ok(None);
     }
 
-    let actual_parent_id = parent_id
-        .map(ToString::to_string)
+    let actual_parent_id = request
+        .parent_id
+        .clone()
         .unwrap_or_else(|| format!("{}-queen", session.id));
-    let parent = session
+    let Some(parent) = session
         .agents
         .iter()
-        .find(|agent| agent.id == actual_parent_id)?;
+        .find(|agent| agent.id == actual_parent_id)
+    else {
+        return Ok(None);
+    };
+    let task_id = request.task_id.as_deref();
+    let is_queen = matches!(parent.role, AgentRole::Queen);
+    if let (true, Some((provider, model, flags))) = (is_queen, bound_selection) {
+        let (tier, mut source) = task_tier(policy, graph, task_id);
+        let (effective_model, flags) =
+            CliRegistry::resolve_model_and_flags(provider, Some(model), None, flags);
+        if request.cli.is_some() || request.model.is_some() || request.flags.is_some() {
+            source = TierResolutionSource::Override;
+        }
+        return Ok(Some(ResolvedWorkerExecution {
+            executed_as: ExecutedAs {
+                provider: provider.to_string(),
+                tier,
+                model: effective_model.unwrap_or_else(|| model.to_string()),
+                flags,
+                channel: ExecutionChannel::Hive,
+                source,
+            },
+            parent_tier: parent_tier(&parent.role, graph, None).0,
+        }));
+    }
+
     let provider = parent.config.cli.as_str();
     let parent_task_id = parent_plan_task_id(state, &session.id, &actual_parent_id);
-    let graph = read_tier_graph(state, &session.id);
-
-    resolve_worker_execution(
-        &session.execution_policy.tier_policy,
+    let execution = resolve_worker_execution(
+        policy,
         provider,
         &parent.role,
-        graph.as_ref(),
+        graph,
         parent_task_id.as_deref(),
         task_id,
-        requested_model,
-        requested_flags,
-    )
+        request.model.as_deref(),
+        request.flags.as_deref(),
+    );
+    let pinned_provider = request
+        .cli
+        .as_deref()
+        .or(bound_selection.map(|(provider, _, _)| provider));
+    if let Some(requested) =
+        pinned_provider.filter(|requested| *requested != provider && (execution.is_some() || !is_queen))
+    {
+        return Err(ApiError::conflict_with_details(
+            format!(
+                "Tier routing requires the parent provider `{provider}`. This dispatch pins `{requested}`."
+            ),
+            HashMap::from([
+                (
+                    "reason".to_string(),
+                    json!("cli_conflicts_with_inherited_provider"),
+                ),
+                ("requested_cli".to_string(), json!(requested)),
+                ("inherited_cli".to_string(), json!(provider)),
+            ]),
+        ));
+    }
+    Ok(execution)
 }
 
 fn plan_task_id_from_task_file(path: &FsPath) -> Option<String> {
@@ -639,23 +685,22 @@ fn parse_principal_slot_index(binding: &str) -> Option<usize> {
         let index: usize = rest.parse().ok()?;
         return index.checked_sub(1);
     }
-    if trimmed.len() > "worker-".len() && trimmed[..7].eq_ignore_ascii_case("worker-") {
-        let index: usize = trimmed[7..].parse().ok()?;
+    let prefix = "worker-";
+    if trimmed.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        let index: usize = trimmed[prefix.len()..].parse().ok()?;
         return index.checked_sub(1);
     }
     None
 }
 
-fn binding_role_for_task(
-    state: &AppState,
-    session_id: &str,
+fn binding_role_for_task<'a>(
+    graph: Option<&'a TaskGraph>,
     task_id: Option<&str>,
-) -> Option<String> {
+) -> Option<&'a str> {
     let task_id = task_id?;
-    let graph = read_tier_graph(state, session_id)?;
-    let node = graph.nodes.iter().find(|node| node.id == task_id)?;
+    let node = graph?.nodes.iter().find(|node| node.id == task_id)?;
     match &node.binding {
-        BindingRef::Role(role) => Some(role.clone()),
+        BindingRef::Role(role) => Some(role),
         BindingRef::Zone(_) => None,
     }
 }
@@ -672,21 +717,19 @@ fn resolve_worker_cli_model_flags(
     requested_flags: Option<&[String]>,
     role_type: &str,
     bound_role: Option<&str>,
-    principal_slots: &[AgentConfig],
+    bound_slot: Option<&AgentConfig>,
     snapshot: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
     principal_defaults: Option<&AgentConfig>,
 ) -> (String, Option<String>, Vec<String>) {
     let mut base: Option<(String, Option<String>, Vec<String>)> = None;
 
     // Step 2: bound plan slot via task_id + BindingRef::Role
-    if let Some(slot_index) = bound_role.and_then(parse_principal_slot_index) {
-        if let Some(slot) = principal_slots.get(slot_index) {
-            let model = slot
-                .model
-                .clone()
-                .or_else(|| CliRegistry::default_model(&slot.cli).map(ToString::to_string));
-            base = Some((slot.cli.clone(), model, slot.flags.clone()));
-        }
+    if let Some(slot) = bound_slot {
+        let model = slot
+            .model
+            .clone()
+            .or_else(|| CliRegistry::default_model(&slot.cli).map(ToString::to_string));
+        base = Some((slot.cli.clone(), model, slot.flags.clone()));
     }
 
     // Step 3: session snapshot role preference (never reads the live preference file)
@@ -766,19 +809,6 @@ pub async fn add_worker(
 ) -> Result<(StatusCode, Json<AddWorkerResponse>), ApiError> {
     validate_session_id(&session_id)?;
 
-    let AddWorkerRequest {
-        role_type,
-        label,
-        name,
-        description,
-        cli: requested_cli,
-        model: requested_model,
-        flags: requested_flags,
-        initial_task,
-        task_id,
-        parent_id,
-    } = req;
-
     let (principal_defaults, session, principal_slots, prefs_snapshot) = {
         let controller = state.session_controller.read();
         let defaults = controller.get_session_principal_defaults(&session_id);
@@ -791,54 +821,39 @@ pub async fn add_worker(
         .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
     let session = session
         .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
+    let prefs_snapshot = prefs_snapshot.map_err(|_| {
+        ApiError::internal(crate::session::SessionController::FROZEN_MODEL_PREFERENCES_UNAVAILABLE)
+    })?;
 
-    let bound_role = binding_role_for_task(&state, &session_id, task_id.as_deref());
-    let requested_cli_for_conflict = requested_cli.clone();
+    let graph = (req.task_id.is_some() || session.execution_policy.tier_policy.enabled)
+        .then(|| read_tier_graph(&state, &session_id))
+        .flatten();
+    let bound_role = binding_role_for_task(graph.as_ref(), req.task_id.as_deref());
+    let bound_slot = bound_role
+        .and_then(parse_principal_slot_index)
+        .and_then(|index| principal_slots.get(index));
     let (mut cli, mut model, mut flags) = resolve_worker_cli_model_flags(
-        requested_cli.as_deref(),
-        requested_model.as_deref(),
-        requested_flags.as_deref(),
-        &role_type,
-        bound_role.as_deref(),
-        &principal_slots,
+        req.cli.as_deref(),
+        req.model.as_deref(),
+        req.flags.as_deref(),
+        &req.role_type,
+        bound_role,
+        bound_slot,
         prefs_snapshot.as_ref(),
         Some(&principal_defaults),
     );
     validate_cli(&cli)?;
+    let bound_selection = bound_slot
+        .and(model.as_deref())
+        .map(|model| (cli.as_str(), model, flags.as_slice()));
     let tier_execution = resolve_worker_execution_for_request(
         &state,
         &session,
-        parent_id.as_deref(),
-        task_id.as_deref(),
-        requested_model.as_deref(),
-        requested_flags.as_deref(),
-    );
+        graph.as_ref(),
+        &req,
+        bound_selection,
+    )?;
     if let Some(execution) = tier_execution.as_ref() {
-        // A sub-worker inherits its parent's provider, so tier routing overrides the
-        // resolved CLI. Silently discarding an *explicitly requested* CLI would hand the
-        // caller a worker on a different harness than it asked for, so surface the
-        // conflict instead of resolving it quietly.
-        if let Some(requested) = requested_cli_for_conflict.as_deref() {
-            if requested != execution.executed_as.provider.as_str() {
-                let mut details = HashMap::new();
-                details.insert(
-                    "reason".to_string(),
-                    json!("cli_conflicts_with_inherited_provider"),
-                );
-                details.insert("requested_cli".to_string(), json!(requested));
-                details.insert(
-                    "inherited_cli".to_string(),
-                    json!(execution.executed_as.provider),
-                );
-                return Err(ApiError::conflict_with_details(
-                    format!(
-                        "Tier routing is enabled and a sub-worker inherits its parent's provider `{}`,                          but `{requested}` was requested. Omit `cli` to inherit, or disable tier routing.",
-                        execution.executed_as.provider
-                    ),
-                    details,
-                ));
-            }
-        }
         cli = execution.executed_as.provider.clone();
         model = Some(execution.executed_as.model.clone());
         flags = execution.executed_as.flags.clone();
@@ -846,6 +861,17 @@ pub async fn add_worker(
     let dispatch_tiers = tier_execution
         .as_ref()
         .map(|execution| (execution.parent_tier, execution.executed_as.tier));
+
+    let AddWorkerRequest {
+        role_type,
+        label,
+        name,
+        description,
+        initial_task,
+        task_id,
+        parent_id,
+        ..
+    } = req;
 
     // Build role
     let role_label = label.unwrap_or_else(|| {
@@ -2386,6 +2412,131 @@ mod tests {
     }
 
     #[test]
+    fn principal_slot_index_handles_unicode_and_ascii_prefixes() {
+        assert_eq!(parse_principal_slot_index("designéquipe"), None);
+        assert_eq!(parse_principal_slot_index("WORKER-3"), Some(2));
+        assert_eq!(parse_principal_slot_index("P1"), Some(0));
+        assert_eq!(parse_principal_slot_index("p2"), Some(1));
+        for invalid in ["P0", "WORKER-0", "worker-", "P"] {
+            assert_eq!(parse_principal_slot_index(invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_routing_keeps_the_queens_bound_slot_and_queued_tuple() {
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(true);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = true;
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::None;
+        session.execution_policy.tier_policy.ladder.insert(
+            "antigravity".to_string(),
+            crate::cli::resolve_tier_ladder(directory.path(), None),
+        );
+        let queen = &mut session.agents[0];
+        queen.id = "session-queen".to_string();
+        queen.role = AgentRole::Queen;
+        queen.parent_id = None;
+        queen.config.cli = "antigravity".to_string();
+        queen.config.model = Some("gemini-4-neon-high".to_string());
+
+        let slot_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"medium\"".to_string(),
+        ];
+        let mut configured_flags = slot_flags.clone();
+        configured_flags.push("--model=gpt-6-luna".to_string());
+        {
+            let controller = state.session_controller.read();
+            controller.set_session_principal_slots(
+                &session.id,
+                vec![
+                    queen.config.clone(),
+                    AgentConfig {
+                        cli: "codex".to_string(),
+                        model: Some("gpt-6.2-sol".to_string()),
+                        flags: configured_flags,
+                        ..AgentConfig::default()
+                    },
+                ],
+            ).unwrap();
+            controller.insert_test_session(session);
+        }
+
+        let mut bound = node("T-bound", NodeKind::Task, TaskTier::High);
+        bound.binding = BindingRef::Role("P2".to_string());
+        let mut unavailable_slot = node("T-unbound", NodeKind::Task, TaskTier::High);
+        unavailable_slot.binding = BindingRef::Role("P3".to_string());
+        let mut child = node("T-child", NodeKind::Task, TaskTier::Low);
+        child.binding = bound.binding.clone();
+        StateManager::new(state.storage.session_dir("session"))
+            .write_work_graph(&TaskGraph::new(
+                vec![bound, unavailable_slot, child],
+                Vec::new(),
+            ))
+            .unwrap();
+
+        let post = |body: Value| {
+            add_worker(
+                State(Arc::clone(&state)),
+                Path("session".to_string()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let (_, Json(bound)) = post(json!({ "role_type": "researcher", "task_id": "T-bound" }))
+            .await
+            .unwrap_or_else(|error| panic!("bound spawn: {}", error.message));
+        let (_, Json(unbound)) = post(json!({ "role_type": "researcher", "task_id": "T-unbound" }))
+            .await
+            .unwrap_or_else(|error| panic!("unbound spawn: {}", error.message));
+        for requested_cli in [Some("codex"), None] {
+            let conflict = post(json!({
+                "role_type": "researcher",
+                "task_id": "T-child",
+                "parent_id": unbound.worker_id,
+                "cli": requested_cli,
+            }))
+            .await
+            .expect_err("a non-Queen parent must keep its inherited provider");
+            assert_eq!(conflict.status, StatusCode::CONFLICT);
+            assert_eq!(
+                conflict.details.unwrap()["reason"],
+                "cli_conflicts_with_inherited_provider"
+            );
+        }
+
+        let roster = state.session_controller.read().get_session("session").unwrap();
+        let queue = state.queue_manager.queue_snapshot("session").unwrap();
+        for (id, provider, model, flags) in [
+            (bound.worker_id, "codex", "gpt-6.2-sol", slot_flags),
+            (
+                unbound.worker_id,
+                "antigravity",
+                "gemini-4-neon-high",
+                Vec::new(),
+            ),
+        ] {
+            let worker = roster.agents.iter().find(|agent| agent.id == id).unwrap();
+            assert_eq!(worker.config.cli, provider);
+            assert_eq!(worker.config.model.as_deref(), Some(model));
+            assert_eq!(worker.config.flags, flags);
+            let row = queue.rows.iter().find(|row| row.worker_id == id).unwrap();
+            assert_eq!(
+                row.payload["executed_as"],
+                json!(ExecutedAs {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    flags,
+                    tier: TaskTier::High,
+                    channel: ExecutionChannel::Hive,
+                    source: TierResolutionSource::Node,
+                })
+            );
+        }
+        assert_eq!(queue.rows.len(), 2);
+    }
+
+    #[test]
     fn tier_routing_for_antigravity_parent_resolves_agy_preset() {
         use crate::orchestrator::work_graph::schema::{
             NodeContract, NodeStatus, WorkNode,
@@ -2430,14 +2581,23 @@ mod tests {
             .write_work_graph(&graph)
             .unwrap();
 
+        let request = |task_id| {
+            serde_json::from_value(json!({
+                "role_type": "backend",
+                "parent_id": "session-queen",
+                "task_id": task_id,
+            }))
+            .unwrap()
+        };
+        let graph = read_tier_graph(&state, &session.id);
         let high = resolve_worker_execution_for_request(
             &state,
             &session,
-            Some("session-queen"),
-            Some("T-high"),
-            None,
+            graph.as_ref(),
+            &request("T-high"),
             None,
         )
+        .unwrap_or_else(|error| panic!("{}", error.message))
         .expect("antigravity parent must resolve high tier");
         assert_eq!(high.executed_as.provider, "antigravity");
         assert_eq!(high.executed_as.model, "gemini-4-neon-high");
@@ -2446,11 +2606,11 @@ mod tests {
         let critical = resolve_worker_execution_for_request(
             &state,
             &session,
-            Some("session-queen"),
-            Some("T-crit"),
-            None,
+            graph.as_ref(),
+            &request("T-crit"),
             None,
         )
+        .unwrap_or_else(|error| panic!("{}", error.message))
         .expect("antigravity parent must resolve critical tier");
         assert_eq!(critical.executed_as.provider, "antigravity");
         assert_eq!(critical.executed_as.model, "gemini-pro-orchestrator-neon");
