@@ -1961,6 +1961,23 @@ mod first_finish_tests {
     }
 
     #[test]
+    fn exhaustion_before_a_reopen_does_not_fail_the_reopened_node() {
+        let exhausted = |seconds| {
+            let mut finalized = event(EventType::WorkerFinalized, seconds);
+            finalized.payload["outcome"] = serde_json::json!("exhausted");
+            finalized
+        };
+        let reopen = GraphMutationDelta { before: graph(NodeStatus::Failed), ..reopened() };
+        let result = project(&[event(EventType::WorkerClaimed, 0), exhausted(1)], &[reopen.clone()], &[]);
+        assert_ne!(task(&result).status, RuntimeOutcomeStatus::Failed);
+        assert_eq!(task(&result).finished_at, None);
+        // Control: exhaustion after the reopen still fails the node.
+        let result = project(&[event(EventType::WorkerClaimed, 0), exhausted(40)], &[reopen], &[]);
+        assert_eq!(task(&result).status, RuntimeOutcomeStatus::Failed);
+        assert_eq!(task(&result).finished_at, Some(at(40)));
+    }
+
+    #[test]
     fn first_finish_reopened_node_takes_the_new_finish_and_keeps_old_audit() {
         let facts = vec![fact(1, false), fact(40, false), fact(60, true)];
         let result = project(&[event(EventType::WorkerClaimed, 0)], &[reopened()], &facts);

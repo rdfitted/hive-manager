@@ -723,8 +723,10 @@ impl QueueRepo {
     /// A row is claimable when it is `queued`, OR it is `running` but its heartbeat is
     /// stale (older than `stuck_cutoff_ms`) or absent, its explicit task binding is resolved,
     /// every dependency recorded for its task has at least one successfully completed queue row
-    /// (`finalized` with `last_status = 'completed'`) in the same session, and no materialized `serialize` peer is running. Returns `true` iff THIS call
-    /// won the claim (`conn.changes() == 1`). Resolution, readiness, and conflicts are
+    /// (`finalized` with `last_status = 'completed'`) in the same session, or a validated
+    /// external completion when that prerequisite has no queue row at all, and no materialized
+    /// `serialize` peer is running. Returns `Some(attempts)` iff THIS call won the claim
+    /// (`conn.changes() == 1`) and `None` otherwise. Resolution, readiness, and conflicts are
     /// correlated `NOT EXISTS` predicates inside this same atomic statement; none is authorized
     /// by a check-then-claim pre-read.
     ///

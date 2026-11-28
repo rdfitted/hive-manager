@@ -1508,9 +1508,14 @@ mod tests {
         let mut running = node("T1", NodeKind::Task, TaskTier::Medium);
         running.status = NodeStatus::Running;
         let ready = node("T2", NodeKind::Task, TaskTier::Medium);
+        // A queued dependent of the same failed prerequisite must stay excluded.
+        let blocked = node("T3", NodeKind::Task, TaskTier::Medium);
         let graph = TaskGraph::new(
-            vec![prerequisite, running, ready],
-            vec![WorkEdge::new("T0", "T1", EdgeKind::DependsOn, EdgeProvenance::Planner)],
+            vec![prerequisite, running, ready, blocked],
+            vec![
+                WorkEdge::new("T0", "T1", EdgeKind::DependsOn, EdgeProvenance::Planner),
+                WorkEdge::new("T0", "T3", EdgeKind::DependsOn, EdgeProvenance::Planner),
+            ],
         );
         let projected = conflict_analysis_projection(graph);
         assert_eq!(checkpoint_aware_claimable_nodes(&projected), vec!["T1", "T2"]);
