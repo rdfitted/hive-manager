@@ -179,6 +179,13 @@ const explicitTemplate = {
     { role: 'principal', cli: 'antigravity', model: 'gemini-4-carbon-high', prompt_template: '' },
   ],
 };
+const carbonPreset = {
+  provider: 'antigravity',
+  id: 'agy-gemini-4-carbon-high',
+  label: 'Gemini 4 Carbon (High)',
+  model: 'gemini-4-carbon-high',
+  flags: [],
+};
 
 function renderDeferredLaunch(...requests: Promise<Response>[]) {
   const fetchMock = vi.fn(async (url: string) => {
@@ -189,6 +196,9 @@ function renderDeferredLaunch(...requests: Promise<Response>[]) {
     }
     if (url.includes('/api/templates')) {
       return jsonResponse({ templates: [queenOnlyTemplate, explicitTemplate], role_packs: [] });
+    }
+    if (url.includes('/api/preset-catalogue')) {
+      return jsonResponse({ presets: [carbonPreset] });
     }
     return jsonResponse({ clis: [], presets: [] });
   });
@@ -291,31 +301,63 @@ describe('LaunchDialog preference request and generated rows', () => {
     expect(view.launchHive).not.toHaveBeenCalled();
   });
 
-  it('guards Advanced submit until its only principal becomes explicit', async () => {
+  it.each([
+    { field: 'label', selector: '#launch-principal-0-label', value: 'My principal', worker: { label: 'My principal' } },
+    { field: 'specialization', selector: '#launch-principal-0-role', value: 'backend', worker: { role: { role_type: 'backend' } } },
+  ])('keeps the only generated principal pending after a $field edit', async ({ field, selector, value, worker }) => {
     const request = deferredResponse();
     const view = renderDeferredLaunch(request.promise);
     await view.choosePreset(queenOnlyTemplate.id);
     await fireEvent.click(view.getByRole('button', { name: 'Advanced' }));
     const launch = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
     const smoke = view.getByRole('button', { name: 'Smoke Test' }) as HTMLButtonElement;
+    const input = view.container.querySelector(selector)!;
+    const edit = field === 'label' ? fireEvent.input : fireEvent.change;
+    await edit(input, { target: { value } });
+
     await fireEvent.submit(launch.form!);
     await fireEvent.click(smoke);
     expect(view.launchHive).not.toHaveBeenCalled();
     expect([launch.disabled, smoke.disabled]).toEqual([true, true]);
 
-    const specialization = view.getByLabelText('Specialization', { selector: '#launch-principal-0-role' });
-    await fireEvent.change(specialization, { target: { value: 'backend' } });
-    await fireEvent.change(specialization, { target: { value: 'principal' } });
+    request.resolve(jsonResponse(modelPreferencesContractFixture));
+    await waitFor(() => expect(launch.disabled).toBe(false));
+    await fireEvent.click(launch);
+    expect(view.launchHive).toHaveBeenCalledOnce();
+    expect(view.launchedTuples()).toEqual(fixtureTuples().slice(0, 1));
+    expect(view.launchHive.mock.lastCall?.[0].detail.workers[0]).toMatchObject(worker);
+  });
+
+  it.each([
+    { choice: 'CLI', tuple: { cli: 'codex', model: 'gpt-6.2-sol', flags: ['-c', 'model_reasoning_effort="medium"'] } },
+    { choice: 'matching model preset', tuple: { cli: 'antigravity', model: carbonPreset.model, flags: carbonPreset.flags } },
+  ])('allows pending launch after an explicit $choice selection', async ({ choice, tuple }) => {
+    const request = deferredResponse();
+    const view = renderDeferredLaunch(request.promise);
+    await view.choosePreset(queenOnlyTemplate.id);
+    await fireEvent.click(view.getByRole('button', { name: 'Advanced' }));
+    const launch = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    const smoke = view.getByRole('button', { name: 'Smoke Test' }) as HTMLButtonElement;
+    if (choice === 'CLI') {
+      const cli = view.getByLabelText('CLI', { selector: '#launch-principal-0-cli' });
+      await fireEvent.change(cli, { target: { value: tuple.cli } });
+    } else {
+      const preset = view.getByLabelText('Model & Effort', { selector: '#launch-principal-0-preset' }) as HTMLSelectElement;
+      await waitFor(() => expect(preset.value).toBe(carbonPreset.id));
+      await fireEvent.change(preset, { target: { value: 'custom' } });
+      expect([launch.disabled, smoke.disabled]).toEqual([true, true]);
+      await fireEvent.change(preset, { target: { value: carbonPreset.id } });
+    }
     expect([launch.disabled, smoke.disabled]).toEqual([false, false]);
     await fireEvent.click(launch);
-    const explicit = [{ cli: 'antigravity', model: 'gemini-4-carbon-high', flags: [] }];
-    expect(view.launchedTuples()).toEqual(explicit);
+    expect(view.launchHive).toHaveBeenCalledOnce();
+    expect(view.launchedTuples()).toEqual([tuple]);
 
     request.resolve(jsonResponse(modelPreferencesContractFixture));
     await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
-    await fireEvent.click(launch);
+    await fireEvent.click(smoke);
     expect(view.launchHive).toHaveBeenCalledTimes(2);
-    expect(view.launchedTuples()).toEqual(explicit);
+    expect(view.launchedTuples()).toEqual([tuple]);
   });
 
   it('refreshes generated slots on reopen and preserves an edited sibling', async () => {
@@ -335,7 +377,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     next.resolve(jsonResponse(fixtureB));
     await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
-    expect(view.launchedTuples()).toEqual([fixtureTuples(fixtureB)[0], fixtureTuples()[1]]);
+    expect(view.launchedTuples()).toEqual(fixtureTuples(fixtureB).slice(0, 2));
     expect(view.launchHive.mock.lastCall?.[0].detail.workers[1].label).toBe('My edited principal');
   });
 

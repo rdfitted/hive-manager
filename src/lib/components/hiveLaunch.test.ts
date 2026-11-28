@@ -308,7 +308,8 @@ describe('default Hive launch contract', () => {
   it('hydrates each generated principal by its original slot and preserves explicit rows', () => {
     const offline = createDefaultHiveFormState().codingPrincipals;
     const edited = { ...offline[1], cli: 'claude', model: 'opus', flags: [], generatedSlot: undefined };
-    const rows = [offline[2], edited, offline[0]];
+    const metadata = { label: 'My principal', selectedRole: 'backend', promptTemplateOverride: 'Custom prompt' };
+    const rows = [offline[2], edited, { ...offline[0], ...metadata }];
     const hydrated = hydrateGeneratedCodingPrincipals(rows, modelPreferencesContractFixture);
 
     expect(hydrated.map((p) => [p.cli, p.model, p.flags, p.generatedSlot])).toEqual([
@@ -317,6 +318,7 @@ describe('default Hive launch contract', () => {
       ['antigravity', 'gemini-4-neon-high', [], 0],
     ]);
     expect(hydrated[1]).toBe(edited);
+    expect(hydrated[2]).toMatchObject(metadata);
     expect(hydrateGeneratedCodingPrincipals(hydrated, null)).toEqual(rows);
   });
 });

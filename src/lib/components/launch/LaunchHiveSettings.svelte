@@ -35,7 +35,7 @@
   export let handleTierRoutingToggle: (event: Event) => void;
 
   function updateCodingPrincipal(index: number, changes: Partial<CodingPrincipalFormConfig>) {
-    codingPrincipals[index] = { ...codingPrincipals[index], ...changes, generatedSlot: undefined };
+    codingPrincipals[index] = { ...codingPrincipals[index], ...changes };
   }
 </script>
 
@@ -280,7 +280,8 @@
                   </div>
                   <AgentConfigEditor
                     config={principal}
-                    on:change={(event) => updateCodingPrincipal(i, event.detail)}
+                    on:edit={({ detail: { kind, config: { label, cli, model, flags } } }) =>
+                      updateCodingPrincipal(i, kind === 'label' ? { label } : { cli, model, flags, generatedSlot: undefined })}
                     showLabel={true}
                     idPrefix={`launch-principal-${i}`}
                     {cliHealth}

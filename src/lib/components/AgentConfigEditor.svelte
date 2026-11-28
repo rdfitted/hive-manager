@@ -231,7 +231,11 @@
   export let cliHealthLoading: boolean = false;
   export let cliHealthError: string | null = null;
 
-  const dispatch = createEventDispatcher<{ change: AgentConfig }>();
+  type EditKind = 'label' | 'model';
+  const dispatch = createEventDispatcher<{
+    change: AgentConfig;
+    edit: { config: AgentConfig; kind: EditKind };
+  }>();
   let presetCatalogue: PresetCatalogueEntry[] = [];
   let presetCatalogueLoading = true;
   let presetCatalogueError: string | null = null;
@@ -316,6 +320,12 @@
             : 'Passes the agy model ID (effort included) through --model'
           : '';
 
+  function dispatchChange(kind: EditKind) {
+    const detail = { config, kind };
+    dispatch('change', detail.config);
+    dispatch('edit', detail);
+  }
+
   function handleCliChange(e: Event) {
     const target = e.target as HTMLSelectElement;
     const nextCli = target.value;
@@ -337,7 +347,7 @@
       model,
       flags,
     };
-    dispatch('change', config);
+    dispatchChange('model');
   }
 
   function handleLabelChange(e: Event) {
@@ -346,7 +356,7 @@
       ...config,
       label: target.value || undefined,
     };
-    dispatch('change', config);
+    dispatchChange('label');
   }
 
   function stripManagedEffortFlags(cli: string, flags: string[]): string[] {
@@ -407,7 +417,7 @@
       model: preset.model,
       flags: [...cleanedFlags, ...preset.flags],
     };
-    dispatch('change', config);
+    dispatchChange('model');
   }
 
   function handlePresetChange(e: Event): void {

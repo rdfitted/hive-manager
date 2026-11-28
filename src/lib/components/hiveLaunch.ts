@@ -395,9 +395,11 @@ export function hydrateGeneratedCodingPrincipals(
   principals: CodingPrincipalFormConfig[],
   preferences: ModelPreferencesResponse | null,
 ): CodingPrincipalFormConfig[] {
-  return principals.map((principal) => principal.generatedSlot === undefined
-    ? principal
-    : createDefaultCodingPrincipal(principal.generatedSlot, preferences));
+  return principals.map((principal) => {
+    if (principal.generatedSlot === undefined) return principal;
+    const { cli, model, flags } = createDefaultCodingPrincipal(principal.generatedSlot, preferences);
+    return { ...principal, cli, model, flags };
+  });
 }
 
 export function nextCodingPrincipalIndex(
