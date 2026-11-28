@@ -594,7 +594,7 @@ fn validate_candidate(
     }
 
     let normalized_model = CliRegistry::normalize_model(cli, raw_model);
-    if is_never_listed(never_set, cli, raw_model, normalized_model, effort.as_deref()) {
+    if is_excluded_model(never_set, raw_model) || is_excluded_model(never_set, normalized_model) {
         return Err((
             CandidateSkipReason::NeverListed,
             format!("Skipped never-listed model '{raw_model}' for CLI '{cli}'."),
@@ -639,28 +639,6 @@ fn validate_candidate(
 
 fn is_excluded_model(never_set: &HashSet<String>, model: &str) -> bool {
     never_set.contains(&model.to_ascii_lowercase())
-}
-
-fn is_never_listed(
-    never_set: &HashSet<String>,
-    cli: &str,
-    raw_model: &str,
-    normalized_model: &str,
-    effort: Option<&str>,
-) -> bool {
-    if is_excluded_model(never_set, raw_model) || is_excluded_model(never_set, normalized_model)
-    {
-        return true;
-    }
-    if cli == "antigravity" {
-        if let Some(eff) = effort {
-            let mapped = format!("{raw_model}-{eff}").to_ascii_lowercase();
-            if never_set.contains(&mapped) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn match_antigravity_preset(
@@ -1072,6 +1050,7 @@ fn select_codex_fallback<'a>(presets: &[&'a PresetDefinition]) -> Option<&'a Pre
         .find(|preset| Some(preset.model) == CliRegistry::default_model("codex"))
         .or_else(|| ordinary.clone().find(|preset| preset.model == "gpt-6-sol"))
         .or_else(|| ordinary.next())
+        .or_else(|| presets.iter().copied().find(|preset| preset.provider == "codex"))
 }
 
 fn preset_lineup_slot(preset: &PresetDefinition) -> LineupSlot {
@@ -1373,6 +1352,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn orchestrator_annotation_ignores_excluded_synthetic_effort_model() {
+        let (_dir, path) = write_fixture(r#"{
+            "schema_version": 1,
+            "never": [
+                "gemini-pro-orchestrator-neon-high",
+                "gemini-pro-orchestrator-argon",
+                "gemini-4-argon-high"
+            ],
+            "roles": {"principal_design": {"prefer": [
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-neon","effort":"high"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-neon"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-argon","effort":"high"},
+                {"cli":"antigravity","model":"gemini-4-argon","effort":"high"},
+                {"cli":"antigravity","model":"gemini-pro-orchestrator-neon","effort":"ultra"}
+            ]}}
+        }"#);
+        let snapshot = resolve_model_preferences_from_path(Some(&path), None);
+        let candidates = &snapshot.roles["principal_design"].candidates;
+        let annotated = &candidates[0];
+        assert_eq!(annotated.status, CandidateStatus::Ok);
+        assert_eq!(annotated, &candidates[1]);
+        assert_eq!(annotated.model, "gemini-pro-orchestrator-neon");
+        assert_eq!(
+            annotated.preset_id.as_deref(),
+            Some("agy-gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(annotated.effort, None);
+        assert!(annotated.flags.is_empty());
+        for candidate in &candidates[2..4] {
+            assert_eq!(candidate.reason, Some(CandidateSkipReason::NeverListed));
+        }
+        assert_eq!(
+            candidates[4].reason,
+            Some(CandidateSkipReason::EffortUnavailable)
+        );
+    }
+
     fn resolve_with_excluded_models(never: Vec<&str>) -> ModelPreferencesSnapshot {
         let fixture = serde_json::json!({"schema_version": 1, "never": never});
         let (_dir, path) = write_fixture(&fixture.to_string());
@@ -1397,6 +1414,31 @@ mod tests {
         }).unwrap();
         assert_eq!(snapshot.session_principal.model, first_allowed.model);
         assert!(snapshot.default_lineup.iter().any(|slot| slot.preset_id.as_deref() == Some(first_allowed.id)));
+    }
+
+    #[test]
+    fn flagged_codex_fallback_is_used_in_principal_and_lineup() {
+        let excluded = preset_catalogue()
+            .iter()
+            .filter(|preset| !["gpt-5.5", "gemini-4-neon-high"].contains(&preset.model))
+            .map(|preset| preset.model)
+            .collect();
+        let snapshot = resolve_with_excluded_models(excluded);
+        let flags = ["-c", r#"model_reasoning_effort="low""#];
+        let principal = &snapshot.session_principal;
+        assert_eq!(principal.cli, "codex");
+        assert_eq!(principal.model, "gpt-5.5");
+        assert_eq!(principal.preset_id.as_deref(), Some("codex-gpt-5-5-low"));
+        assert_eq!(principal.flags, flags);
+        assert!(snapshot.default_lineup.iter().any(|slot| {
+            slot.cli == "codex"
+                && slot.model == "gpt-5.5"
+                && slot.preset_id.as_deref() == Some("codex-gpt-5-5-low")
+                && slot.flags == flags
+        }));
+        assert!(!snapshot.warnings.iter().any(|warning| {
+            warning.code == PreferenceWarningCode::NeverListed && warning.message.contains("Codex")
+        }));
     }
 
     #[test]

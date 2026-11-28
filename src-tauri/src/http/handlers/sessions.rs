@@ -1876,7 +1876,8 @@ mod model_preferences_http_tests {
             let id = created["session_id"].as_str().unwrap();
             let session = controller.read().get_session(id).unwrap();
             assert_eq!(session.default_principal_model.as_deref(), Some("gemini-4-neon-high"));
-            assert_eq!(controller.read().get_session_principal_slots(id)[0].model.as_deref(), Some("gemini-4-neon-high"));
+            let slots = controller.read().get_session_principal_slots(id).unwrap();
+            assert_eq!(slots[0].model.as_deref(), Some("gemini-4-neon-high"));
             let saved = storage.load_model_preferences_snapshot(id).unwrap().unwrap();
             assert_eq!(saved.source.content_sha256, expected.source.content_sha256);
             let session_dir = project.path().join(".hive-manager").join(id);
@@ -1937,14 +1938,14 @@ mod model_preferences_http_tests {
         assert_eq!(after.state, session.state);
         assert_eq!(after.agents.iter().map(|agent| &agent.id).collect::<Vec<_>>(),
             session.agents.iter().map(|agent| &agent.id).collect::<Vec<_>>());
-        assert!(cold.read().get_session_principal_slots(id).is_empty());
+        assert!(cold.read().get_session_principal_slots(id).is_err());
 
         std::fs::remove_dir(slots_path).unwrap();
         cold.read().continue_after_planning(id).unwrap();
         let (_, restored, _) = crate::http::tests::setup_test_app_with_controller_at(
             storage_root.path().to_path_buf(),
         ).await;
-        let slots = restored.read().get_session_principal_slots(id);
+        let slots = restored.read().get_session_principal_slots(id).unwrap();
         assert_eq!(slots[1].cli, "codex");
         assert_eq!(slots[1].model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(slots[1].flags, ["-c", "model_reasoning_effort=\"high\""]);

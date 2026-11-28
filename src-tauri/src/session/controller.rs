@@ -1521,16 +1521,22 @@ impl SessionController {
     }
 
     /// Retrieve the configured principal slots (`P1..Pn`) for a session, loading
-    /// from disk if needed.
-    pub fn get_session_principal_slots(&self, session_id: &str) -> Vec<AgentConfig> {
+    /// from disk if needed. An absent sidecar is a legacy session with no slots.
+    pub fn get_session_principal_slots(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AgentConfig>, StorageError> {
         if let Some(slots) = self.principal_slots.read().get(session_id).cloned() {
-            return slots;
+            return Ok(slots);
         }
-        let loaded: Vec<AgentConfig> = self
-            .storage
-            .as_ref()
-            .and_then(|storage| storage.load_principal_slots(session_id).ok())
-            .unwrap_or_default()
+        let Some(storage) = &self.storage else {
+            return Ok(Vec::new());
+        };
+        let loaded: Vec<AgentConfig> = storage
+            .load_principal_slots(session_id)
+            .inspect_err(|error| {
+                tracing::error!(session_id, %error, "Cannot read configured principal slots");
+            })?
             .into_iter()
             .map(|slot| AgentConfig {
                 cli: slot.cli,
@@ -1548,7 +1554,7 @@ impl SessionController {
                 .write()
                 .insert(session_id.to_string(), loaded.clone());
         }
-        loaded
+        Ok(loaded)
     }
 
     /// Record a write-step as `Started`, returning its deterministic id. No-op (returns
@@ -9468,13 +9474,15 @@ Content-Type: application/json
 | role_type | string | Yes | Worker role: backend, frontend, coherence, simplify, reviewer, resolver, tester, code-quality, researcher |
 | cli | string | No | CLI override: claude, codex, cursor, or antigravity. Omit to inherit the session principal CLI (`{default_cli}`) or the bound plan slot / snapshot role preference. |
 | model | string | No | Model override (for example gemini-4-neon-high/gemini-pro-orchestrator for Antigravity, gpt-6.2-sol for Codex or fable/opus for Claude). Omit to inherit the bound plan slot, snapshot role, or principal model. |
-| flags | string[] | No | CLI flag override. Omit to inherit principal flags; send `[]` to clear them. |
+| flags | string[] | No | CLI flag override. Omit to inherit the bound plan slot, snapshot role, or principal flags. Send `[]` to clear them. |
 | name | string | No | Stable worker name; defaults to `Worker N (Role)` |
 | description | string | No | One-line task summary used for deterministic labels |
 | label | string | No | Legacy label field; kept as a fallback input |
 | initial_task | string | No | Initial task/prompt for the worker |
 | task_id | string | No | Exact stable plan task ID (for example `T6`). Copy it from `plan.md`; never infer it from prose. |
 | parent_id | string | No | Parent agent ID (defaults to Queen) |
+
+With tier routing enabled, nested workers inherit their parent's provider. A matching bound slot supplies omitted model and flags while tier routing still determines the dispatch tier. Incompatible provider pins return HTTP 409.
 
 {model_preferences_section}
 
@@ -10611,6 +10619,8 @@ Last updated: {timestamp}
         // Solo always owns a dedicated worker worktree. Persist the effective
         // topology so Prince fixer integration cherry-picks into that worktree.
         execution_policy.workspace_strategy = WorkspaceStrategy::IsolatedCell;
+        let model_preferences =
+            model_preferences.unwrap_or_else(|| self.snapshot_model_preferences());
 
         self.launch_solo_internal(
             project_path.clone(),
@@ -10627,7 +10637,7 @@ Last updated: {timestamp}
             execution_policy,
             config.agent_transports.clone(),
             config.retirement_settings.clone(),
-            model_preferences,
+            Some(model_preferences),
         )
     }
 
@@ -16199,8 +16209,17 @@ The backend composed and persisted the following authoritative skeleton before l
         Ok(None)
     }
 
-    fn backfill_hive_principal_slots(&self, session_id: &str, config: &HiveLaunchConfig) -> Result<(), String> {
-        if !config.workers.is_empty() && self.get_session_principal_slots(session_id).is_empty() {
+    fn backfill_hive_principal_slots(
+        &self,
+        session_id: &str,
+        config: &HiveLaunchConfig,
+    ) -> Result<(), String> {
+        if !config.workers.is_empty()
+            && self
+                .get_session_principal_slots(session_id)
+                .map_err(|error| format!("Cannot read configured principal slots: {error}"))?
+                .is_empty()
+        {
             self.set_session_principal_slots(session_id, config.workers.clone())
                 .map_err(|error| format!("Cannot persist principal slots: {error}"))?;
         }
@@ -22563,7 +22582,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         assert!(worker_content.contains("gpt-6.2-sol for Codex or fable/opus for Claude"));
         assert!(worker_content.contains("Omit to inherit the session principal CLI (`claude`)"));
         assert!(worker_content.contains("| flags | string[] | No |"));
-        assert!(worker_content.contains("Omit to inherit principal flags; send `[]` to clear them"));
+        assert!(worker_content.contains("Omit to inherit the bound plan slot, snapshot role, or principal flags. Send `[]` to clear them."));
         assert!(!worker_content.contains(r#"{\"role_type\": \"backend\", \"cli\""#));
         assert!(worker_content.contains("absolute `task_file` returned by the API"));
         assert!(worker_content.contains(r#""completed_nodes":["T0"]"#));

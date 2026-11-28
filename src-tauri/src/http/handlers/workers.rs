@@ -379,7 +379,7 @@ fn resolve_worker_execution_for_request(
 
     let provider = parent.config.cli.as_str();
     let parent_task_id = parent_plan_task_id(state, &session.id, &actual_parent_id);
-    let execution = resolve_worker_execution(
+    let mut execution = resolve_worker_execution(
         policy,
         provider,
         &parent.role,
@@ -409,6 +409,12 @@ fn resolve_worker_execution_for_request(
                 ("inherited_cli".to_string(), json!(provider)),
             ]),
         ));
+    }
+    if let (Some(execution), Some((_, model, flags))) = (execution.as_mut(), bound_selection) {
+        let (effective_model, flags) =
+            CliRegistry::resolve_model_and_flags(provider, Some(model), None, flags);
+        execution.executed_as.model = effective_model.unwrap_or_else(|| model.to_string());
+        execution.executed_as.flags = flags;
     }
     Ok(execution)
 }
@@ -821,6 +827,9 @@ pub async fn add_worker(
         .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
     let session = session
         .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
+    let principal_slots = principal_slots.map_err(|_| {
+        ApiError::internal("Cannot read configured principal slots for this session")
+    })?;
     let prefs_snapshot = prefs_snapshot.map_err(|_| {
         ApiError::internal(crate::session::SessionController::FROZEN_MODEL_PREFERENCES_UNAVAILABLE)
     })?;
@@ -2429,6 +2438,7 @@ mod tests {
         session.project_path = directory.path().to_path_buf();
         session.no_git = true;
         session.execution_policy.workspace_strategy = WorkspaceStrategy::None;
+        session.execution_policy.tier_policy.ladder = enabled_policy().ladder;
         session.execution_policy.tier_policy.ladder.insert(
             "antigravity".to_string(),
             crate::cli::resolve_tier_ladder(directory.path(), None),
@@ -2442,7 +2452,7 @@ mod tests {
 
         let slot_flags = vec![
             "-c".to_string(),
-            "model_reasoning_effort=\"medium\"".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
         ];
         let mut configured_flags = slot_flags.clone();
         configured_flags.push("--model=gpt-6-luna".to_string());
@@ -2469,9 +2479,11 @@ mod tests {
         unavailable_slot.binding = BindingRef::Role("P3".to_string());
         let mut child = node("T-child", NodeKind::Task, TaskTier::Low);
         child.binding = bound.binding.clone();
+        let mut override_child = node("T-override", NodeKind::Task, TaskTier::Low);
+        override_child.binding = bound.binding.clone();
         StateManager::new(state.storage.session_dir("session"))
             .write_work_graph(&TaskGraph::new(
-                vec![bound, unavailable_slot, child],
+                vec![bound, unavailable_slot, child, override_child],
                 Vec::new(),
             ))
             .unwrap();
@@ -2505,15 +2517,56 @@ mod tests {
             );
         }
 
+        let (_, Json(child)) = post(json!({
+            "role_type": "researcher",
+            "task_id": "T-child",
+            "parent_id": bound.worker_id,
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("bound child spawn: {}", error.message));
+        let (_, Json(override_child)) = post(json!({
+            "role_type": "researcher",
+            "task_id": "T-override",
+            "parent_id": bound.worker_id,
+            "flags": [],
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("explicit flags spawn: {}", error.message));
+
         let roster = state.session_controller.read().get_session("session").unwrap();
         let queue = state.queue_manager.queue_snapshot("session").unwrap();
-        for (id, provider, model, flags) in [
-            (bound.worker_id, "codex", "gpt-6.2-sol", slot_flags),
+        for (id, provider, model, flags, tier, source) in [
+            (
+                bound.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                slot_flags.clone(),
+                TaskTier::High,
+                TierResolutionSource::Node,
+            ),
             (
                 unbound.worker_id,
                 "antigravity",
                 "gemini-4-neon-high",
                 Vec::new(),
+                TaskTier::High,
+                TierResolutionSource::Node,
+            ),
+            (
+                child.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                slot_flags,
+                TaskTier::Low,
+                TierResolutionSource::Node,
+            ),
+            (
+                override_child.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                Vec::new(),
+                TaskTier::Low,
+                TierResolutionSource::Override,
             ),
         ] {
             let worker = roster.agents.iter().find(|agent| agent.id == id).unwrap();
@@ -2527,13 +2580,121 @@ mod tests {
                     provider: provider.to_string(),
                     model: model.to_string(),
                     flags,
-                    tier: TaskTier::High,
+                    tier,
                     channel: ExecutionChannel::Hive,
-                    source: TierResolutionSource::Node,
+                    source,
                 })
             );
         }
-        assert_eq!(queue.rows.len(), 2);
+        assert_eq!(queue.rows.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn corrupt_principal_slots_fail_closed_before_worker_admission() {
+        use axum::response::IntoResponse;
+
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(false);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = true;
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::None;
+        session.default_model = Some("gpt-6-luna".into());
+        state.session_controller.read().insert_test_session(session);
+
+        let mut broken_task = node("T-broken", NodeKind::Task, TaskTier::Low);
+        broken_task.binding = BindingRef::Role("P2".into());
+        let mut legacy_task = node("T-legacy", NodeKind::Task, TaskTier::Low);
+        legacy_task.binding = broken_task.binding.clone();
+        let mut restored_task = node("T-restored", NodeKind::Task, TaskTier::Low);
+        restored_task.binding = broken_task.binding.clone();
+        let session_dir = state.storage.create_session_dir("session").unwrap();
+        StateManager::new(session_dir.clone())
+            .write_work_graph(&TaskGraph::new(
+                vec![broken_task, legacy_task, restored_task],
+                Vec::new(),
+            ))
+            .unwrap();
+
+        let post = |task_id: &str| {
+            add_worker(
+                State(Arc::clone(&state)),
+                Path("session".into()),
+                Json(serde_json::from_value(json!({
+                    "role_type": "researcher", "task_id": task_id,
+                })).unwrap()),
+            )
+        };
+        let sidecar = session_dir.join("principal-slots.json");
+        for is_directory in [false, true] {
+            if is_directory {
+                std::fs::create_dir(&sidecar).unwrap();
+            } else {
+                std::fs::write(&sidecar, b"{ invalid").unwrap();
+            }
+            let error = post("T-broken")
+                .await
+                .expect_err("unreadable configured slots must prevent admission");
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error": "Cannot read configured principal slots for this session"})
+            );
+            let session = state
+                .session_controller
+                .read()
+                .get_session("session")
+                .unwrap();
+            assert_eq!(session.agents.len(), 1);
+            assert_eq!(session.agents[0].id, "parent");
+            assert!(state
+                .queue_manager
+                .queue_snapshot("session")
+                .unwrap()
+                .rows
+                .is_empty());
+            if is_directory {
+                std::fs::remove_dir(&sidecar).unwrap();
+            } else {
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+        }
+
+        let legacy = post("T-legacy")
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(legacy.0, StatusCode::CREATED);
+        let slot_flags = ["-c", "model_reasoning_effort=\"high\""];
+        let slots: Vec<crate::storage::PersistedAgentConfig> = serde_json::from_value(json!([
+            {"cli": "codex", "flags": []},
+            {"cli": "codex", "model": "gpt-6.2-sol", "flags": slot_flags}
+        ]))
+        .unwrap();
+        state
+            .storage
+            .save_principal_slots("session", &slots)
+            .unwrap();
+        let restored = post("T-restored")
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(restored.0, StatusCode::CREATED);
+        let session = state.session_controller.read().get_session("session").unwrap();
+        for (Json(response), model, flags) in [
+            (legacy.1, "gpt-6-luna", &[][..]),
+            (restored.1, "gpt-6.2-sol", &slot_flags[..]),
+        ] {
+            let worker = session
+                .agents
+                .iter()
+                .find(|agent| agent.id == response.worker_id)
+                .unwrap();
+            assert_eq!(worker.config.cli, "codex");
+            assert_eq!(worker.config.model.as_deref(), Some(model));
+            assert_eq!(worker.config.flags, flags);
+        }
     }
 
     #[test]

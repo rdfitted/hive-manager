@@ -137,7 +137,7 @@ Record **PASS** or **FAIL** for each check in the sign-off table below.
 1. Query both the session detail endpoint and the session-scoped preferences endpoint:
    ```powershell
    curl.exe -fsS "http://localhost:18800/api/sessions/<SESSION_ID>" | ConvertFrom-Json |
-     Select-Object id, -ExpandProperty model_preferences_snapshot | ConvertTo-Json -Depth 6
+     Select-Object -ExpandProperty model_preferences_snapshot | ConvertTo-Json -Depth 6
    curl.exe -fsS "http://localhost:18800/api/model-preferences?session_id=<SESSION_ID>"
    ```
 

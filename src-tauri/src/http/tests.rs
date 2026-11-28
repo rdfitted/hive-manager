@@ -4018,6 +4018,106 @@ async fn test_add_worker_explicit_cli_overrides_session_default() {
 }
 
 #[tokio::test]
+async fn solo_action_freezes_preferences_for_omitted_prince_fixer_fields() {
+    let project = TempDir::new().unwrap();
+    init_git_repo_for_launch_fixture(project.path());
+    let root = TempDir::new().unwrap();
+    let (app, controller, storage) =
+        setup_test_app_with_controller_at(root.path().to_path_buf()).await;
+    let live = root.path().join("preferences-fixture.json");
+    let write_preferences = |model, effort| {
+        std::fs::write(
+            &live,
+            serde_json::json!({
+                "schema_version": 1,
+                "roles": {"prince-fixer": {"prefer": [{
+                    "cli": "codex", "model": model, "effort": effort,
+                }]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_preferences("gpt-6.2-sol", "high");
+    controller.read().set_model_preferences_path_override(Some(live.clone()));
+
+    let post = |uri: &str, body: serde_json::Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let response = post(
+        "/api/actions/session.launch_solo",
+        serde_json::json!({
+            "project_path": project.path(),
+            "queen_config": {"cli": "claude", "model": "opus", "flags": ["--verbose"]},
+            "workers": [],
+            "prompt": "Verify frozen Solo remediation defaults",
+            "with_evaluator": false,
+        }),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let id = result["data"]["id"].as_str().unwrap();
+    let frozen = storage.load_model_preferences_snapshot(id).unwrap();
+
+    let mut session = controller.read().get_session(id).unwrap();
+    let first = &session.agents[0];
+    assert!(matches!(first.role, AgentRole::Worker { index: 1, .. }));
+    assert_eq!(first.config.cli, "claude");
+    assert_eq!(first.config.model.as_deref(), Some("opus"));
+    assert_eq!(first.config.flags, ["--verbose"]);
+
+    write_preferences("gpt-5.5", "low");
+    let live_resolution = controller.read().resolve_live_model_preferences();
+    assert_eq!(live_resolution.roles["prince-fixer"].resolved.as_ref().unwrap().model, "gpt-5.5");
+
+    let prince_id = format!("{id}-prince");
+    session.state = SessionState::PrinceRemediation;
+    session.execution_policy.tier_policy.enabled = false;
+    session.agents.push(make_test_agent(&prince_id, AgentRole::Prince));
+    controller.read().insert_test_session(session);
+
+    let baseline_flags = ["-c", "model_reasoning_effort=\"high\""];
+    let uri = format!("/api/sessions/{id}/workers");
+    for (body, cli, model, flags) in [
+        (serde_json::json!({
+            "role_type": "prince-fixer", "parent_id": prince_id,
+            "cli": "claude", "model": "sonnet", "flags": [],
+        }), "claude", "sonnet", &[][..]),
+        (serde_json::json!({
+            "role_type": "prince-fixer", "parent_id": prince_id,
+        }), "codex", "gpt-6.2-sol", &baseline_flags[..]),
+    ] {
+        let response = post(&uri, body).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let worker_id = result["worker_id"].as_str().unwrap();
+        let session = controller.read().get_session(id).unwrap();
+        let worker = session.agents.iter().find(|agent| agent.id == worker_id).unwrap();
+        assert_eq!(worker.config.cli, cli);
+        assert_eq!(worker.config.model.as_deref(), Some(model));
+        assert_eq!(worker.config.flags, flags);
+    }
+    let frozen = frozen.expect("Solo launch must persist the preference snapshot");
+    let entry = frozen.roles["prince-fixer"].resolved.as_ref().unwrap();
+    assert_eq!(entry.cli, "codex");
+    assert_eq!(entry.model, "gpt-6.2-sol");
+    assert_eq!(entry.flags, baseline_flags);
+}
+
+#[tokio::test]
 async fn review_round_one_corrupt_frozen_preferences_prevent_worker_dispatch() {
     let project = TempDir::new().unwrap();
     init_git_repo_for_launch_fixture(project.path());
