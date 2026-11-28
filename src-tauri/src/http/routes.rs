@@ -60,6 +60,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/preset-catalogue",
             get(cli_health::get_preset_catalogue_http),
         )
+        .route("/api/model-preferences", get(sessions::get_model_preferences))
         .route("/api/tier-ladder", get(cli_health::get_tier_ladder_http))
         // Unified action registry surface (the future agent/MCP entrypoint).
         // GET lists every action + schema; POST dispatches any action (caller=Http).

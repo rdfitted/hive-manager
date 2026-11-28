@@ -1,8 +1,11 @@
 use crate::actions::session::{dispatch_continue_after_planning, dispatch_mark_plan_ready};
 use crate::actions::{ActionContext, Caller};
+use crate::cli::model_preferences::{
+    builtin_model_preferences_snapshot, ModelPreferencesSnapshot,
+};
 use crate::cli::CliRegistry;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -187,6 +190,19 @@ pub struct SessionInfo {
     pub project_path: String,
     pub created_at: String,
     pub last_activity_at: String,
+}
+
+#[derive(Serialize)]
+pub struct SessionDetailResponse {
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    pub model_preferences_snapshot: ModelPreferencesSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelPreferencesQuery {
+    #[serde(alias = "sessionId")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -452,6 +468,7 @@ pub async fn create_session(
 
     let (status, Json(mut response)) = match mode.as_str() {
         "hive" => {
+            let prefs_snapshot = state.session_controller.read().snapshot_model_preferences();
             let queen_model = req
                 .default_model
                 .clone()
@@ -460,11 +477,12 @@ pub async fn create_session(
                 hive_queen_and_planner(has_shared_agent_override, &default_cli, queen_model.clone());
 
             let principal_cli_overridden = req.principal_cli.is_some();
+            let uses_snapshot_principal = !principal_cli_overridden && !has_shared_agent_override;
             let principal_cli = req.principal_cli.unwrap_or_else(|| {
                 if has_shared_agent_override {
                     default_cli.clone()
                 } else {
-                    "codex".to_string()
+                    prefs_snapshot.session_principal.cli.clone()
                 }
             });
             validate_cli(&principal_cli)?;
@@ -473,8 +491,17 @@ pub async fn create_session(
                     req.default_model
                         .clone()
                         .or_else(|| CliRegistry::default_model(&principal_cli).map(str::to_string))
+                } else if uses_snapshot_principal {
+                    Some(prefs_snapshot.session_principal.model.clone())
                 } else {
                     CliRegistry::default_model(&principal_cli).map(str::to_string)
+                }
+            });
+            let principal_flags = req.principal_flags.unwrap_or_else(|| {
+                if uses_snapshot_principal {
+                    prefs_snapshot.session_principal.flags.clone()
+                } else {
+                    Vec::new()
                 }
             });
 
@@ -482,7 +509,7 @@ pub async fn create_session(
             let worker_config = AgentConfig {
                 cli: principal_cli,
                 model: principal_model,
-                flags: req.principal_flags.unwrap_or_default(),
+                flags: principal_flags,
                 label: None,
                 name: None,
                 description: None,
@@ -555,13 +582,13 @@ pub async fn create_session(
             )
             .await?;
 
-            Ok((
-                StatusCode::CREATED,
-                Json(launch_response_from_action_output(
-                    &output,
-                    "Session created",
-                )?),
-            ))
+            let launch_response = launch_response_from_action_output(&output, "Session created")?;
+            state
+                .session_controller
+                .read()
+                .set_session_model_preferences_snapshot(&launch_response.session_id, prefs_snapshot);
+
+            Ok((StatusCode::CREATED, Json(launch_response)))
         }
         "fusion" => {
             let variants = req
@@ -822,15 +849,72 @@ pub async fn list_sessions(
     Ok(Json(SessionListResponse { sessions }))
 }
 
+fn session_model_preferences_snapshot(
+    state: &AppState,
+    session_id: &str,
+) -> ModelPreferencesSnapshot {
+    let from_controller = state
+        .session_controller
+        .read()
+        .get_session_model_preferences_snapshot(session_id);
+    from_controller
+        .or_else(|| {
+            state
+                .storage
+                .load_model_preferences_snapshot(session_id)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_else(|| builtin_model_preferences_snapshot(None, None, None))
+}
+
+/// GET /api/model-preferences - Live preview or session-scoped frozen snapshot (#475).
+pub async fn get_model_preferences(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ModelPreferencesQuery>,
+) -> Result<Json<ModelPreferencesSnapshot>, ApiError> {
+    let Some(session_id) = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(Json(
+            state.session_controller.read().resolve_live_model_preferences(),
+        ));
+    };
+
+    validate_session_id(session_id)?;
+    let exists = state
+        .session_controller
+        .read()
+        .get_session(session_id)
+        .is_some()
+        || state.storage.load_session(session_id).is_ok();
+    if !exists {
+        return Err(ApiError::not_found(format!(
+            "Session {} not found",
+            session_id
+        )));
+    }
+
+    Ok(Json(session_model_preferences_snapshot(&state, session_id)))
+}
+
 /// GET /api/sessions/{id} - Get session details
 pub async fn get_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<SessionInfo>, ApiError> {
+) -> Result<Json<SessionDetailResponse>, ApiError> {
     let output =
         dispatch_session_action(&state, "session.get_info", serde_json::json!({ "id": id }))
             .await?;
-    Ok(Json(decode_action_output("session.get_info", output)?))
+    let info: SessionInfo = decode_action_output("session.get_info", output)?;
+    let model_preferences_snapshot = session_model_preferences_snapshot(&state, &id);
+    Ok(Json(SessionDetailResponse {
+        info,
+        model_preferences_snapshot,
+    }))
 }
 
 /// POST /api/sessions/hive - Launch a new Hive session
@@ -1648,5 +1732,312 @@ mod qa_timeout_launch_tests {
     #[tokio::test]
     async fn qa_launch_persistence_failure_debate_returns_created_with_warning() {
         assert_qa_timeout_persistence_launch("debate", Some(720)).await;
+    }
+}
+
+#[cfg(test)]
+mod model_preferences_http_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    const FIXTURE_PREFERENCES_JSON: &str = r#"{
+  "schema_version": 1,
+  "updated": "2026-11-28",
+  "roles": {
+    "master_planner": {
+      "prefer": [
+        { "cli": "claude", "model": "opus", "effort": "high" }
+      ]
+    },
+    "queen": {
+      "prefer": [
+        { "cli": "claude", "model": "opus", "effort": "high" }
+      ]
+    },
+    "principal_design": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-4-neon-high", "effort": "high", "when": "Default design" },
+        { "cli": "antigravity", "model": "gemini-4-carbon-high", "effort": "high", "when": "Second seat" },
+        { "cli": "codex", "model": "gpt-6.2-sol", "effort": "high", "when": "Vendor diversity" }
+      ]
+    },
+    "principal_mechanical_or_large": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-pro-orchestrator", "effort": "high", "orchestrator": { "planner": "gemini-4-carbon-high", "executor": "gemini-4-hydrogen-high" } },
+        { "cli": "codex", "model": "gpt-6.2-sol", "effort": "medium" }
+      ]
+    }
+  },
+  "never": ["gpt-6-astra", "gpt-6.2-astra"]
+}"#;
+
+    fn init_git_project() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.email=hive@example.com",
+                "-c",
+                "user.name=Hive Test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "model preferences test fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(project.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git fixture {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        project
+    }
+
+    #[tokio::test]
+    async fn create_session_without_principal_cli_uses_fixture_snapshot_and_exposes_it() {
+        let project = init_git_project();
+        let storage_root = tempfile::tempdir().unwrap();
+        let pref_dir = tempfile::tempdir().unwrap();
+        let pref_path = pref_dir.path().join("model-preferences.json");
+        std::fs::write(&pref_path, FIXTURE_PREFERENCES_JSON).unwrap();
+
+        let (app, controller, _storage) =
+            crate::http::tests::setup_test_app_with_controller_at(storage_root.path().to_path_buf())
+                .await;
+        controller
+            .read()
+            .set_model_preferences_path_override(Some(pref_path.clone()));
+
+        // Preview endpoint returns live resolved payload with snapshotAt = null.
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/model-preferences")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview_bytes = axum::body::to_bytes(preview_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_slice(&preview_bytes).unwrap();
+        assert_eq!(preview["source"]["kind"], "file");
+        assert!(preview["snapshotAt"].is_null());
+        assert_eq!(preview["sessionPrincipal"]["cli"], "antigravity");
+        assert_eq!(preview["sessionPrincipal"]["model"], "gemini-4-neon-high");
+        assert_eq!(preview["defaultLineup"][1]["model"], "gemini-pro-orchestrator");
+
+        // POST /api/sessions without principal_cli picks principal from the fixture file (R4).
+        let body = serde_json::json!({
+            "project_path": project.path().to_string_lossy(),
+            "mode": "hive",
+            "objective": "Verify R4 default principal from fixture",
+            "worker_count": 1,
+            "with_evaluator": false,
+            "smoke_test": true,
+        });
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_bytes = axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = created["session_id"].as_str().unwrap();
+
+        let session = controller.read().get_session(session_id).unwrap();
+        assert_eq!(
+            session.default_principal_cli.as_deref(),
+            Some("antigravity"),
+            "POST /api/sessions without principal_cli must use fixture principal_design #1"
+        );
+        assert_eq!(
+            session.default_principal_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        // GET /api/sessions/{id} carries model_preferences_snapshot matching the T4 contract.
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/sessions/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_bytes = axum::body::to_bytes(detail_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let detail: Value = serde_json::from_slice(&detail_bytes).unwrap();
+        assert_eq!(detail["model_preferences_snapshot"]["source"]["kind"], "file");
+        assert!(detail["model_preferences_snapshot"]["snapshotAt"].is_string());
+        assert_eq!(
+            detail["model_preferences_snapshot"]["sessionPrincipal"]["cli"],
+            "antigravity"
+        );
+
+        // GET /api/model-preferences?session_id={id} returns the frozen snapshot even after deleting the file.
+        std::fs::remove_file(&pref_path).unwrap();
+        let scoped_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/model-preferences?session_id={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped_resp.status(), StatusCode::OK);
+        let scoped_bytes = axum::body::to_bytes(scoped_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let scoped: Value = serde_json::from_slice(&scoped_bytes).unwrap();
+        assert_eq!(scoped["source"]["kind"], "file");
+        assert_eq!(scoped["sessionPrincipal"]["model"], "gemini-4-neon-high");
+
+        // Unknown session_id returns 404.
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/model-preferences?session_id=nonexistent-session-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn missing_preference_file_and_pre_pr_sessions_report_builtin_without_failing() {
+        let storage_root = tempfile::tempdir().unwrap();
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_path = missing_dir.path().join("absent-preferences.json");
+
+        let (app, controller, storage) =
+            crate::http::tests::setup_test_app_with_controller_at(storage_root.path().to_path_buf())
+                .await;
+        controller
+            .read()
+            .set_model_preferences_path_override(Some(missing_path));
+
+        // Preview reports builtin + file_missing warning with 200 OK.
+        let preview_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/model-preferences")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview_bytes = axum::body::to_bytes(preview_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let preview: Value = serde_json::from_slice(&preview_bytes).unwrap();
+        assert_eq!(preview["source"]["kind"], "builtin");
+        assert_eq!(preview["warnings"][0]["code"], "file_missing");
+        assert_eq!(preview["sessionPrincipal"]["cli"], "codex");
+
+        // Simulate a pre-PR persisted session (session.json with no model-preferences.json sidecar).
+        let legacy_id = "legacy-pre-pr-session";
+        let persisted = crate::storage::PersistedSession {
+            id: legacy_id.to_string(),
+            name: Some("Pre-PR".to_string()),
+            color: None,
+            session_type: crate::storage::SessionTypeInfo::Hive { worker_count: 1 },
+            project_path: storage_root.path().to_string_lossy().into_owned(),
+            created_at: chrono::Utc::now(),
+            last_activity_at: None,
+            agents: Vec::new(),
+            state: "Stopped".to_string(),
+            default_cli: "claude".to_string(),
+            default_model: Some("opus".to_string()),
+            default_principal_cli: Some("codex".to_string()),
+            default_principal_model: Some("gpt-6.2-sol".to_string()),
+            default_principal_flags: Vec::new(),
+            execution_policy: Default::default(),
+            qa_workers: Vec::new(),
+            max_qa_iterations: 3,
+            qa_timeout_secs: 300,
+            qa_inconclusive_at: None,
+            auth_strategy: String::new(),
+            worktree_path: None,
+            worktree_branch: None,
+            no_git: false,
+        };
+        storage.save_session(&persisted).unwrap();
+
+        let legacy_prefs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/model-preferences?session_id={legacy_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_prefs.status(), StatusCode::OK);
+        let legacy_bytes = axum::body::to_bytes(legacy_prefs.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy_json: Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(legacy_json["source"]["kind"], "builtin");
+        assert!(legacy_json["snapshotAt"].is_null());
+
+        let legacy_session = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/sessions/{legacy_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_session.status(), StatusCode::OK);
+        let legacy_session_bytes = axum::body::to_bytes(legacy_session.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy_session_json: Value = serde_json::from_slice(&legacy_session_bytes).unwrap();
+        assert_eq!(
+            legacy_session_json["model_preferences_snapshot"]["source"]["kind"],
+            "builtin"
+        );
     }
 }

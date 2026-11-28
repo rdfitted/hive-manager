@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 use std::path::{Path, PathBuf};
 
+pub mod agy_history;
 pub mod codex_rollout;
 pub mod claude_transcript;
 
@@ -44,8 +45,8 @@ pub(crate) fn queued_prompt(record: &serde_json::Value) -> Option<(&str, &str)> 
 
 pub const TRANSCRIPT_CONFIRMED: &str = "transcript-confirmed";
 pub const TRANSCRIPT_PENDING: &str = "transcript-pending";
-/// Pending while the receiver is mid-turn and the message was handed to its queue key;
-/// delivery is expected when that turn ends, not within the synchronous window.
+/// Pending when a CLI accepted input into its queue or the history cannot establish
+/// whether a submitted prompt started a turn.
 pub const TRANSCRIPT_PENDING_BUSY: &str = "transcript-pending-busy";
 pub const TRANSCRIPT_UNAVAILABLE: &str = "transcript-unavailable";
 pub const TRANSCRIPT_TIMEOUT: &str = "transcript-timeout";
@@ -97,6 +98,7 @@ impl Delivery {
 
 /// A confirmation transaction owns its readers and offsets; transactions never share attribution.
 pub enum Confirmation {
+    Agy { reader: agy_history::AgyHistoryReader, idle_at_submit: bool },
     Codex(codex_rollout::CodexRolloutReader),
     Claude(claude_transcript::ClaudeTranscriptReader),
     Protocol(ProtocolConfirmation),
@@ -105,8 +107,12 @@ pub enum Confirmation {
 
 impl Confirmation {
     pub fn new(cli: &str, session_id: Option<&str>, cwd: &Path, spawned_at: SystemTime,
-        codex_root: PathBuf, claude_root: PathBuf) -> Self {
+        codex_root: PathBuf, claude_root: PathBuf, agy_root: PathBuf) -> Self {
         match cli {
+            "antigravity" | "agy" => Self::Agy {
+                reader: agy_history::AgyHistoryReader::new(agy_root, cwd),
+                idle_at_submit: false,
+            },
             "codex" => Self::Codex(codex_rollout::CodexRolloutReader::new(codex_root, spawned_at)),
             "claude" => session_id.map(|id| Self::Claude(
                 claude_transcript::ClaudeTranscriptReader::new(claude_root, cwd, id)
@@ -115,8 +121,15 @@ impl Confirmation {
         }
     }
 
+    /// An incomplete scan cannot establish that a retry is safe.
+    pub(crate) fn may_have_recorded_message(&self, nonce: &str) -> bool {
+        self.message_recorded(nonce)
+            || matches!(self, Self::Agy { reader, .. } if !reader.is_caught_up())
+    }
+
     pub fn message_recorded(&self, nonce: &str) -> bool {
         match self {
+            Self::Agy { reader, .. } => reader.message_recorded(),
             Self::Codex(reader) => reader.message_recorded(),
             Self::Claude(reader) => reader.message_recorded(nonce),
             Self::Protocol(reader) => reader.delivery().confirmed == Some(true),
@@ -151,6 +164,17 @@ impl ProtocolConfirmation {
 /// Poll the agent's own transcript evidence, never terminal output.
 pub fn confirm(agent: &mut Confirmation, nonce: &str, since: SystemTime) -> Delivery {
     let turn = match agent {
+        Confirmation::Agy { reader, idle_at_submit } => return match reader.poll(nonce, since) {
+            Ok(true) if *idle_at_submit => Delivery {
+                confirmed: Some(true),
+                basis: TRANSCRIPT_CONFIRMED.into(),
+                source: "transcript".into(),
+                turn_id: None,
+            },
+            Ok(true) => Delivery::pending_busy(),
+            Ok(false) => Delivery::pending(),
+            Err(_) => Delivery::unavailable(),
+        },
         Confirmation::Codex(reader) => reader.poll(nonce, since),
         Confirmation::Claude(reader) => reader.poll(nonce, since),
         Confirmation::Protocol(reader) => return reader.delivery(),

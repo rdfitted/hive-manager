@@ -1,7 +1,9 @@
 <script module lang="ts">
-  import { cliOptions as supportedClis } from '$lib/config/clis';
+  import { cliOptions as supportedClis, isOrchestratorPresetModel } from '$lib/config/clis';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { apiUrl } from '$lib/config';
+
+  export { isOrchestratorPresetModel };
 
   export type CliLoginStatus = 'yes' | 'no' | 'unknown';
 
@@ -209,6 +211,12 @@
     const message = cliHealthMessage(health, loading, error);
     return health?.binPath ? `${message} Executable: ${health.binPath}` : message;
   }
+
+  export function formatPresetOptionLabel(preset: PresetCatalogueEntry): string {
+    return isOrchestratorPresetModel(preset.provider, preset.model)
+      ? `${preset.label} — plans, then executes`
+      : preset.label;
+  }
 </script>
 
 <script lang="ts">
@@ -293,6 +301,7 @@
     ? normalizeModelId(config.cli, config.model)
     : getDefaultModel(config.cli) || 'CLI default';
   $: effectiveEffort = presetEffort(selectedPresetEntry);
+  $: selectedIsOrchestrator = isOrchestratorPresetModel(config.cli, effectiveModel);
   $: selectedCliHealth = cliHealth[config.cli];
 
   $: presetDescription = config.cli === 'claude'
@@ -302,7 +311,9 @@
       : config.cli === 'cursor'
         ? 'Cursor Composer mode selection'
         : config.cli === 'antigravity'
-          ? 'Passes the agy model ID (effort included) through --model'
+          ? selectedIsOrchestrator
+            ? 'Orchestrator preset (plans, then executes) — passes the agy model ID through --model'
+            : 'Passes the agy model ID (effort included) through --model'
           : '';
 
   function handleCliChange(e: Event) {
@@ -473,12 +484,12 @@
         {/if}
         {#each presetOptions as preset}
           <option value={preset.id}>
-            {preset.label}
+            {formatPresetOptionLabel(preset)}
           </option>
         {/each}
       </select>
       <span class="effective-model" id={`${idPrefix}-effective-model`}>
-        Effective: {effectiveModel}{effectiveEffort ? ` · ${effectiveEffort} effort` : ''}
+        Effective: {effectiveModel}{effectiveEffort ? ` · ${effectiveEffort} effort` : ''}{selectedIsOrchestrator ? ' · plans, then executes' : ''}
       </span>
       <span class="cli-description" id={`${idPrefix}-preset-description`}>
         {presetCatalogueError || presetDescription}

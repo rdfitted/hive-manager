@@ -3,6 +3,7 @@ pub mod agent_store;
 pub mod folder_trust;
 pub(crate) mod env_path;
 pub mod health;
+pub mod model_preferences;
 mod registry;
 pub mod tier_ladder;
 

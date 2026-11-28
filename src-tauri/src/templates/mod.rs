@@ -202,32 +202,75 @@ pub struct TemplateCatalog {
 }
 
 pub fn builtin_session_templates() -> Vec<SessionTemplate> {
+    let snapshot = crate::cli::model_preferences::resolve_live_model_preferences(None);
+    builtin_session_templates_from_preferences(&snapshot)
+}
+
+pub fn builtin_session_templates_from_preferences(
+    snapshot: &crate::cli::model_preferences::ModelPreferencesSnapshot,
+) -> Vec<SessionTemplate> {
+    let (queen_cli, queen_model) = snapshot
+        .roles
+        .get("queen")
+        .and_then(|role| role.resolved.as_ref())
+        .map(|resolved| (resolved.cli.clone(), resolved.model.clone()))
+        .unwrap_or_else(|| ("claude".to_string(), "opus".to_string()));
+
+    let design_valid: Vec<&crate::cli::model_preferences::PreferenceCandidateReport> = snapshot
+        .roles
+        .get("principal_design")
+        .map(|role| {
+            role.candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.status == crate::cli::model_preferences::CandidateStatus::Ok
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (backend_cli, backend_model) = (
+        snapshot.session_principal.cli.clone(),
+        snapshot.session_principal.model.clone(),
+    );
+    let (frontend_cli, frontend_model) = design_valid
+        .get(1)
+        .map(|candidate| (candidate.cli.clone(), candidate.model.clone()))
+        .unwrap_or_else(|| (backend_cli.clone(), backend_model.clone()));
+    let (coherence_cli, coherence_model) = snapshot
+        .roles
+        .get("principal_mechanical_or_large")
+        .and_then(|role| role.resolved.as_ref())
+        .map(|resolved| (resolved.cli.clone(), resolved.model.clone()))
+        .unwrap_or_else(|| (backend_cli.clone(), backend_model.clone()));
+
     vec![
         SessionTemplate {
             id: "bug-fix-hive".to_string(),
             name: "Bug-fix Hive".to_string(),
-            description: "Opus Queen with GPT-6 backend and frontend coding principals."
-                .to_string(),
+            description:
+                "Queen with preference-resolved backend and frontend coding principals."
+                    .to_string(),
             mode: SessionMode::Hive,
             cells: vec![
                 CellTemplate {
                     role: "queen".to_string(),
-                    cli: "claude".to_string(),
-                    model: Some("opus".to_string()),
+                    cli: queen_cli.clone(),
+                    model: Some(queen_model.clone()),
                     prompt_template: "queen-hive".to_string(),
                     ..CellTemplate::default()
                 },
                 CellTemplate {
                     role: "backend".to_string(),
-                    cli: "codex".to_string(),
-                    model: Some("gpt-6.2-sol".to_string()),
+                    cli: backend_cli.clone(),
+                    model: Some(backend_model.clone()),
                     prompt_template: "roles/backend".to_string(),
                     ..CellTemplate::default()
                 },
                 CellTemplate {
                     role: "frontend".to_string(),
-                    cli: "codex".to_string(),
-                    model: Some("gpt-6.2-sol".to_string()),
+                    cli: frontend_cli.clone(),
+                    model: Some(frontend_model.clone()),
                     prompt_template: "roles/frontend".to_string(),
                     ..CellTemplate::default()
                 },
@@ -248,35 +291,35 @@ pub fn builtin_session_templates() -> Vec<SessionTemplate> {
             id: "feature-build-hive".to_string(),
             name: "Feature-build Hive".to_string(),
             description:
-                "Opus Queen plus GPT-6 backend/frontend coding principals and a Codex coherence specialist."
+                "Queen plus preference-resolved backend/frontend coding principals and a coherence specialist."
                     .to_string(),
             mode: SessionMode::Hive,
             cells: vec![
                 CellTemplate {
                     role: "queen".to_string(),
-                    cli: "claude".to_string(),
-                    model: Some("opus".to_string()),
+                    cli: queen_cli,
+                    model: Some(queen_model),
                     prompt_template: "queen-hive".to_string(),
                     ..CellTemplate::default()
                 },
                 CellTemplate {
                     role: "backend".to_string(),
-                    cli: "codex".to_string(),
-                    model: Some("gpt-6.2-sol".to_string()),
+                    cli: backend_cli,
+                    model: Some(backend_model),
                     prompt_template: "roles/backend".to_string(),
                     ..CellTemplate::default()
                 },
                 CellTemplate {
                     role: "frontend".to_string(),
-                    cli: "codex".to_string(),
-                    model: Some("gpt-6.2-sol".to_string()),
+                    cli: frontend_cli,
+                    model: Some(frontend_model),
                     prompt_template: "roles/frontend".to_string(),
                     ..CellTemplate::default()
                 },
                 CellTemplate {
                     role: "coherence".to_string(),
-                    cli: "codex".to_string(),
-                    model: Some("gpt-6.2-sol".to_string()),
+                    cli: coherence_cli,
+                    model: Some(coherence_model),
                     prompt_template: "roles/coherence".to_string(),
                     ..CellTemplate::default()
                 },
@@ -325,14 +368,38 @@ pub fn builtin_session_templates() -> Vec<SessionTemplate> {
 }
 
 pub fn builtin_role_packs() -> Vec<RolePack> {
+    let snapshot = crate::cli::model_preferences::resolve_live_model_preferences(None);
+    builtin_role_packs_from_preferences(&snapshot)
+}
+
+pub fn builtin_role_packs_from_preferences(
+    snapshot: &crate::cli::model_preferences::ModelPreferencesSnapshot,
+) -> Vec<RolePack> {
+    let (queen_cli, queen_model) = snapshot
+        .roles
+        .get("queen")
+        .and_then(|role| role.resolved.as_ref())
+        .map(|resolved| (resolved.cli.clone(), resolved.model.clone()))
+        .unwrap_or_else(|| ("claude".to_string(), "opus".to_string()));
+    let (principal_cli, principal_model) = (
+        snapshot.session_principal.cli.clone(),
+        snapshot.session_principal.model.clone(),
+    );
+    let (reviewer_cli, reviewer_model) = snapshot
+        .roles
+        .get("principal_mechanical_or_large")
+        .and_then(|role| role.resolved.as_ref())
+        .map(|resolved| (resolved.cli.clone(), resolved.model.clone()))
+        .unwrap_or_else(|| (principal_cli.clone(), principal_model.clone()));
+
     vec![
         RolePack {
             id: "queen".to_string(),
             name: "Queen".to_string(),
             roles: vec![CellTemplate {
                 role: "queen".to_string(),
-                cli: "claude".to_string(),
-                model: Some("opus".to_string()),
+                cli: queen_cli,
+                model: Some(queen_model),
                 prompt_template: "queen-hive".to_string(),
                 ..CellTemplate::default()
             }],
@@ -342,8 +409,8 @@ pub fn builtin_role_packs() -> Vec<RolePack> {
             name: "Coding Principal".to_string(),
             roles: vec![CellTemplate {
                 role: "backend".to_string(),
-                cli: "codex".to_string(),
-                model: Some("gpt-6.2-sol".to_string()),
+                cli: principal_cli,
+                model: Some(principal_model),
                 prompt_template: "roles/backend".to_string(),
                 ..CellTemplate::default()
             }],
@@ -353,8 +420,8 @@ pub fn builtin_role_packs() -> Vec<RolePack> {
             name: "Reviewer".to_string(),
             roles: vec![CellTemplate {
                 role: "coherence".to_string(),
-                cli: "codex".to_string(),
-                model: Some("gpt-6.2-sol".to_string()),
+                cli: reviewer_cli,
+                model: Some(reviewer_model),
                 prompt_template: "roles/coherence".to_string(),
                 ..CellTemplate::default()
             }],
@@ -2516,6 +2583,70 @@ mod tests {
         assert_eq!(implementer.name, "Coding Principal");
         assert_eq!(implementer.roles[0].cli, "codex");
         assert_eq!(implementer.roles[0].model.as_deref(), Some("gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn builtin_templates_and_role_packs_follow_resolved_model_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let pref_path = dir.path().join("model-preferences.json");
+        std::fs::write(
+            &pref_path,
+            r#"{
+  "schema_version": 1,
+  "updated": "2026-11-28",
+  "roles": {
+    "master_planner": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "queen": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "principal_design": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-4-neon-high", "effort": "high" },
+        { "cli": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
+        { "cli": "codex", "model": "gpt-6.2-sol", "effort": "high" }
+      ]
+    },
+    "principal_mechanical_or_large": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-pro-orchestrator", "effort": "high" }
+      ]
+    }
+  },
+  "never": []
+}"#,
+        )
+        .unwrap();
+
+        let snapshot = crate::cli::model_preferences::resolve_model_preferences_from_path(
+            Some(&pref_path),
+            None,
+        );
+        let templates = super::builtin_session_templates_from_preferences(&snapshot);
+        let feature = templates
+            .iter()
+            .find(|template| template.id == "feature-build-hive")
+            .unwrap();
+        let backend = feature.cells.iter().find(|c| c.role == "backend").unwrap();
+        let frontend = feature.cells.iter().find(|c| c.role == "frontend").unwrap();
+        let coherence = feature.cells.iter().find(|c| c.role == "coherence").unwrap();
+        assert_eq!(backend.cli, "antigravity");
+        assert_eq!(backend.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(frontend.cli, "antigravity");
+        assert_eq!(frontend.model.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(coherence.cli, "antigravity");
+        assert_eq!(coherence.model.as_deref(), Some("gemini-pro-orchestrator"));
+
+        let packs = super::builtin_role_packs_from_preferences(&snapshot);
+        let implementer = packs.iter().find(|p| p.id == "implementer").unwrap();
+        let reviewer = packs.iter().find(|p| p.id == "reviewer").unwrap();
+        assert_eq!(implementer.roles[0].cli, "antigravity");
+        assert_eq!(
+            implementer.roles[0].model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(reviewer.roles[0].cli, "antigravity");
+        assert_eq!(
+            reviewer.roles[0].model.as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
     }
 
     #[test]

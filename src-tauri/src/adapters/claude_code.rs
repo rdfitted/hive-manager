@@ -145,6 +145,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             prompt_file: Some(PathBuf::from("/project/prompt.md")),
             inline_task: None,
+            agy_settings_overlay: None,
             role: "worker".to_string(),
             label: Some("Worker 1".to_string()),
         }

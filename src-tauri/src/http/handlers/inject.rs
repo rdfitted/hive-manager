@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::delivery::{self, Confirmation, Delivery};
 
 use super::{validate_agent_id, validate_session_id};
-use crate::adapters::CodexAdapter;
+use crate::adapters::{AntigravityAdapter, CodexAdapter};
 use crate::coordination::{InjectionError, InjectionReceipt};
 use crate::http::error::ApiError;
 use crate::http::state::AppState;
@@ -19,7 +19,7 @@ fn default_submit() -> bool {
     true
 }
 
-const INJECTION_EVIDENCE_SCOPE: &str = "submit_confirmed true means a nonce-matched user message was recorded in the agent transcript together with its turn start, or inside a turn already running (a Codex steer). null means unknown, pending, unavailable or not requested; transcript-pending-busy means the message was handed to Codex's queue key while a turn was running and is expected when that turn ends. false requires transcript timeout and visibly staged text. PTY screen activity is advisory and never confirms delivery. Transcript evidence does not identify who pressed Enter.";
+const INJECTION_EVIDENCE_SCOPE: &str = "submit_confirmed true means a nonce-matched user message was recorded in the agent transcript together with its turn start, inside a turn already running (a Codex steer), or in Antigravity history for a submit into an idle composer. null means unknown, pending, unavailable or not requested; transcript-pending-busy means a Codex prompt used the queue key during a turn or an Antigravity history row was recorded without an idle composer. false requires transcript timeout and visibly staged text. PTY screen activity is advisory and never confirms delivery. Transcript evidence does not identify who pressed Enter.";
 const TRANSCRIPT_SYNC_WAIT: Duration = Duration::from_secs(8);
 const TRANSCRIPT_WATCH_LIMIT: Duration = Duration::from_secs(60);
 /// A queue-key retry into an idle Codex submits at once; wait this long for its transcript
@@ -40,6 +40,7 @@ const SUBMIT_CONFIRMATION_WINDOW: Duration = Duration::from_millis(1500);
 const SUBMIT_CONFIRMATION_MIN_SPAN: Duration = Duration::from_millis(250);
 
 struct PreWriteActivityBaseline {
+    pty_size: Option<(u16, u16)>,
     pty_observation_available: bool,
     change_offsets: Vec<Duration>,
     observation_elapsed_ms: u64,
@@ -219,6 +220,7 @@ async fn observe_pre_write_activity(state: &AppState, agent_id: &str) -> PreWrit
     let observation_deadline = observation_started + INJECTION_ACTIVITY_OBSERVATION_WINDOW;
     let Some(mut previous) = state.pty_manager.read().recent_output(agent_id) else {
         return PreWriteActivityBaseline {
+            pty_size: None,
             pty_observation_available: false,
             change_offsets: Vec::new(),
             observation_elapsed_ms: 0,
@@ -244,6 +246,7 @@ async fn observe_pre_write_activity(state: &AppState, agent_id: &str) -> PreWrit
     }
 
     PreWriteActivityBaseline {
+        pty_size: state.pty_manager.read().pty_size(agent_id),
         pty_observation_available,
         change_offsets,
         observation_elapsed_ms: observation_started.elapsed().as_millis() as u64,
@@ -346,6 +349,19 @@ fn staged_text_visible(output: Option<&str>, nonce: &str) -> bool {
     output.lines().skip(prompt).collect::<Vec<_>>().join("\n").trim_end().ends_with(nonce)
 }
 
+fn staged_text_in_pty(
+    state: &AppState, agent_id: &str, instance: uuid::Uuid, nonce: &str, agy: bool,
+) -> bool {
+    let manager = state.pty_manager.read();
+    if !agy {
+        return staged_text_visible(manager.recent_output(agent_id).as_deref(), nonce);
+    }
+    let Some(size) = manager.pty_size(agent_id) else { return false };
+    let Some(output) = manager.output_since(agent_id, instance, 0) else { return false };
+    drop(manager);
+    AntigravityAdapter::composer_has_staged_text(&output.data, size, nonce)
+}
+
 fn confirmation_cwd(session: &crate::session::Session, agent: &crate::session::AgentInfo) -> std::path::PathBuf {
     use crate::pty::AgentRole;
     use crate::domain::WorkspaceStrategy;
@@ -364,7 +380,10 @@ fn confirmation_cwd(session: &crate::session::Session, agent: &crate::session::A
     }
 }
 
-fn confirmation_reader(state: &AppState, session_id: &str, agent_id: &str, _since: SystemTime) -> Confirmation {
+fn confirmation_reader(
+    state: &AppState, session_id: &str, agent_id: &str,
+    submitted: Option<(&InjectionReceipt, &PreWriteActivityBaseline)>,
+) -> Confirmation {
     let Some(session) = state.session_controller.read().get_session(session_id) else {
         return Confirmation::Unavailable;
     };
@@ -379,8 +398,23 @@ fn confirmation_reader(state: &AppState, session_id: &str, agent_id: &str, _sinc
     let root = Some(state.storage.base_dir().join("transcript-test-home"));
     let Some(root) = root else { return Confirmation::Unavailable };
     let spawned_at = SystemTime::from(agent.transcript_spawned_at.unwrap_or(session.created_at));
-    Confirmation::new(&agent.config.cli, agent.transcript_session_id.as_deref(), &cwd, spawned_at,
-        root.join(".codex/sessions"), root.join(".claude/projects"))
+    let mut confirmation = Confirmation::new(
+        &agent.config.cli, agent.transcript_session_id.as_deref(), &cwd, spawned_at,
+        root.join(".codex/sessions"), root.join(".claude/projects"), root.join(".gemini/antigravity-cli"),
+    );
+    if let (Confirmation::Agy { idle_at_submit, .. }, Some((receipt, baseline))) =
+        (&mut confirmation, submitted)
+    {
+        // A flush inherits an older nonce. Its current footer says nothing about that submit.
+        let manager = state.pty_manager.read();
+        *idle_at_submit = baseline.receiver_busy() == Some(false)
+            && receipt.confirmation_since == Some(receipt.write_started_at)
+            && manager.instance_id(agent_id) == Some(receipt.instance_id)
+            && manager.pty_size(agent_id) == baseline.pty_size
+            && receipt.pty_output_before.as_deref().zip(baseline.pty_size)
+                .is_some_and(|(output, size)| AntigravityAdapter::composer_is_idle(output.as_bytes(), size));
+    }
+    confirmation
 }
 
 fn agent_cli(state: &AppState, session_id: &str, agent_id: &str) -> Option<String> {
@@ -435,7 +469,7 @@ async fn poll_transcript(reader: &SharedConfirmation, nonce: &str, since: System
     tokio::task::spawn_blocking(move || {
         let mut reader = reader.lock();
         let result = delivery::confirm(&mut reader, &nonce, since);
-        let recorded = reader.message_recorded(&nonce);
+        let recorded = reader.may_have_recorded_message(&nonce);
         (result, recorded)
     }).await.unwrap_or_else(|_| (Delivery::unavailable(), false))
 }
@@ -453,6 +487,7 @@ async fn wait_for_transcript(reader: &SharedConfirmation, nonce: &str, since: Sy
             Err(_) => return (Delivery::pending(), true),
         };
         if last.0.confirmed == Some(true) || last.0.basis == delivery::TRANSCRIPT_UNAVAILABLE
+            || last.0.basis == delivery::TRANSCRIPT_PENDING_BUSY
             || Instant::now() >= deadline { return last; }
         tokio::time::sleep(TRANSCRIPT_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
@@ -480,6 +515,7 @@ pub(super) fn record_delivery(state: &AppState, session_id: &str, agent_id: &str
 fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &str,
     receipt: &InjectionReceipt, reader: SharedConfirmation, watch_limit: Duration,
     extend_while_busy: bool) {
+    let agy = matches!(agent_cli(state, session_id, agent_id).as_deref(), Some("antigravity" | "agy"));
     let weak = Arc::downgrade(state);
     let session_id = session_id.to_owned();
     let agent_id = agent_id.to_owned();
@@ -509,7 +545,8 @@ fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &st
                     deadline = (Instant::now() + TRANSCRIPT_WATCH_LIMIT).min(busy_deadline);
                     poll_interval = CODEX_BUSY_WATCH_POLL;
                 } else {
-                    let result = Delivery::timeout(!message_recorded && staged_text_visible(output.as_deref(), &nonce));
+                    let result = Delivery::timeout(!message_recorded
+                        && staged_text_in_pty(&state, &agent_id, receipt.instance_id, &nonce, agy));
                     record_delivery(&state, &session_id, &agent_id, &receipt, &result);
                     return;
                 }
@@ -527,11 +564,9 @@ fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &st
                 }
             };
             message_recorded |= recorded;
-            if result.basis == delivery::TRANSCRIPT_UNAVAILABLE {
-                record_delivery(&state, &session_id, &agent_id, &receipt, &result);
-                return;
-            }
-            if result.confirmed == Some(true) {
+            if result.confirmed == Some(true)
+                || matches!(result.basis.as_str(), delivery::TRANSCRIPT_UNAVAILABLE | delivery::TRANSCRIPT_PENDING_BUSY)
+            {
                 record_delivery(&state, &session_id, &agent_id, &receipt, &result);
                 return;
             }
@@ -539,6 +574,45 @@ fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &st
             tokio::time::sleep(poll_interval).await;
         }
     });
+}
+
+/// Agy can accept the original Enter while a retry is waiting for a blocking
+/// worker. Recheck history and the current composer before issuing another Enter.
+async fn write_submit_retry(
+    state: &Arc<AppState>, agent_id: &str, instance: uuid::Uuid, keystroke: &'static [u8],
+    agy: Option<(&SharedConfirmation, &str, SystemTime)>,
+) -> Result<Option<Delivery>, String> {
+    let manager = Arc::clone(&state.pty_manager);
+    let target = agent_id.to_owned();
+    let deadline = Instant::now() + TRANSCRIPT_POLL;
+    let recheck = agy.map(|(reader, nonce, since)| {
+        (Arc::clone(state), Arc::clone(reader), nonce.to_owned(), since)
+    });
+    let write = tokio::task::spawn_blocking(move || {
+        if let Some((state, reader, nonce, since)) = recheck {
+            let mut reader = reader.lock();
+            let delivery = delivery::confirm(&mut reader, &nonce, since);
+            if !delivery.is_pending() || reader.may_have_recorded_message(&nonce)
+                || !staged_text_in_pty(&state, &target, instance, &nonce, true)
+                || Instant::now() >= deadline
+            {
+                return Ok(Some(delivery));
+            }
+        }
+        manager.read().write_instance(&target, instance, keystroke).map(|()| None)
+    });
+    let written = if agy.is_some() {
+        match tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), write).await {
+            Ok(result) => result,
+            Err(_) => return Ok(Some(Delivery::pending())),
+        }
+    } else {
+        write.await
+    };
+    match written {
+        Ok(Ok(result)) => Ok(result),
+        other => Err(format!("Submit retry failed: {other:?}")),
+    }
 }
 
 async fn observe_injection_with_retry(
@@ -558,7 +632,7 @@ async fn observe_injection_with_retry(
     let started = Instant::now();
     let since = SystemTime::from(receipt.confirmation_since.unwrap_or(receipt.write_started_at));
     let reader = Arc::new(parking_lot::Mutex::new(if receipt.nonce.is_some() {
-        confirmation_reader(state, session_id, agent_id, since)
+        confirmation_reader(state, session_id, agent_id, Some((receipt, &pre_write_baseline)))
     } else { Confirmation::Unavailable }));
     let nonce = receipt.nonce.as_deref().unwrap_or("");
     // A busy Codex drains input late, so its paste-burst check can turn the sender's Enter into
@@ -566,8 +640,10 @@ async fn observe_injection_with_retry(
     // under a spinner-driven title stream, so the raw PTY tail cannot show staged text. Codex
     // therefore retries on transcript evidence alone, with its queue key, which does nothing
     // on an empty composer (see `CodexAdapter::QUEUE_KEY`).
-    let codex = agent_cli(state, session_id, agent_id).as_deref() == Some("codex");
-    let retry_gate = |output: Option<&str>| codex || staged_text_visible(output, nonce);
+    let cli = agent_cli(state, session_id, agent_id);
+    let codex = cli.as_deref() == Some("codex");
+    let agy = matches!(cli.as_deref(), Some("antigravity" | "agy"));
+    let retry_gate = || codex || staged_text_in_pty(state, agent_id, receipt.instance_id, nonce, agy);
     let retry_keystroke = if codex { CodexAdapter::QUEUE_KEY } else { SUBMIT_KEYSTROKE };
     let screen = observe_submit(state, agent_id, receipt.submit_keystroke_issued,
         receipt.pty_output_after_write.as_deref(), &pre_write_baseline.change_offsets);
@@ -592,25 +668,24 @@ async fn observe_injection_with_retry(
     let mut submit_retry_failure = None;
     let mut submit_retry_keystroke = None;
     let mut receiver_turn_running = None;
-    let output = state.pty_manager.read().recent_output(agent_id);
     if receipt.submit_keystroke_issued && verdict.is_pending()
-        && !recorded && retry_gate(output.as_deref()) {
+        && !recorded && retry_gate() {
         let latest = poll_transcript(&reader, nonce, since).await;
         verdict = latest.0;
-        let current_output = state.pty_manager.read().recent_output(agent_id);
-        if verdict.is_pending() && !latest.1 && retry_gate(current_output.as_deref()) {
+        if verdict.is_pending() && !latest.1 && retry_gate() {
             #[cfg(all(test, windows))]
             run_before_submit_retry_hook(state).await;
             if codex {
                 receiver_turn_running = state.pty_manager.read().recent_output(agent_id)
                     .as_deref().and_then(CodexAdapter::turn_running);
             }
-            let manager = Arc::clone(&state.pty_manager);
-            let target = agent_id.to_owned();
-            let instance = receipt.instance_id;
-            let result = tokio::task::spawn_blocking(move || manager.read().write_instance(&target, instance, retry_keystroke)).await;
+            let result = write_submit_retry(
+                state, agent_id, receipt.instance_id, retry_keystroke,
+                agy.then_some((&reader, nonce, since)),
+            ).await;
             match result {
-                Ok(Ok(())) => {
+                Ok(Some(rechecked)) => verdict = rechecked,
+                Ok(None) => {
                     submit_attempts += 1;
                     submit_bytes_written += retry_keystroke.len();
                     submit_retry_keystroke = Some(if codex { "tab" } else { "enter" });
@@ -628,7 +703,7 @@ async fn observe_injection_with_retry(
                         }
                     }
                 }
-                other => submit_retry_failure = Some(format!("Submit retry failed: {other:?}")),
+                Err(error) => submit_retry_failure = Some(error),
             }
         }
     }
@@ -643,7 +718,7 @@ async fn observe_injection_with_retry(
         pending.retain(|_, value| value.expires > Instant::now() && value.state.strong_count() > 0);
         pending.remove(&key);
         if verdict.is_pending() {
-            let watch_limit = if busy { CODEX_BUSY_WATCH_LIMIT } else { TRANSCRIPT_WATCH_LIMIT };
+            let watch_limit = if busy && codex { CODEX_BUSY_WATCH_LIMIT } else { TRANSCRIPT_WATCH_LIMIT };
             pending.insert(key, PendingNonce {
                 nonce: nonce.to_owned(), since: receipt.confirmation_since.unwrap_or(receipt.write_started_at),
                 submitted_at: receipt.submitted_at,
@@ -654,7 +729,8 @@ async fn observe_injection_with_retry(
     }
     if receipt.submit_keystroke_issued {
         record_delivery(state, session_id, agent_id, receipt, &verdict);
-        if verdict.is_pending() {
+        // Agy's recorded queue entry does not gain turn evidence in another poll.
+        if verdict.is_pending() && !(agy && busy) {
             let limit = receipt.confirmation_expires.map(|expires| expires.saturating_duration_since(Instant::now()))
                 .unwrap_or(TRANSCRIPT_WATCH_LIMIT);
             // Any Codex watch may renew while the spinner shows: a single spinner read before
@@ -1748,8 +1824,7 @@ mod tests {
         let nonce = receipt.nonce.as_deref().unwrap();
         state.pty_manager.read().record_output_for_test(AGENT_ID, format!("\n> {nonce}").as_bytes());
         if user_recorded { write_transcript(state, nonce, false); }
-        let since = SystemTime::from(receipt.confirmation_since.unwrap_or(receipt.write_started_at));
-        let reader = Arc::new(parking_lot::Mutex::new(confirmation_reader(state, SESSION_ID, AGENT_ID, since)));
+        let reader = Arc::new(parking_lot::Mutex::new(confirmation_reader(state, SESSION_ID, AGENT_ID, None)));
         (receipt, reader)
     }
 

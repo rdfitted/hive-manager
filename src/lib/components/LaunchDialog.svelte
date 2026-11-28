@@ -1,24 +1,13 @@
 <script lang="ts">
   import { Dialog, HiveMark } from '$lib/components/ui';
   import LaunchAdvanced from './launch/LaunchAdvanced.svelte';
-  import { automaticAdversarialLaneCount } from './hiveLaunch';
+  import { automaticAdversarialLaneCount, buildHiveLaunchConfig, createDefaultCodingPrincipal, createDefaultHiveFormState, hydrateUntouchedCodingPrincipals, MAX_CODING_PRINCIPALS, nextCodingPrincipalIndex, type CodingPrincipalFormConfig, type ModelPreferencesResponse, type TierRoutingPolicy } from './hiveLaunch';
   import { predefinedRoles, normalizeTierLadderPreview, type SessionMode, type WorkGraphParameterRow, type TierLadderPreviewCell, type TierLadderOmission } from './launch/launchForm';
   import './launch/launchForm.css';
   import { createEventDispatcher } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
-  import {
-    fetchCliHealth,
-    type CliHealthMap,
-  } from './AgentConfigEditor.svelte';
-  import {
-    buildHiveLaunchConfig,
-    createDefaultCodingPrincipal,
-    createDefaultHiveFormState,
-    MAX_CODING_PRINCIPALS,
-    nextCodingPrincipalIndex,
-    type CodingPrincipalFormConfig,
-    type TierRoutingPolicy,
-  } from './hiveLaunch';
+  import { fetchCliHealth, type CliHealthMap } from './AgentConfigEditor.svelte';
+  import ModelPreferenceSummary from './launch/ModelPreferenceSummary.svelte';
   import { routeFusionTemplateCells } from './templates/templateLaunch';
   import LaunchComposer from './launch/LaunchComposer.svelte';
   import type { AgentConfig, DebateDebaterConfig, DebateLaunchConfig, DelegationMode, FusionLaunchConfig, FusionVariantConfig, HiveLaunchConfig, QaWorkerConfig, ResearchLaunchConfig, SoloLaunchConfig, WorkerRole } from '$lib/stores/sessions';
@@ -142,7 +131,7 @@
     if (!Number.isInteger(count) || count < 1 || count > composerMaxWorkers) return;
     if (mode === 'hive') {
       while (codingPrincipals.length < count) {
-        codingPrincipals = [...codingPrincipals, createDefaultCodingPrincipal(nextCodingPrincipalIndex(codingPrincipals))];
+        codingPrincipals = [...codingPrincipals, createDefaultCodingPrincipal(nextCodingPrincipalIndex(codingPrincipals), modelPreferences)];
       }
       codingPrincipals = codingPrincipals.slice(0, count);
     } else if (mode === 'research') {
@@ -185,6 +174,11 @@
   ];
 
   const defaultHiveForm = createDefaultHiveFormState();
+  let modelPreferences: ModelPreferencesResponse | null = null;
+  function handleModelPreferencesResolved(resolved: ModelPreferencesResponse) {
+    modelPreferences = resolved;
+    if (composerPreset === 'custom') codingPrincipals = hydrateUntouchedCodingPrincipals(codingPrincipals, resolved);
+  }
   let queenConfig: AgentConfig = defaultHiveForm.queenConfig;
   let plannerConfig: AgentConfig = defaultHiveForm.plannerConfig;
   let tierPolicy: TierRoutingPolicy = {
@@ -340,7 +334,7 @@
               promptTemplateOverride: cell.prompt_template,
             };
           })
-        : [createDefaultCodingPrincipal(0)];
+        : [createDefaultCodingPrincipal(0, modelPreferences)];
     } else if (template.mode === 'fusion') {
       const routing = routeFusionTemplateCells(template.cells);
       if (routing.variants.length === 0) {
@@ -429,7 +423,7 @@
     if (codingPrincipals.length < MAX_CODING_PRINCIPALS) {
       codingPrincipals = [
         ...codingPrincipals,
-        createDefaultCodingPrincipal(nextCodingPrincipalIndex(codingPrincipals)),
+        createDefaultCodingPrincipal(nextCodingPrincipalIndex(codingPrincipals), modelPreferences),
       ];
     }
   }
@@ -698,6 +692,7 @@
     void templates.fetchTemplates();
   }
   $: if (!show) {
+    modelPreferences = null;
     showAdvanced = false;
     error = '';
     tierLadderRequestId += 1;
@@ -782,6 +777,7 @@
           oncancel={presentation === 'inline' ? undefined : handleClose}
         />
     {/if}
+    {#if mode === 'hive'}<ModelPreferenceSummary onresolve={handleModelPreferencesResolved} />{/if}
   </div>
 {/snippet}
 

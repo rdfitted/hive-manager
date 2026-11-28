@@ -12,6 +12,12 @@
       "medium": "codex-gpt-6-2-sol-medium",
       "high": "codex-gpt-6-2-sol-xhigh",
       "critical": "codex-gpt-6-2-sol-max"
+    },
+    "antigravity": {
+      "low": "agy-gemini-4-neon-low",
+      "medium": "agy-gemini-4-neon-medium",
+      "high": "agy-gemini-4-neon-high",
+      "critical": "agy-gemini-pro-orchestrator-neon"
     }
   }
 }

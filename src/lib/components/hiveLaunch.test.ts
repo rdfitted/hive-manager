@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { defaultRoles, OFFLINE_FALLBACK_ROLES } from '$lib/config/clis';
 import {
   automaticAdversarialLaneCount,
   buildHiveLaunchConfig,
   createDefaultCodingPrincipal,
   createDefaultHiveFormState,
   createSessionPrincipalConfig,
+  hydrateUntouchedCodingPrincipals,
   nextCodingPrincipalIndex,
+  normalizeModelPreferences,
+  OFFLINE_FALLBACK_PRINCIPAL_LINEUP,
 } from './hiveLaunch';
+import {
+  modelPreferencesBuiltinMissingFixture,
+  modelPreferencesContractFixture,
+} from './launch/launchFixtures';
 
 describe('default Hive launch contract', () => {
   it('omits planner_config for callers without one and falls back to Sol past the lineup', () => {
@@ -218,5 +226,91 @@ describe('default Hive launch contract', () => {
       { specialization: 'adversarial' },
       { specialization: 'adversarial' },
     ])).toBe(0);
+  });
+
+  it('marks clis.ts defaultRoles as the explicit offline fallback role map', () => {
+    expect(OFFLINE_FALLBACK_ROLES).toBe(defaultRoles);
+    expect(OFFLINE_FALLBACK_PRINCIPAL_LINEUP).toEqual([
+      { cli: 'antigravity', model: 'gemini-4-carbon-high' },
+      { cli: 'codex', model: 'gpt-6.2-sol' },
+      { cli: 'antigravity', model: 'gemini-4-neon-high' },
+      { cli: 'codex', model: 'gpt-6.2-sol' },
+    ]);
+  });
+
+  it('normalizes Lane B model-preferences payloads and rejects non-contract stubs', () => {
+    expect(normalizeModelPreferences(structuredClone(modelPreferencesContractFixture)))
+      .toEqual(modelPreferencesContractFixture);
+    expect(normalizeModelPreferences(structuredClone(modelPreferencesBuiltinMissingFixture)))
+      .toEqual(modelPreferencesBuiltinMissingFixture);
+
+    expect(() => normalizeModelPreferences({ clis: [] })).toThrow('Model preferences response was invalid');
+    expect(() => normalizeModelPreferences({
+      ...modelPreferencesContractFixture,
+      defaultLineup: [],
+    })).toThrow('Model preferences defaultLineup was empty');
+    expect(() => normalizeModelPreferences({
+      ...modelPreferencesContractFixture,
+      warnings: [{ code: 'invented_warning_code', role: null, message: 'invalid' }],
+    })).toThrow('Model preferences response was invalid');
+  });
+
+  it('populates coding principals from endpoint defaultLineup without re-deriving in TypeScript', () => {
+    const state = createDefaultHiveFormState(modelPreferencesContractFixture);
+    expect(state.codingPrincipals).toEqual([
+      {
+        cli: 'antigravity',
+        model: 'gemini-4-neon-high',
+        flags: [],
+        label: 'Coding Principal 1',
+        selectedRole: 'principal',
+        promptTemplateOverride: null,
+      },
+      {
+        cli: 'antigravity',
+        model: 'gemini-pro-orchestrator',
+        flags: [],
+        label: 'Coding Principal 2',
+        selectedRole: 'principal',
+        promptTemplateOverride: null,
+      },
+      {
+        cli: 'antigravity',
+        model: 'gemini-4-carbon-high',
+        flags: [],
+        label: 'Coding Principal 3',
+        selectedRole: 'principal',
+        promptTemplateOverride: null,
+      },
+      {
+        cli: 'codex',
+        model: 'gpt-6.2-sol',
+        flags: ['-c', 'model_reasoning_effort="high"'],
+        label: 'Coding Principal 4',
+        selectedRole: 'principal',
+        promptTemplateOverride: null,
+      },
+    ]);
+
+    // Slots beyond defaultLineup fall back to sessionPrincipal when source === 'file'.
+    expect(createDefaultCodingPrincipal(4, modelPreferencesContractFixture)).toMatchObject({
+      cli: 'antigravity',
+      model: 'gemini-4-neon-high',
+      flags: [],
+      label: 'Coding Principal 5',
+    });
+  });
+
+  it('hydrates untouched offline principals while preserving operator edits', () => {
+    const untouchedTwo = createDefaultHiveFormState().codingPrincipals.slice(0, 2);
+    expect(hydrateUntouchedCodingPrincipals(untouchedTwo, modelPreferencesContractFixture).map((p) => [p.cli, p.model]))
+      .toEqual([
+        ['antigravity', 'gemini-4-neon-high'],
+        ['antigravity', 'gemini-pro-orchestrator'],
+      ]);
+
+    const edited = createDefaultHiveFormState().codingPrincipals;
+    edited[1] = { ...edited[1], cli: 'claude', model: 'opus', flags: [] };
+    expect(hydrateUntouchedCodingPrincipals(edited, modelPreferencesContractFixture)).toBe(edited);
   });
 });

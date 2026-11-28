@@ -112,6 +112,9 @@ pub struct AgentLaunchSpec {
     pub prompt_file: Option<PathBuf>,
     /// Inline task prompt (for solo mode)
     pub inline_task: Option<String>,
+    /// Opaque extra settings for the managed agy seat's single trust overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_settings_overlay: Option<serde_json::Map<String, serde_json::Value>>,
     /// Agent role for context
     pub role: String,
     /// Agent label for display

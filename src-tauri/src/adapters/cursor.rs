@@ -77,14 +77,17 @@ impl CliAdapter for CursorAdapter {
     fn detect_status_signal(&self, line: &str) -> Option<AgentSignal> {
         let line_lower = line.to_lowercase();
 
-        if line_lower.contains("task completed") || line_lower.contains("finished") || line_lower.contains("done.") {
-            return Some(AgentSignal::Completed);
-        }
-
         if line_lower.contains("error:") || line_lower.contains("failed") || line_lower.contains("exception") {
             return Some(AgentSignal::Failed {
                 message: line.to_string(),
             });
+        }
+
+        let completion = line_lower.trim().trim_end_matches(['.', '!']);
+        if line_lower.contains("task completed")
+            || matches!(completion, "finished" | "task finished" | "done" | "task done")
+        {
+            return Some(AgentSignal::Completed);
         }
 
         if line.contains('?') && (line.contains("[Y/n]") || line.contains("[y/N]") || line.contains("(y/n)")) {
@@ -135,6 +138,30 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn completion_signal_defers_to_failure() {
+        let line = "Error: task failed; cleanup finished";
+        assert_eq!(
+            CursorAdapter.detect_status_signal(line),
+            Some(AgentSignal::Failed { message: line.to_owned() })
+        );
+    }
+
+    #[test]
+    fn completion_signal_requires_a_whole_finished_or_done_phrase() {
+        assert_ne!(
+            CursorAdapter.detect_status_signal("Finished reading task.md"),
+            Some(AgentSignal::Completed)
+        );
+        assert_ne!(
+            CursorAdapter.detect_status_signal("Reading is done."),
+            Some(AgentSignal::Completed)
+        );
+        for line in ["Finished", "Task finished.", "Done!", "Task done."] {
+            assert_eq!(CursorAdapter.detect_status_signal(line), Some(AgentSignal::Completed));
+        }
+    }
+
     fn make_spec() -> AgentLaunchSpec {
         AgentLaunchSpec {
             cli: "cursor".to_string(),
@@ -144,6 +171,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             prompt_file: Some(PathBuf::from("/project/task.md")),
             inline_task: None,
+            agy_settings_overlay: None,
             role: "worker".to_string(),
             label: Some("Worker 1".to_string()),
         }
