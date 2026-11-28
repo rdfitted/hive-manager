@@ -4051,54 +4051,81 @@ async fn solo_action_freezes_preferences_for_omitted_prince_fixer_fields() {
                 .unwrap(),
         )
     };
-    let response = post(
-        "/api/actions/session.launch_solo",
-        serde_json::json!({
-            "project_path": project.path(),
-            "queen_config": {"cli": "claude", "model": "opus", "flags": ["--verbose"]},
-            "workers": [],
-            "prompt": "Verify frozen Solo remediation defaults",
-            "with_evaluator": false,
-        }),
-    )
-    .await
-    .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
-    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let id = result["data"]["id"].as_str().unwrap();
-    let frozen = storage.load_model_preferences_snapshot(id).unwrap();
+    let launch_solo = |project_path: &Path| {
+        let response = post(
+            "/api/actions/session.launch_solo",
+            serde_json::json!({
+                "project_path": project_path,
+                "queen_config": {"cli": "claude", "model": "opus", "flags": ["--verbose"]},
+                "workers": [],
+                "prompt": "Verify frozen Solo remediation defaults",
+                "with_evaluator": false,
+            }),
+        );
+        async move {
+            let response = response.await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            result["data"]["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let id = launch_solo(project.path()).await;
+    let frozen = storage.load_model_preferences_snapshot(&id).unwrap().unwrap();
 
-    let mut session = controller.read().get_session(id).unwrap();
+    let session = controller.read().get_session(&id).unwrap();
     let first = &session.agents[0];
     assert!(matches!(first.role, AgentRole::Worker { index: 1, .. }));
     assert_eq!(first.config.cli, "claude");
     assert_eq!(first.config.model.as_deref(), Some("opus"));
     assert_eq!(first.config.flags, ["--verbose"]);
 
+    let fallback_project = TempDir::new().unwrap();
+    init_git_repo_for_launch_fixture(fallback_project.path());
+    std::fs::write(&live, r#"{"schema_version":1,"roles":{}}"#).unwrap();
+    let fallback_id = launch_solo(fallback_project.path()).await;
+    let fallback_snapshot = storage.load_model_preferences_snapshot(&fallback_id).unwrap().unwrap();
+    assert!(!fallback_snapshot.roles.contains_key("prince-fixer"));
+
     write_preferences("gpt-5.5", "low");
     let live_resolution = controller.read().resolve_live_model_preferences();
     assert_eq!(live_resolution.roles["prince-fixer"].resolved.as_ref().unwrap().model, "gpt-5.5");
 
-    let prince_id = format!("{id}-prince");
-    session.state = SessionState::PrinceRemediation;
-    session.execution_policy.tier_policy.enabled = false;
-    session.agents.push(make_test_agent(&prince_id, AgentRole::Prince));
-    controller.read().insert_test_session(session);
+    let generated_request = |id: &str| {
+        let controller = controller.read();
+        let mut session = controller.get_session(id).unwrap();
+        session.state = SessionState::PrinceRemediation;
+        session.execution_policy.tier_policy.enabled = false;
+        session.default_principal_cli = Some("claude".into());
+        session.default_principal_model = Some("opus".into());
+        session.default_principal_flags = vec!["--verbose".into()];
+        let prince = make_test_agent(&format!("{id}-prince"), AgentRole::Prince);
+        let config = prince.config.clone();
+        session.agents.push(prince);
+        controller.insert_test_session(session);
+
+        let prompt = controller.render_prince_prompt_for_test(id, &config);
+        let json = prompt
+            .lines()
+            .find_map(|line| {
+                let json = line.trim().strip_prefix("-d '")?.strip_suffix('\'')?;
+                json.contains(r#""role_type":"prince-fixer""#).then_some(json)
+            })
+            .expect("Prince prompt must include a fixer POST body");
+        serde_json::from_str::<serde_json::Value>(json).unwrap()
+    };
 
     let baseline_flags = ["-c", "model_reasoning_effort=\"high\""];
-    let uri = format!("/api/sessions/{id}/workers");
-    for (body, cli, model, flags) in [
-        (serde_json::json!({
-            "role_type": "prince-fixer", "parent_id": prince_id,
+    for (id, body, cli, model, flags) in [
+        (&id, serde_json::json!({
+            "role_type": "prince-fixer", "parent_id": format!("{id}-prince"),
             "cli": "claude", "model": "sonnet", "flags": [],
         }), "claude", "sonnet", &[][..]),
-        (serde_json::json!({
-            "role_type": "prince-fixer", "parent_id": prince_id,
-        }), "codex", "gpt-6.2-sol", &baseline_flags[..]),
+        (&fallback_id, generated_request(&fallback_id), "claude", "opus", &["--verbose"][..]),
+        (&id, generated_request(&id), "codex", "gpt-6.2-sol", &baseline_flags[..]),
     ] {
-        let response = post(&uri, body).await.unwrap();
+        let response = post(&format!("/api/sessions/{id}/workers"), body).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
@@ -4106,11 +4133,12 @@ async fn solo_action_freezes_preferences_for_omitted_prince_fixer_fields() {
         let worker_id = result["worker_id"].as_str().unwrap();
         let session = controller.read().get_session(id).unwrap();
         let worker = session.agents.iter().find(|agent| agent.id == worker_id).unwrap();
-        assert_eq!(worker.config.cli, cli);
-        assert_eq!(worker.config.model.as_deref(), Some(model));
-        assert_eq!(worker.config.flags, flags);
+        let actual_flags: Vec<_> = worker.config.flags.iter().map(String::as_str).collect();
+        assert_eq!(
+            (worker.config.cli.as_str(), worker.config.model.as_deref(), actual_flags.as_slice()),
+            (cli, Some(model), flags),
+        );
     }
-    let frozen = frozen.expect("Solo launch must persist the preference snapshot");
     let entry = frozen.roles["prince-fixer"].resolved.as_ref().unwrap();
     assert_eq!(entry.cli, "codex");
     assert_eq!(entry.model, "gpt-6.2-sol");

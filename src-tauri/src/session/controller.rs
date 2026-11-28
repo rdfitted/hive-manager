@@ -6135,7 +6135,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
     fn build_prince_prompt(
         session_id: &str,
         config: &AgentConfig,
-        principal_defaults: &AgentConfig,
         execution_workspace: &str,
         workspace_strategy: WorkspaceStrategy,
         smoke_test: bool,
@@ -6155,25 +6154,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         } else {
             format!(r#""model": "{}", "#, default_model)
         };
-        let fixer_model = principal_defaults
-            .model
-            .as_deref()
-            .or_else(|| CliRegistry::default_model(&principal_defaults.cli))
-            .unwrap_or("");
-        let fixer_model_field = if fixer_model.is_empty() {
-            String::new()
-        } else {
-            format!(r#""model": "{}", "#, fixer_model)
-        };
-        let fixer_model_suffix = if fixer_model.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", fixer_model)
-        };
-        let fixer_flags_field = format!(
-            r#""flags": {}, "#,
-            serde_json::to_string(&principal_defaults.flags).unwrap_or_else(|_| "[]".to_string())
-        );
         let integration_protocol = match workspace_strategy {
             WorkspaceStrategy::SharedCell => format!(
                 "Fixers run in the shared execution workspace `{execution_workspace}`. Their edits are already present there: do not merge or cherry-pick fixer branches. Wait for every fixer, inspect the shared diff, and rerun the relevant checks before certifying. The Queen owns final commit and push authority."
@@ -6197,11 +6177,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         variables.insert("default_model".to_string(), default_model.to_string());
         variables.insert("default_model_field".to_string(), default_model_field);
         variables.insert("default_model_suffix".to_string(), default_model_suffix);
-        variables.insert("fixer_cli".to_string(), principal_defaults.cli.clone());
-        variables.insert("fixer_model".to_string(), fixer_model.to_string());
-        variables.insert("fixer_model_field".to_string(), fixer_model_field);
-        variables.insert("fixer_model_suffix".to_string(), fixer_model_suffix);
-        variables.insert("fixer_flags_field".to_string(), fixer_flags_field);
         variables.insert(
             "execution_workspace".to_string(),
             execution_workspace.to_string(),
@@ -6227,6 +6202,23 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         );
 
         Self::render_named_prompt("roles/prince", session_id, None, variables)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_prince_prompt_for_test(
+        &self,
+        session_id: &str,
+        config: &AgentConfig,
+    ) -> String {
+        let session = self.get_session(session_id).unwrap();
+        Self::build_prince_prompt(
+            session_id,
+            config,
+            &Self::execution_workspace(&session),
+            session.execution_policy.workspace_strategy,
+            false,
+            &session.project_path,
+        )
     }
 
     #[allow(dead_code)]
@@ -18694,8 +18686,9 @@ The backend composed and persisted the following authoritative skeleton before l
 
     /// Launch the Prince peer. Mirrors `launch_evaluator` but does NOT touch the
     /// session state or arm the QA timeout: the Prince idles, polling for the QA
-    /// verdict, and only acts once findings exist. Inherits the session default CLI
-    /// so its fix team uses the single agent type the operator selected.
+    /// verdict, and only acts once findings exist. The Prince uses the session
+    /// default CLI when none is specified. Its generated fixer requests inherit
+    /// the frozen fixer preference or fall back to the session principal defaults.
     pub fn launch_prince(
         &self,
         session_id: &str,
@@ -18738,15 +18731,11 @@ The backend composed and persisted the following authoritative skeleton before l
             config.label = Some("Prince".to_string());
         }
 
-        let principal_defaults = self
-            .get_session_principal_defaults(session_id)
-            .ok_or_else(|| format!("Session not found: {}", session_id))?;
         self.write_session_tool_files(&session)?;
         let execution_workspace = Self::execution_workspace(&session);
         let prince_prompt = Self::build_prince_prompt(
             session_id,
             &config,
-            &principal_defaults,
             &execution_workspace,
             session.execution_policy.workspace_strategy,
             smoke_test,
@@ -25431,35 +25420,38 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
     }
 
     #[test]
-    fn prince_uses_principal_defaults_and_topology_specific_integration() {
+    fn prince_leaves_fixer_defaults_to_the_resolver_and_explains_integration() {
         let prince = AgentConfig {
             cli: "claude".to_string(),
             model: Some("opus".to_string()),
             ..AgentConfig::default()
         };
-        let principal = codex_principal();
         let workspace = "/repo/.hive-manager/worktrees/session/primary";
 
         let shared = SessionController::build_prince_prompt(
             "session",
             &prince,
-            &principal,
             workspace,
             WorkspaceStrategy::SharedCell,
             false,
             Path::new("/repo"),
         );
-        assert!(shared.contains(r#""cli":"codex""#));
-        assert!(shared.contains(r#""parent_id":"session-prince""#));
-        assert!(shared.contains(r#""model": "gpt-6-sol""#));
-        assert!(shared.contains("model_reasoning_effort"));
+        let fixer_request = shared
+            .lines()
+            .find(|line| line.contains(r#""role_type":"prince-fixer""#))
+            .unwrap();
+        assert!(fixer_request.contains(r#""parent_id":"session-prince""#));
+        for field in [r#""cli""#, r#""model""#, r#""flags""#] {
+            assert!(!fixer_request.contains(field), "{fixer_request}");
+        }
+        assert!(shared.contains("`prince-fixer` preference, falling back to the session's configured principal defaults."));
+        assert!(shared.contains("Leave `cli`, `model`, and `flags` out of fixer requests"));
         assert!(shared.contains("do not merge or cherry-pick fixer branches"));
         assert!(shared.contains(workspace));
 
         let isolated = SessionController::build_prince_prompt(
             "session",
             &prince,
-            &principal,
             workspace,
             WorkspaceStrategy::IsolatedCell,
             false,
@@ -26165,7 +26157,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             ("debater", SessionController::build_debate_debater_prompt("p-session", &debater, "Topic", 1, 2, Path::new("D:/argument.md"), None, "Prior arguments", Path::new("D:/task.md"), Path::new(""), crate::wiki::WikiState::Absent)),
             ("debate-judge", SessionController::build_debate_judge_prompt("p-session", &debate, Path::new(""), cli, crate::wiki::WikiState::Absent, project)),
             ("evaluator", SessionController::build_evaluator_prompt("p-session", &config, &[], 2, "D:/Workspace", false, project)),
-            ("prince", SessionController::build_prince_prompt("p-session", &config, &config, "D:/Workspace", WorkspaceStrategy::SharedCell, false, project)),
+            ("prince", SessionController::build_prince_prompt("p-session", &config, "D:/Workspace", WorkspaceStrategy::SharedCell, false, project)),
             ("fusion-planner", SessionController::build_fusion_master_planner_prompt("p-session", "Task", &variant_configs, cli, project)),
             ("debate-planner", SessionController::build_debate_master_planner_prompt("p-session", "Topic", &[], 2, project, cli)),
             ("fusion-queen", SessionController::build_fusion_queen_prompt(cli, project, "p-session", &variants, "Task", true)),
@@ -26259,7 +26251,6 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
     fn p_curl_selection_uses_the_executor_in_mixed_cli_sessions() {
         let project = Path::new("D:/Project Root");
         let cursor = AgentConfig { cli: "cursor".to_string(), ..AgentConfig::default() };
-        let codex = AgentConfig { cli: "codex".to_string(), ..AgentConfig::default() };
         for (queen_cli, spawn_cli, expected, forbidden) in [
             ("cursor", "codex", "curl.exe ", "curl "),
             ("codex", "cursor", "curl ", "curl.exe "),
@@ -26276,9 +26267,9 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         let evaluator = SessionController::build_evaluator_prompt("p-session", &cursor, &qa, 0, "D:/Workspace", true, project);
         assert!(evaluator.contains("curl.exe -X POST"));
         assert!(evaluator.contains("\"cli\":\"codex\""));
-        let prince = SessionController::build_prince_prompt("p-session", &cursor, &codex, "D:/Workspace", WorkspaceStrategy::SharedCell, true, project);
+        let prince = SessionController::build_prince_prompt("p-session", &cursor, "D:/Workspace", WorkspaceStrategy::SharedCell, true, project);
         for line in prince.lines().filter(|line| line.contains("localhost:18800")) {
-            assert!(!line.contains("curl "), "Prince executor must win over fixer CLI: {line}");
+            assert!(!line.contains("curl "), "Prince must use its executor's curl command: {line}");
         }
     }
 

@@ -1220,8 +1220,9 @@ the work is done.
 
 ## CLI & Model Configuration
 
-You run as {{default_cli}}{{default_model_suffix}}. Fixers use the session's independently
-configured principal default: {{fixer_cli}}{{fixer_model_suffix}}.
+You run as {{default_cli}}{{default_model_suffix}}. Fixer requests inherit the frozen
+`prince-fixer` preference, falling back to the session's configured principal defaults.
+Leave `cli`, `model`, and `flags` out of fixer requests to use that configuration.
 Shape each fixer's task prompt to the specific finding; do not hand them a generic instruction.
 
 ## Workspace Boundaries
@@ -1272,9 +1273,8 @@ git, build, and test commands against that path.
    ```bash
    {{api_curl}} -s -X POST "{{api_base_url}}/api/sessions/{{session_id}}/workers" \
      -H "Content-Type: application/json" \
-     -d '{"role_type":"prince-fixer","parent_id":"{{session_id}}-prince",{{fixer_model_field}}{{fixer_flags_field}}"cli":"{{fixer_cli}}","name":"Fixer 1","description":"<the specific finding to resolve, with the criterion number and acceptance bar>","initial_task":"<the specific finding to resolve, verbatim>"}'
+     -d '{"role_type":"prince-fixer","parent_id":"{{session_id}}-prince","name":"Fixer 1","description":"<the specific finding to resolve, with the criterion number and acceptance bar>","initial_task":"<the specific finding to resolve, verbatim>"}'
    ```
-   - You MUST set `cli` to `{{fixer_cli}}` for every fixer.
    - You MUST set `parent_id` to `{{session_id}}-prince` so fixer lineage remains under you.
    - You MUST give each fixer a precise, self-contained task derived from the QA finding.
    - You MUST put the full finding text to resolve, verbatim, in `initial_task`.
