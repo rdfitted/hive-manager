@@ -878,7 +878,7 @@ mod tests {
         let mut dependent = mgr.repo().get_row("run").unwrap().unwrap();
         dependent.id = "dependent".into(); dependent.worker_id = "dependent-worker".into(); dependent.task_id = Some("T1".into());
         mgr.repo().enqueue_with_dependencies(&dependent, &["T0".into()]).unwrap();
-        for now in 0..8 {
+        for now in 0..crate::coordination::queue_manager::MAX_CONTINUATIONS {
             mgr.repo().record_heartbeat("s1", "worker", if now % 2 == 0 { "working" } else { "idle" }, now).unwrap();
         }
         assert_eq!(mgr.finalize_no_progress().await.unwrap(), vec!["run"]);

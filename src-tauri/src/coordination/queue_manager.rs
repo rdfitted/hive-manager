@@ -1429,6 +1429,10 @@ mod tests {
                 if outcome != "completed" {
                     assert_eq!(actual.status, RuntimeOutcomeStatus::Failed, "{outcome}");
                     assert_eq!(actual.completion_evidence, None);
+                } else {
+                    assert!(matches!(actual.status,
+                        RuntimeOutcomeStatus::Completed | RuntimeOutcomeStatus::Finalized),
+                        "{outcome}: {:?}", actual.status);
                 }
             }
         }

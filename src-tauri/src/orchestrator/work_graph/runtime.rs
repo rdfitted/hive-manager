@@ -1247,6 +1247,11 @@ pub fn derive_runtime_graph_with_completion_facts(
     // Explicit declarations cannot upgrade a failed queue finalization in this attempt.
     for (task_id, failed_at) in terminal_queue_failures {
         if let Some(outcome) = outcomes.get_mut(&task_id) {
+            // Same reopen fence as the event and declaration updates: a failure observed
+            // before a later graph reopen must not clobber the reopened outcome.
+            if outcome.started_at.is_some_and(|start| failed_at < start) {
+                continue;
+            }
             outcome.status = RuntimeOutcomeStatus::Failed;
             outcome.finished_at = Some(failed_at);
             outcome.completion_evidence = None;

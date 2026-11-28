@@ -426,7 +426,8 @@ impl QueueRepo {
     }
 
     /// Persist validated heartbeat completions for plan nodes without queue rows.
-    /// Existing queue rows continue to use their finalized status as the readiness source.
+    /// Existing queue rows remain the readiness source: only a successfully completed row
+    /// (`finalized` with `last_status = 'completed'`) satisfies a dependency.
     pub fn record_external_completions(
         &self,
         session_id: &str,
@@ -721,8 +722,8 @@ impl QueueRepo {
     ///
     /// A row is claimable when it is `queued`, OR it is `running` but its heartbeat is
     /// stale (older than `stuck_cutoff_ms`) or absent, its explicit task binding is resolved,
-    /// every dependency recorded for its task has at least one finalized queue row in the same
-    /// session, and no materialized `serialize` peer is running. Returns `true` iff THIS call
+    /// every dependency recorded for its task has at least one successfully completed queue row
+    /// (`finalized` with `last_status = 'completed'`) in the same session, and no materialized `serialize` peer is running. Returns `true` iff THIS call
     /// won the claim (`conn.changes() == 1`). Resolution, readiness, and conflicts are
     /// correlated `NOT EXISTS` predicates inside this same atomic statement; none is authorized
     /// by a check-then-claim pre-read.
@@ -889,7 +890,8 @@ impl QueueRepo {
     /// This MUST be called only after [`Self::try_claim`]'s atomic UPDATE returned `None`.
     /// The losing UPDATE is authoritative; this post-loss read is diagnostic only and never
     /// feeds back into a claim decision. The returned IDs are advisory and may already have
-    /// finalized by the time the caller reports them.
+    /// completed successfully by the time the caller reports them. An exhausted prerequisite
+    /// stays listed.
     pub fn pending_dependencies(&self, id: &str) -> Result<Vec<String>, StorageError> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
