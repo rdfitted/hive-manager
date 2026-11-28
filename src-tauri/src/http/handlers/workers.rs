@@ -463,17 +463,12 @@ fn queue_scheduling_facts(
         use crate::orchestrator::work_graph::codegraph::{
             conflicting_ready_tasks, ConflictDetectionState, ParallelConflictAction,
         };
-        let mut projected = state
-            .queue_manager
-            .project_queue_statuses(session_id, &composition.graph)
-            .map_err(|error| ApiError::internal(error.to_string()))?;
-        // Conflict materialization covers both tasks claimable now and peers already running.
-        // Mapping Running -> Ready is analytical only; it cannot affect the SQL claim decision.
-        for node in &mut projected.nodes {
-            if node.status == crate::orchestrator::work_graph::NodeStatus::Running {
-                node.status = crate::orchestrator::work_graph::NodeStatus::Ready;
-            }
-        }
+        let projected = conflict_analysis_projection(
+            state
+                .queue_manager
+                .project_queue_statuses(session_id, &composition.graph)
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        );
         let active_task_ids =
             crate::orchestrator::work_graph::review::checkpoint_aware_claimable_nodes(&projected);
         let report =
@@ -1438,6 +1433,30 @@ pub async fn list_workers(
     })))
 }
 
+/// Analytical graph for conflict materialization: tasks claimable now plus peers already
+/// running. A running task already passed readiness when it was claimed, so its incoming
+/// dependency edges are dropped here; otherwise a prerequisite that later projects as
+/// `Failed` (an exhausted queue row) would remove a live peer from conflict analysis and
+/// let reconciliation delete its `serialize` edge. This never affects the SQL claim decision.
+fn conflict_analysis_projection(mut projected: TaskGraph) -> TaskGraph {
+    use crate::orchestrator::work_graph::{EdgeKind, NodeStatus};
+    let running: HashSet<String> = projected
+        .nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Running)
+        .map(|node| node.id.clone())
+        .collect();
+    projected
+        .edges
+        .retain(|edge| !(edge.kind == EdgeKind::DependsOn && running.contains(&edge.target)));
+    for node in &mut projected.nodes {
+        if node.status == NodeStatus::Running {
+            node.status = NodeStatus::Ready;
+        }
+    }
+    projected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1478,6 +1497,28 @@ mod tests {
             NodeStatus::Ready,
         )
         .with_tier(tier)
+    }
+
+    #[test]
+    fn running_peer_with_failed_prerequisite_stays_in_conflict_analysis() {
+        use crate::orchestrator::work_graph::review::checkpoint_aware_claimable_nodes;
+        use crate::orchestrator::work_graph::{EdgeKind, EdgeProvenance, WorkEdge};
+        let mut prerequisite = node("T0", NodeKind::Task, TaskTier::Medium);
+        prerequisite.status = NodeStatus::Failed;
+        let mut running = node("T1", NodeKind::Task, TaskTier::Medium);
+        running.status = NodeStatus::Running;
+        let ready = node("T2", NodeKind::Task, TaskTier::Medium);
+        // A queued dependent of the same failed prerequisite must stay excluded.
+        let blocked = node("T3", NodeKind::Task, TaskTier::Medium);
+        let graph = TaskGraph::new(
+            vec![prerequisite, running, ready, blocked],
+            vec![
+                WorkEdge::new("T0", "T1", EdgeKind::DependsOn, EdgeProvenance::Planner),
+                WorkEdge::new("T0", "T3", EdgeKind::DependsOn, EdgeProvenance::Planner),
+            ],
+        );
+        let projected = conflict_analysis_projection(graph);
+        assert_eq!(checkpoint_aware_claimable_nodes(&projected), vec!["T1", "T2"]);
     }
 
     fn worker_parent() -> AgentRole {
