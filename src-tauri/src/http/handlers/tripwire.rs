@@ -3,6 +3,7 @@ use crate::cred_broker::approval;
 use crate::guard::frozen;
 use crate::http::{error::ApiError, state::AppState};
 use crate::session::{tripwire, Session};
+use crate::storage::StorageError;
 use axum::{
     extract::{Path, State},
     Json,
@@ -113,10 +114,35 @@ pub(crate) async fn resolve_credential_approval(
 }
 
 pub(crate) fn guard_external_stop(state: &AppState, session_id: &str) -> Result<(), String> {
-    if let Some(session) = state.session_controller.read().get_session(session_id) {
-        tripwire::ensure_unfrozen(&tripwire::state_dir(&session.project_path, session_id))?;
-    }
-    Ok(())
+    crate::transport::feed::safe_component(session_id)
+        .map_err(|_| "Cannot resolve tripwire state for an invalid session ID".to_owned())?;
+    let live_project = state
+        .session_controller
+        .read()
+        .get_session(session_id)
+        .map(|session| session.project_path);
+    let project = match live_project {
+        Some(project) => project,
+        None => match state.storage.load_session(session_id) {
+            Ok(session) if FsPath::new(&session.project_path).is_absolute() => {
+                session.project_path.into()
+            }
+            Ok(_) => {
+                return Err(
+                    "tripwire_state_unavailable: the persisted session requires an absolute project path"
+                        .into(),
+                );
+            }
+            Err(StorageError::SessionNotFound(_)) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(session_id, %error, "Could not resolve persisted tripwire state");
+                return Err(
+                    "tripwire_state_unavailable: could not read persisted session metadata".into(),
+                );
+            }
+        },
+    };
+    tripwire::ensure_unfrozen(&tripwire::state_dir(&project, session_id))
 }
 
 fn review_status(state: &AppState, session_id: &str) -> Result<OperatorReview, String> {
@@ -475,6 +501,230 @@ mod tests {
             .is_terminal());
         assert!(frozen::is_frozen(&dir).unwrap());
         assert!(!review_status(&state, SESSION).unwrap().tripwire.frozen);
+    }
+
+    #[tokio::test]
+    async fn tripwire_refuses_external_terminal_transitions() {
+        let (temp, state, router) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        freeze(&dir, "2026-11-29T19:14:00Z");
+        let token = state
+            .pty_manager
+            .read()
+            .mint_heartbeat_token_for_test(WORKER, SESSION, false);
+        let incident_id = review_status(&state, SESSION)
+            .unwrap()
+            .tripwire
+            .incident
+            .unwrap()
+            .id;
+
+        for (method, path, body) in [
+            (
+                "POST",
+                format!("/api/sessions/{SESSION}/complete"),
+                Body::empty(),
+            ),
+            (
+                "POST",
+                format!("/api/sessions/{SESSION}/continue"),
+                Body::empty(),
+            ),
+            (
+                "POST",
+                "/api/actions/session.continue_after_planning".into(),
+                Body::from(serde_json::json!({"id": SESSION}).to_string()),
+            ),
+            (
+                "DELETE",
+                format!("/api/sessions/{SESSION}/agents/{WORKER}"),
+                Body::empty(),
+            ),
+            (
+                "DELETE",
+                format!(
+                    "/api/sessions/{SESSION}/cells/{}",
+                    crate::session::cell_status::PRIMARY_CELL_ID
+                ),
+                Body::empty(),
+            ),
+            (
+                "POST",
+                format!("/api/sessions/{SESSION}/resolver/launch"),
+                Body::from(serde_json::json!({"candidate_ids": ["variant-a"]}).to_string()),
+            ),
+            (
+                "POST",
+                format!("/api/sessions/{SESSION}/fusion/select-winner"),
+                Body::from(serde_json::json!({"variant": "variant-a"}).to_string()),
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path.as_str())
+                .header("X-Hive-Agent-Token", &token)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT, "{method} {path}");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                json["error"].as_str().unwrap().starts_with("hive_frozen"),
+                "{method} {path}"
+            );
+
+            let review = review_status(&state, SESSION).unwrap();
+            assert!(review.tripwire.frozen);
+            assert_eq!(review.tripwire.incident.unwrap().id, incident_id);
+        }
+
+        let session = state
+            .session_controller
+            .read()
+            .get_session(SESSION)
+            .unwrap();
+        assert!(matches!(
+            session.state,
+            crate::session::SessionState::Running
+        ));
+        assert!(matches!(
+            session.agents[0].status,
+            crate::pty::AgentStatus::Running
+        ));
+    }
+
+    fn save_quiet_persisted_fusion(state: &AppState, project: &FsPath) {
+        let quiet_since = Utc::now() - chrono::Duration::minutes(20);
+        let stored: crate::storage::PersistedSession = serde_json::from_value(serde_json::json!({
+            "id": SESSION,
+            "session_type": { "Fusion": { "variants": ["variant-a"] } },
+            "project_path": project,
+            "created_at": quiet_since,
+            "last_activity_at": quiet_since,
+            "agents": [],
+            "state": "Running"
+        }))
+        .unwrap();
+        state.storage.save_session(&stored).unwrap();
+        let controller = state.session_controller.read();
+        assert!(controller.get_session(SESSION).is_none());
+        assert!(controller.can_complete_session(SESSION).is_ok());
+    }
+
+    #[tokio::test]
+    async fn tripwire_refuses_completion_of_a_frozen_persisted_only_session() {
+        let (temp, state, router) = crate::http::tests_agent_events::setup();
+        save_quiet_persisted_fusion(&state, temp.path());
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        freeze(&dir, "2026-11-29T19:14:00Z");
+
+        let request = Request::post(format!("/api/sessions/{SESSION}/complete"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            state.storage.load_session(SESSION).unwrap().state,
+            "Running"
+        );
+        assert!(frozen::is_frozen(&dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn tripwire_reports_unavailable_state_for_a_relative_persisted_project() {
+        let (_temp, state, router) = crate::http::tests_agent_events::setup();
+        save_quiet_persisted_fusion(&state, FsPath::new("relative-project"));
+
+        let request = Request::post(format!("/api/sessions/{SESSION}/complete"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["error"],
+            "tripwire_state_unavailable: the persisted session requires an absolute project path"
+        );
+        assert_eq!(
+            state.storage.load_session(SESSION).unwrap().state,
+            "Running"
+        );
+    }
+
+    #[test]
+    fn tripwire_rejects_a_drive_relative_id_before_resolving_persisted_state() {
+        let (_temp, state, _) = crate::http::tests_agent_events::setup();
+        let error = guard_external_stop(&state, "C:fixture").unwrap_err();
+        assert!(error.contains("invalid session ID"));
+    }
+
+    #[tokio::test]
+    async fn tripwire_refuses_resolver_launch_when_the_hive_freezes_during_the_wait() {
+        let (temp, state, router) = fixture();
+        {
+            let controller = state.session_controller.read();
+            let mut session = controller.get_session(SESSION).unwrap();
+            session.session_type = crate::session::SessionType::Fusion {
+                variants: vec!["variant-a".into()],
+            };
+            controller.insert_test_session(session);
+        }
+        let request = Request::post(format!("/api/sessions/{SESSION}/resolver/launch"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "candidate_ids": ["variant-a"], "timeout_secs": 5
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let mut response = Box::pin(router.oneshot(request));
+        // The route's first suspension is the candidate-artifact wait. Keep
+        // the artifact absent until the request has reached that point.
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        freeze(
+            &tripwire::state_dir(temp.path(), SESSION),
+            "2026-11-29T19:14:00Z",
+        );
+        state
+            .storage
+            .save_artifact(
+                SESSION,
+                "variant-a",
+                &crate::domain::ArtifactBundle {
+                    summary: Some("Fixture artifact".into()),
+                    changed_files: Vec::new(),
+                    commits: Vec::new(),
+                    branch: "fixture-variant".into(),
+                    test_results: None,
+                    diff_summary: None,
+                    unresolved_issues: Vec::new(),
+                    confidence: None,
+                    recommended_next_step: None,
+                },
+            )
+            .unwrap();
+
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap().starts_with("hive_frozen"));
+        assert!(review_status(&state, SESSION).unwrap().tripwire.frozen);
+        assert!(state
+            .storage
+            .load_resolver_output(SESSION)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

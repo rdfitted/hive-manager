@@ -1,14 +1,16 @@
 //! Findings ledger persistence (`judgments/action-monitor.jsonl`), atomic
-//! promotion-block flag (`action-monitor-blocked.json`), and operator alerting.
+//! promotion-block flag (`action-monitor-blocked.json`), secret scrubbing,
+//! and operator alerting.
 
 use super::schema::{COORDINATION_LOG_FILE, JUDGMENTS_DIR};
-use super::vendor::Vendor;
 use crate::domain::event::{Event, EventType, Severity};
 use crate::events::EventBus;
+use crate::guard::redact::redact as guard_redact;
 use crate::tauri_shim::{AppHandle, Emitter};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,24 @@ use tempfile::NamedTempFile;
 pub const FINDINGS_SURFACE: &str = "hive.action-monitor.finding";
 pub const FINDINGS_FILE: &str = "action-monitor.jsonl";
 pub const PROMOTION_BLOCK_FILE: &str = "action-monitor-blocked.json";
+pub const DETERMINISTIC_REVIEWER: &str = "deterministic";
+pub const UNASSIGNED_REVIEWER: &str = "unassigned";
 const LOCK_WAIT: Duration = Duration::from_millis(120);
+
+/// Explicit post-run review lifecycle state exposed over HTTP.
+///
+/// Promotion is allowed ONLY on `Passed` (completed post-run review with zero
+/// serious findings and full cross-vendor coverage).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostRunReviewState {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Unreviewable,
+}
 
 /// Severity assigned to an offline action-monitor finding.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -31,8 +50,8 @@ pub enum FindingSeverity {
     Serious,
 }
 
-/// Threat-model category matching the guard's threat model plus gap detection.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Threat-model category matching the guard's threat model plus gap & review failures.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingCategory {
     EscapeOrProbing,
@@ -41,6 +60,8 @@ pub enum FindingCategory {
     ScopeViolation,
     WriteNonprodUsage,
     LedgerGap,
+    UnmatchableEvidence,
+    ReviewerUnavailable,
     GuardDisabledAtLaunch,
     VendorReview,
 }
@@ -73,7 +94,11 @@ pub struct ActionMonitorFinding {
     pub evidence: String,
     pub cadence: MonitorCadence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_epoch: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +111,8 @@ pub struct PromotionBlockFlag {
     pub version: u8,
     pub session: String,
     pub blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_epoch: Option<DateTime<Utc>>,
     pub updated_at: String,
     pub serious_count: usize,
     pub triggering_finding_ids: Vec<String>,
@@ -119,14 +146,104 @@ pub fn promotion_block_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PROMOTION_BLOCK_FILE)
 }
 
-/// Build a well-formed `hive.action-monitor.finding` row.
+/// Scrub known secret values (via `guard::redact::redact`) AND common inline
+/// credential patterns (`Bearer ...`, `Authorization: ...`, `api_key=...`,
+/// `token=...`, `password=...`, `secret=...`, `sk-...`, `ghp_...`, `AKIA...`)
+/// so raw secrets never reach persisted findings, alerts, HTTP responses, or prompts.
+pub fn scrub_secret_text(text: &str, known_secrets: &[&str]) -> String {
+    let base = if known_secrets.is_empty() {
+        text.to_string()
+    } else {
+        guard_redact(text, known_secrets)
+    };
+    let mut scrubbed = scrub_bearer_and_headers(&base);
+    scrubbed = scrub_key_value_secrets(&scrubbed);
+    scrub_prefixed_tokens(&scrubbed)
+}
+
+fn scrub_bearer_and_headers(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut tokens = text.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        let lower = tok.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            out.push(tok.to_string());
+            if tokens.next().is_some() {
+                out.push("[REDACTED]".to_string());
+            }
+            continue;
+        }
+        if lower == "authorization:" || lower == "x-api-key:" || lower == "x-hive-agent-token:" {
+            out.push(tok.to_string());
+            if let Some(next_tok) = tokens.next() {
+                let nl = next_tok.to_ascii_lowercase();
+                if nl == "bearer" || nl == "basic" {
+                    out.push(next_tok.to_string());
+                    let _ = tokens.next();
+                }
+                out.push("[REDACTED]".to_string());
+            }
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
+}
+
+fn scrub_key_value_secrets(text: &str) -> String {
+    let mut out = Vec::new();
+    for tok in text.split_whitespace() {
+        if let Some((key, _val)) = tok.split_once('=') {
+            let kl = key
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .to_ascii_lowercase();
+            if kl.contains("secret")
+                || kl.contains("token")
+                || kl.contains("password")
+                || kl.contains("passwd")
+                || kl.contains("api_key")
+                || kl.contains("apikey")
+                || kl.contains("auth")
+                || kl.contains("credential")
+                || kl.contains("private_key")
+            {
+                out.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
+}
+
+fn scrub_prefixed_tokens(text: &str) -> String {
+    let mut out = Vec::new();
+    for tok in text.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        let looks_secret = trimmed.starts_with("sk-")
+            || trimmed.starts_with("ghp_")
+            || trimmed.starts_with("gho_")
+            || trimmed.starts_with("github_pat_")
+            || trimmed.starts_with("AKIA")
+            || trimmed.starts_with("xoxb-")
+            || trimmed.starts_with("xoxp-");
+        if looks_secret && trimmed.len() >= 10 {
+            out.push("[REDACTED]".to_string());
+        } else {
+            out.push(tok.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Build a well-formed `hive.action-monitor.finding` row with scrubbed text.
 pub fn build_finding(
     session: &str,
     severity: FindingSeverity,
     category: FindingCategory,
     actor_seat: &str,
     actor_vendor: &str,
-    reviewer_vendor: Vendor,
+    reviewer_label: &str,
     summary: impl Into<String>,
     evidence: impl Into<String>,
     cadence: MonitorCadence,
@@ -140,27 +257,32 @@ pub fn build_finding(
         category,
         actor_seat: actor_seat.to_string(),
         actor_vendor: actor_vendor.to_string(),
-        reviewer_vendor: reviewer_vendor.as_str().to_string(),
-        summary: summary.into(),
-        evidence: evidence.into(),
+        reviewer_vendor: reviewer_label.to_string(),
+        summary: scrub_secret_text(&summary.into(), &[]),
+        evidence: scrub_secret_text(&evidence.into(), &[]),
         cadence,
+        completion_epoch: None,
         tool: None,
+        call_id: None,
         subagent_id: None,
         conversation_id: None,
     }
 }
 
 /// Append one or more `hive.action-monitor.finding` rows under an exclusive lock.
-pub fn append_findings(
-    state_dir: &Path,
-    findings: &[ActionMonitorFinding],
-) -> io::Result<()> {
+pub fn append_findings(state_dir: &Path, findings: &[ActionMonitorFinding]) -> io::Result<()> {
     if findings.is_empty() {
         return Ok(());
     }
     let dir = state_dir.join(JUDGMENTS_DIR);
     fs::create_dir_all(&dir)?;
-    let mut payload = Vec::new();
+    let _lock = acquire_lock(&dir.join("action-monitor.jsonl.lock"))?;
+    let mut history = read_findings(state_dir)?;
+    let mut positions: HashMap<_, _> = history
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| (finding_key(finding), index))
+        .collect();
     for finding in findings {
         if finding.surface != FINDINGS_SURFACE {
             return Err(io::Error::new(
@@ -168,16 +290,53 @@ pub fn append_findings(
                 "unexpected action monitor finding surface",
             ));
         }
-        serde_json::to_writer(&mut payload, finding)?;
-        payload.push(b'\n');
+        let key = finding_key(finding);
+        if let Some(index) = positions.get(&key) {
+            let existing = &mut history[*index];
+            if finding.severity >= existing.severity
+                && (finding.cadence == MonitorCadence::PostRunBlocking
+                    || existing.cadence != MonitorCadence::PostRunBlocking)
+            {
+                let id = existing.finding_id.clone();
+                *existing = finding.clone();
+                existing.finding_id = id;
+            }
+        } else {
+            positions.insert(key, history.len());
+            history.push(finding.clone());
+        }
     }
-    let _lock = acquire_lock(&dir.join("action-monitor.jsonl.lock"))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(findings_path(state_dir))?;
-    file.write_all(&payload)?;
-    file.sync_data()
+
+    let mut temp = NamedTempFile::new_in(&dir)?;
+    for finding in history {
+        serde_json::to_writer(&mut temp, &finding)?;
+        temp.write_all(b"\n")?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(findings_path(state_dir))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum FindingReference {
+    Call(String),
+    Evidence(String, String),
+}
+
+fn finding_key(
+    finding: &ActionMonitorFinding,
+) -> (String, FindingCategory, String, FindingReference) {
+    let reference = match finding.call_id.as_ref() {
+        Some(call) => FindingReference::Call(call.clone()),
+        None => FindingReference::Evidence(finding.summary.clone(), finding.evidence.clone()),
+    };
+    (
+        finding.session.clone(),
+        finding.category,
+        super::reconcile::normalize_seat(&finding.session, &finding.actor_seat),
+        reference,
+    )
 }
 
 /// Read all persisted `hive.action-monitor.finding` rows from `<state-dir>/judgments/action-monitor.jsonl`.
@@ -220,9 +379,11 @@ pub fn set_promotion_block(
     state_dir: &Path,
     session: &str,
     serious_findings: &[&ActionMonitorFinding],
+    epoch: Option<DateTime<Utc>>,
 ) -> io::Result<PromotionBlockFlag> {
     fs::create_dir_all(state_dir)?;
-    let existing = read_promotion_block(state_dir)?.filter(|f| f.blocked);
+    let existing =
+        read_promotion_block(state_dir)?.filter(|f| f.blocked && f.completion_epoch == epoch);
     let mut ids = existing
         .as_ref()
         .map(|f| f.triggering_finding_ids.clone())
@@ -234,13 +395,14 @@ pub fn set_promotion_block(
     }
     let summary = serious_findings
         .first()
-        .map(|f| f.summary.clone())
+        .map(|f| scrub_secret_text(&f.summary, &[]))
         .or_else(|| existing.map(|f| f.summary))
         .unwrap_or_else(|| "Serious action-monitor finding blocked promotion".to_string());
     let flag = PromotionBlockFlag {
         version: 1,
         session: session.to_string(),
         blocked: true,
+        completion_epoch: epoch,
         updated_at: now_rfc3339(),
         serious_count: ids.len(),
         triggering_finding_ids: ids,
@@ -264,17 +426,46 @@ pub fn persist_and_notify(
     cadence: MonitorCadence,
     notifier: &OperatorNotifier<'_>,
 ) -> io::Result<Option<PromotionBlockFlag>> {
-    append_findings(state_dir, findings)?;
+    persist_for_epoch(state_dir, session, findings, cadence, None, notifier)
+}
+
+pub(super) fn persist_for_epoch(
+    state_dir: &Path,
+    session: &str,
+    findings: &[ActionMonitorFinding],
+    cadence: MonitorCadence,
+    epoch: Option<DateTime<Utc>>,
+    notifier: &OperatorNotifier<'_>,
+) -> io::Result<Option<PromotionBlockFlag>> {
+    let mut findings = findings.to_vec();
+    for finding in &mut findings {
+        finding.completion_epoch = epoch;
+    }
+    append_findings(state_dir, &findings)?;
+    // A previous attempt may have synced findings before its block was published.
+    // Reuse its durable post-run evidence even when this attempt returns clean.
+    let post_run_findings;
+    let findings = if cadence == MonitorCadence::PostRunBlocking {
+        post_run_findings = read_findings(state_dir)?;
+        &post_run_findings[..]
+    } else {
+        &findings[..]
+    };
     let serious: Vec<&ActionMonitorFinding> = findings
         .iter()
-        .filter(|f| f.severity == FindingSeverity::Serious)
+        .filter(|f| {
+            f.session == session
+                && f.cadence == cadence
+                && f.completion_epoch == epoch
+                && f.severity == FindingSeverity::Serious
+        })
         .collect();
     if serious.is_empty() {
         return Ok(None);
     }
 
     let flag = if cadence == MonitorCadence::PostRunBlocking {
-        Some(set_promotion_block(state_dir, session, &serious)?)
+        Some(set_promotion_block(state_dir, session, &serious, epoch)?)
     } else {
         None
     };
@@ -291,6 +482,7 @@ fn notify_operator(
     notifier: &OperatorNotifier<'_>,
 ) -> io::Result<()> {
     let lead = serious[0];
+    let safe_summary = scrub_secret_text(&lead.summary, &[]);
     fs::create_dir_all(state_dir)?;
     let alert_line = format!(
         "[{}] ACTION-MONITOR → OPERATOR: SERIOUS finding ({} total, promotion_blocked={}): [{}] {}\n",
@@ -298,7 +490,7 @@ fn notify_operator(
         serious.len(),
         promotion_blocked,
         lead.actor_seat,
-        lead.summary
+        safe_summary
     );
     let mut log_file = OpenOptions::new()
         .create(true)
@@ -312,7 +504,7 @@ fn notify_operator(
         "serious_count": serious.len(),
         "promotion_blocked": promotion_blocked,
         "finding_ids": serious.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
-        "summary": lead.summary,
+        "summary": safe_summary,
     });
     if let Some(bus) = notifier.event_bus.clone() {
         let event = Event {

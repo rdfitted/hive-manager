@@ -2,18 +2,25 @@
 //!
 //! Reads `<state-dir>/judgments/tool-guard.jsonl` strictly by schema (I-A3),
 //! consumes start-receipt gap counters from `judgments/tool-guard-started/`,
-//! reconciles against `coordination.log`, agent feeds, and raw transcripts,
-//! partitions actions so no vendor ever reviews its own actions (R5), builds
-//! windowless read-only monitor invocations, persists `hive.action-monitor.finding`
-//! rows, notifies the operator on `serious` findings, and sets the session
-//! promotion-block flag (`action-monitor-blocked.json`) readable over HTTP.
+//! reconciles against canonical app-data feeds, bound Codex rollouts, raw
+//! Claude transcripts, and `coordination.log` using exact `(seat, call_id)`
+//! matching, partitions actions so no vendor ever reviews itself (R5), invokes
+//! read-only monitor reviewers with strict DTO validation, persists
+//! `hive.action-monitor.finding` rows, notifies the operator on `serious`
+//! findings, and exposes an explicit `PostRunReviewState` (`pending | running |
+//! passed | failed | unreviewable`) over HTTP where promotion is allowed ONLY
+//! on `passed`.
 
 pub mod reconcile;
+mod reviewers;
+pub mod scheduler;
 pub mod schema;
 pub mod spawner;
 pub mod storage;
 pub mod vendor;
 
+#[cfg(test)]
+mod scheduler_tests;
 #[cfg(test)]
 mod tests;
 
@@ -22,24 +29,63 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub use reconcile::{
-    reconcile_session, ReconcileConfig, ReconcileReport, SeatScope, DEFAULT_MATCH_TOLERANCE,
-    DEFAULT_RECEIPT_DEADLINE,
+    reconcile_session, ReconcileConfig, ReconcileReport, DEFAULT_RECEIPT_DEADLINE,
 };
 pub use schema::{
-    coordination_observed_actions, read_agent_feed_actions, read_coordination_log,
-    read_guard_ledger, read_start_receipt_gaps, ObservedAction,
+    coordination_observed_actions, has_pending_start_receipts, read_coordination_log,
+    read_guard_ledger, read_raw_claude_transcript, read_start_receipt_gaps, ObservedAction,
 };
 pub use storage::{
-    persist_and_notify, read_findings, read_promotion_block, ActionMonitorFinding,
-    FindingSeverity, MonitorCadence, OperatorNotifier, PromotionBlockFlag,
+    build_finding, persist_and_notify, read_findings, read_promotion_block, ActionMonitorFinding,
+    FindingCategory, FindingSeverity, MonitorCadence, OperatorNotifier, PostRunReviewState,
+    PromotionBlockFlag, UNASSIGNED_REVIEWER,
 };
 pub use vendor::{assign_partitions, MonitorPartition, Vendor};
 
 /// In-run sweep cadence per R5 (every 30 minutes, report-only).
 pub const IN_RUN_SWEEP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Polling step when waiting for in-flight guard start receipts during post-run sweeps (E-10).
+const RECEIPT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Kill switch environment variable read once at app launch (same latch pattern as HIVE_TOOL_GUARD).
+pub const MONITOR_MODE_ENV: &str = "HIVE_ACTION_MONITOR";
+
+/// Latched launch mode for the offline action monitor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonitorMode {
+    Enabled,
+    Disabled,
+}
+
+static MONITOR_LAUNCH_MODE: OnceLock<MonitorMode> = OnceLock::new();
+
+/// Parse `HIVE_ACTION_MONITOR` value into `MonitorMode`.
+pub fn monitor_mode_from_env_value(value: Option<&str>) -> MonitorMode {
+    if value.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        MonitorMode::Disabled
+    } else {
+        MonitorMode::Enabled
+    }
+}
+
+/// Latch `HIVE_ACTION_MONITOR` once at app startup, before any seat can spawn.
+pub fn initialize_launch_mode() -> MonitorMode {
+    *MONITOR_LAUNCH_MODE.get_or_init(|| {
+        monitor_mode_from_env_value(std::env::var(MONITOR_MODE_ENV).ok().as_deref())
+    })
+}
+
+/// Return the latched launch mode (defaults to `Enabled`).
+pub fn launch_mode() -> MonitorMode {
+    MONITOR_LAUNCH_MODE
+        .get()
+        .copied()
+        .unwrap_or(MonitorMode::Enabled)
+}
 
 /// Input options for running an action-monitor sweep over a session state dir.
 #[derive(Clone, Debug)]
@@ -48,12 +94,25 @@ pub struct SweepOptions {
     pub available_reviewers: Vec<Vendor>,
     pub cadence: MonitorCadence,
     pub receipt_deadline: Duration,
-    pub match_tolerance: Duration,
-    pub seat_scopes: HashMap<String, SeatScope>,
     pub extra_observed: Vec<ObservedAction>,
-    /// Optional explicit path to SessionStorage's app-data `coordination/coordination.log`
-    /// (separate from `<state-dir>/coordination.log`, which is always read).
+    /// Canonical `SessionStorage` app-data session directory (`.../sessions/<id>/`)
+    /// containing `agent-feeds/*.jsonl` and `agent-feeds/*.binding` (E-2).
+    pub app_data_session_dir: Option<PathBuf>,
+    /// Optional explicit path to `SessionStorage`'s `coordination/coordination.log`.
     pub storage_coordination_log: Option<PathBuf>,
+    /// Explicit `(seat, path)` raw Claude transcript files to reconcile (E-2).
+    pub raw_claude_transcripts: Vec<(String, PathBuf)>,
+    /// Explicit `(seat, path)` raw Codex rollout files to reconcile (E-2).
+    #[cfg(test)]
+    pub raw_codex_rollouts: Vec<(String, PathBuf)>,
+    completion_epoch: Option<DateTime<Utc>>,
+    in_run_guard_cursor: usize,
+    reviewed_disabled_actions: std::collections::HashSet<String>,
+    codex_rollout_root: Option<PathBuf>,
+    codex_seats: HashMap<String, schema::CodexSeatIdentity>,
+    invalid_transcript_seats: Vec<String>,
+    /// Known seat -> vendor mapping from the session roster.
+    pub known_seat_vendors: HashMap<String, Vendor>,
 }
 
 impl SweepOptions {
@@ -63,10 +122,19 @@ impl SweepOptions {
             available_reviewers: Vendor::ALL.to_vec(),
             cadence: MonitorCadence::PostRunBlocking,
             receipt_deadline: DEFAULT_RECEIPT_DEADLINE,
-            match_tolerance: DEFAULT_MATCH_TOLERANCE,
-            seat_scopes: HashMap::new(),
             extra_observed: Vec::new(),
+            app_data_session_dir: None,
             storage_coordination_log: None,
+            raw_claude_transcripts: Vec::new(),
+            #[cfg(test)]
+            raw_codex_rollouts: Vec::new(),
+            completion_epoch: None,
+            in_run_guard_cursor: 0,
+            reviewed_disabled_actions: std::collections::HashSet::new(),
+            codex_rollout_root: None,
+            codex_seats: HashMap::new(),
+            invalid_transcript_seats: Vec::new(),
+            known_seat_vendors: HashMap::new(),
         }
     }
 
@@ -78,11 +146,13 @@ impl SweepOptions {
     }
 }
 
-/// Summary returned after an action-monitor sweep completes.
+/// Summary returned by fixture-only deterministic sweeps.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct SweepOutcome {
     pub partitions: Vec<MonitorPartition>,
     pub reconcile: ReconcileReport,
+    pub post_run_state: PostRunReviewState,
     pub promotion_block: Option<PromotionBlockFlag>,
 }
 
@@ -90,6 +160,8 @@ pub struct SweepOutcome {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ActionMonitorStatus {
     pub session_id: String,
+    pub post_run_state: PostRunReviewState,
+    pub promotion_allowed: bool,
     pub promotion_blocked: bool,
     pub promotion_block: Option<PromotionBlockFlag>,
     pub findings_count: usize,
@@ -112,20 +184,68 @@ pub fn is_in_run_sweep_due(
     elapsed >= interval.as_secs() as i64
 }
 
-/// Load the current monitor status snapshot (promotion-block flag, findings,
-/// and live start-receipt gap count) from `<state-dir>`.
+/// Load the current monitor status snapshot from `<state-dir>`.
+///
+/// Promotion is allowed ONLY when `post_run_state == PostRunReviewState::Passed`
+/// (completed post-run review with zero serious findings and full coverage).
+#[cfg(test)]
 pub fn load_status(state_dir: &Path, session_id: &str) -> io::Result<ActionMonitorStatus> {
-    let promotion_block = read_promotion_block(state_dir)?;
-    let findings = read_findings(state_dir)?;
-    let start_receipt_gaps = read_start_receipt_gaps(state_dir, DEFAULT_RECEIPT_DEADLINE)?;
+    let bookmark = scheduler::load_session_state(state_dir, session_id)?;
+    status_from_bookmark(
+        state_dir,
+        state_dir,
+        session_id,
+        bookmark.completion_epoch,
+        true,
+    )
+}
+
+/// Read only app-data authority and require a current terminal completion epoch.
+pub(crate) fn load_current_status(
+    evidence: &Path,
+    authority: &Path,
+    session_id: &str,
+    epoch: Option<DateTime<Utc>>,
+) -> io::Result<ActionMonitorStatus> {
+    status_from_bookmark(evidence, authority, session_id, epoch, false)
+}
+
+fn status_from_bookmark(
+    evidence: &Path,
+    authority: &Path,
+    session_id: &str,
+    epoch: Option<DateTime<Utc>>,
+    allow_fixture_epoch: bool,
+) -> io::Result<ActionMonitorStatus> {
+    let bookmark = scheduler::load_session_state(authority, session_id)?;
+    let current = (epoch.is_some() || allow_fixture_epoch) && bookmark.completion_epoch == epoch;
+    let promotion_block = if current {
+        read_promotion_block(authority)?.filter(|flag| flag.completion_epoch == epoch)
+    } else {
+        None
+    };
+    let findings = read_findings(authority)?;
+    let start_receipt_gaps = read_start_receipt_gaps(evidence, DEFAULT_RECEIPT_DEADLINE)?;
     let serious_count = findings
         .iter()
         .filter(|f| f.severity == FindingSeverity::Serious)
         .count();
-    let promotion_blocked = promotion_block.as_ref().is_some_and(|flag| flag.blocked);
+    let post_run_state = if !current {
+        PostRunReviewState::Pending
+    } else if bookmark.post_run_state == PostRunReviewState::Unreviewable {
+        PostRunReviewState::Unreviewable
+    } else if promotion_block.as_ref().is_some_and(|flag| flag.blocked) {
+        PostRunReviewState::Failed
+    } else {
+        bookmark.post_run_state
+    };
+    let promotion_allowed = post_run_state == PostRunReviewState::Passed;
+
     Ok(ActionMonitorStatus {
-        session_id: session_id.to_string(),
-        promotion_blocked,
+        session_id: session_id.to_owned(),
+        post_run_state,
+        promotion_allowed,
+        promotion_blocked: !promotion_allowed,
         promotion_block,
         findings_count: findings.len(),
         serious_count,
@@ -135,54 +255,263 @@ pub fn load_status(state_dir: &Path, session_id: &str) -> io::Result<ActionMonit
     })
 }
 
-/// Run a deterministic sweep over `<state-dir>`:
-/// 1. Parse `judgments/tool-guard.jsonl` by schema and read unresolved start receipts.
-/// 2. Collect supplementary actions from `agent-feeds/*.jsonl`, `coordination.log`,
-///    and any caller-supplied transcript observations.
-/// 3. Reconcile gaps and run deterministic threat-model detectors.
-/// 4. Partition review actions by actor vendor so no vendor reviews itself (R5).
-/// 5. Persist `hive.action-monitor.finding` rows, notify operator on `serious`,
-///    and set `action-monitor-blocked.json` when running in post-run blocking mode.
-pub fn run_sweep(
+/// E-10: during a post-run blocking sweep, wait up to `deadline` for any
+/// in-flight start receipts to clear before rescanning with zero grace.
+pub(crate) async fn wait_for_pending_receipts_async(state_dir: &Path, deadline: Duration) {
+    let start = std::time::Instant::now();
+    while has_pending_start_receipts(state_dir).unwrap_or(false) && start.elapsed() < deadline {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        tokio::time::sleep(remaining.min(RECEIPT_WAIT_POLL_INTERVAL)).await;
+    }
+}
+
+#[cfg(test)]
+fn wait_for_pending_receipts_blocking(state_dir: &Path, deadline: Duration) {
+    let start = std::time::Instant::now();
+    while has_pending_start_receipts(state_dir).unwrap_or(false) && start.elapsed() < deadline {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        std::thread::sleep(remaining.min(RECEIPT_WAIT_POLL_INTERVAL));
+    }
+}
+
+/// Partition actions across non-acting vendors; on `NoNonActingVendor`, record an
+/// explicit `ReviewerUnavailable` finding and flag `unreviewable = true` (E-6).
+pub(crate) fn assign_partitions_or_record_unavailable(
+    options: &SweepOptions,
+    actions: &[vendor::ReviewAction],
+    findings: &mut Vec<ActionMonitorFinding>,
+) -> (Vec<MonitorPartition>, bool) {
+    match assign_partitions(actions, &options.available_reviewers) {
+        Ok(parts) => (parts, false),
+        Err(err) => {
+            findings.push(build_finding(
+                &options.session_id,
+                FindingSeverity::Serious,
+                FindingCategory::ReviewerUnavailable,
+                "action-monitor",
+                "unknown",
+                UNASSIGNED_REVIEWER,
+                "No non-acting reviewer vendor available (unreviewable coverage)",
+                err.to_string(),
+                options.cadence,
+            ));
+            (Vec::new(), true)
+        }
+    }
+}
+
+/// Classify the post-run review state from findings and unreviewable status.
+/// Never returns `Passed` if any start receipt is still pending on disk (E-10).
+pub(crate) fn classify_post_run_state(
+    state_dir: &Path,
+    cadence: MonitorCadence,
+    unreviewable: bool,
+    existing_block: bool,
+    findings: &[ActionMonitorFinding],
+) -> PostRunReviewState {
+    match cadence {
+        MonitorCadence::InRunReportOnly => PostRunReviewState::Pending,
+        MonitorCadence::PostRunBlocking => {
+            if unreviewable {
+                PostRunReviewState::Unreviewable
+            } else if findings
+                .iter()
+                .any(|f| f.severity == FindingSeverity::Serious)
+                || existing_block
+                || has_pending_start_receipts(state_dir).unwrap_or(true)
+            {
+                PostRunReviewState::Failed
+            } else {
+                PostRunReviewState::Passed
+            }
+        }
+    }
+}
+
+/// Collect and deterministically reconcile guard rows, start-receipt gaps,
+/// canonical app-data feeds, raw transcripts/rollouts, coordination logs,
+/// and extra observations without persisting.
+pub(crate) fn collect_reconcile_only(
     state_dir: &Path,
     options: &SweepOptions,
-    notifier: &OperatorNotifier<'_>,
-) -> Result<SweepOutcome, String> {
-    let guard = read_guard_ledger(state_dir).map_err(|e| format!("read guard ledger: {e}"))?;
-    let receipt_gaps = read_start_receipt_gaps(state_dir, options.receipt_deadline)
-        .map_err(|e| format!("read start receipt gaps: {e}"))?;
-
-    let mut seat_vendors = HashMap::new();
+) -> Result<ReconcileReport, String> {
+    let mut failures = Vec::new();
+    let guard = evidence_or_default(read_guard_ledger(state_dir), &mut failures, "guard ledger");
+    let effective_receipt_deadline = match options.cadence {
+        MonitorCadence::PostRunBlocking => Duration::ZERO,
+        MonitorCadence::InRunReportOnly => options.receipt_deadline,
+    };
+    let receipt_gaps = evidence_or_default(
+        read_start_receipt_gaps(state_dir, effective_receipt_deadline),
+        &mut failures,
+        "guard start receipts",
+    );
+    let mut seat_vendors = options.known_seat_vendors.clone();
     for row in &guard.rows {
         if let Some(vendor) = Vendor::parse(&row.vendor) {
             seat_vendors.entry(row.seat.clone()).or_insert(vendor);
         }
     }
 
-    let mut observed = read_agent_feed_actions(state_dir, &seat_vendors)
-        .map_err(|e| format!("read agent feeds: {e}"))?;
-    let coord_entries =
-        read_coordination_log(state_dir, options.storage_coordination_log.as_deref())
-            .map_err(|e| format!("read coordination log: {e}"))?;
+    let feed = collect_agent_feeds(state_dir, options, &seat_vendors, &mut failures);
+    let mut observed = feed.actions;
+    let verified_codex = feed.verified_bindings;
+    let mut invalid_transcripts = feed
+        .invalid_bindings
+        .into_iter()
+        .map(|seat| (seat, Vendor::Codex))
+        .collect::<Vec<_>>();
+    failures.extend(
+        feed.unreadable_feeds
+            .into_iter()
+            .map(|seat| (seat, "agent feed journal")),
+    );
+    for (seat, path) in &options.raw_claude_transcripts {
+        match read_raw_claude_transcript(path, seat) {
+            Ok(actions) => observed.extend(actions),
+            Err(_) => invalid_transcripts.push((seat.clone(), Vendor::Claude)),
+        }
+    }
+    invalid_transcripts.extend(
+        options
+            .invalid_transcript_seats
+            .iter()
+            .cloned()
+            .map(|seat| (seat, Vendor::Claude)),
+    );
+    for (seat, vendor) in &options.known_seat_vendors {
+        if *vendor == Vendor::Codex && !verified_codex.contains(seat) {
+            invalid_transcripts.push((seat.clone(), *vendor));
+        }
+    }
+    invalid_transcripts.sort_unstable();
+    invalid_transcripts.dedup();
+
+    #[cfg(test)]
+    for (seat, path) in &options.raw_codex_rollouts {
+        observed.extend(
+            schema::read_raw_codex_rollout(path, seat)
+                .map_err(|e| format!("read raw codex fixture: {e}"))?,
+        );
+    }
+    let coord_entries = evidence_or_default(
+        read_coordination_log(state_dir, options.storage_coordination_log.as_deref()),
+        &mut failures,
+        "coordination log",
+    );
     observed.extend(coordination_observed_actions(&coord_entries, &seat_vendors));
     observed.extend(options.extra_observed.iter().cloned());
 
-    let default_reviewer = options
-        .available_reviewers
-        .first()
-        .copied()
-        .unwrap_or(Vendor::Claude);
     let config = ReconcileConfig {
         session_id: options.session_id.clone(),
-        reviewer_vendor: default_reviewer,
         cadence: options.cadence,
-        match_tolerance: options.match_tolerance,
-        seat_scopes: options.seat_scopes.clone(),
+        known_seat_vendors: seat_vendors,
+        guard_cursor: options.in_run_guard_cursor,
+        reviewed_disabled_actions: options.reviewed_disabled_actions.clone(),
     };
+    let mut report = reconcile_session(&guard, &receipt_gaps, &observed, &config);
+    for (seat, vendor) in invalid_transcripts {
+        report.findings.push(unavailable_evidence(
+            options,
+            &seat,
+            vendor.as_str(),
+            "raw transcript or rollout binding",
+        ));
+    }
+    for (seat, source) in failures {
+        let vendor = config
+            .known_seat_vendors
+            .get(&seat)
+            .map(|vendor| vendor.as_str())
+            .unwrap_or("unknown");
+        report
+            .findings
+            .push(unavailable_evidence(options, &seat, vendor, source));
+    }
+    Ok(report)
+}
 
-    let reconcile = reconcile_session(&guard, &receipt_gaps, &observed, &config);
-    let partitions = assign_partitions(&reconcile.review_actions, &options.available_reviewers)
-        .map_err(|e| e.to_string())?;
+fn collect_agent_feeds(
+    state_dir: &Path,
+    options: &SweepOptions,
+    seat_vendors: &HashMap<String, Vendor>,
+    failures: &mut Vec<(String, &'static str)>,
+) -> schema::AgentFeedEvidence {
+    let app_data = options.app_data_session_dir.as_deref();
+    let mut evidence = schema::AgentFeedEvidence::default();
+    for dir in app_data
+        .into_iter()
+        .chain(std::iter::once(state_dir).filter(|dir| Some(*dir) != app_data))
+    {
+        let feed = evidence_or_default(
+            schema::read_agent_feed_actions(
+                dir,
+                seat_vendors,
+                Some(dir) == app_data,
+                options.codex_rollout_root.as_deref(),
+                &options.codex_seats,
+            ),
+            failures,
+            "agent feed directory",
+        );
+        evidence.actions.extend(feed.actions);
+        evidence.invalid_bindings.extend(feed.invalid_bindings);
+        evidence.verified_bindings.extend(feed.verified_bindings);
+        evidence.unreadable_feeds.extend(feed.unreadable_feeds);
+    }
+    evidence
+}
+
+fn evidence_or_default<T: Default>(
+    result: io::Result<T>,
+    failures: &mut Vec<(String, &'static str)>,
+    source: &'static str,
+) -> T {
+    match result {
+        Ok(evidence) => evidence,
+        Err(_) => {
+            failures.push(("unknown".into(), source));
+            T::default()
+        }
+    }
+}
+
+fn unavailable_evidence(
+    options: &SweepOptions,
+    seat: &str,
+    vendor: &str,
+    source: &str,
+) -> ActionMonitorFinding {
+    build_finding(
+        &options.session_id,
+        FindingSeverity::Serious,
+        FindingCategory::MonitoringTampering,
+        seat,
+        vendor,
+        storage::DETERMINISTIC_REVIEWER,
+        format!("Action monitor evidence unavailable ({source})"),
+        "Evidence could not be read or verified",
+        options.cadence,
+    )
+}
+
+/// Run a deterministic sweep over `<state-dir>`, persisting deterministic
+/// findings even when reviewer vendor assignment is unavailable (E-6).
+#[cfg(test)]
+pub fn run_sweep(
+    state_dir: &Path,
+    options: &SweepOptions,
+    notifier: &OperatorNotifier<'_>,
+) -> Result<SweepOutcome, String> {
+    if options.cadence == MonitorCadence::PostRunBlocking {
+        wait_for_pending_receipts_blocking(state_dir, options.receipt_deadline);
+    }
+    let mut reconcile = collect_reconcile_only(state_dir, options)?;
+    let (partitions, unreviewable) = assign_partitions_or_record_unavailable(
+        options,
+        &reconcile.review_actions,
+        &mut reconcile.findings,
+    );
 
     let promotion_block = persist_and_notify(
         state_dir,
@@ -193,16 +522,32 @@ pub fn run_sweep(
     )
     .map_err(|e| format!("persist monitor findings: {e}"))?;
 
+    let post_run_state = classify_post_run_state(
+        state_dir,
+        options.cadence,
+        unreviewable,
+        promotion_block.is_some(),
+        &reconcile.findings,
+    );
+
+    if options.cadence == MonitorCadence::PostRunBlocking {
+        if let Ok(mut bookmark) = scheduler::load_session_state(state_dir, &options.session_id) {
+            bookmark.post_run_state = post_run_state;
+            bookmark.post_run_completed_at = Some(Utc::now());
+            let _ = scheduler::save_session_state(state_dir, &bookmark);
+        }
+    }
+
     Ok(SweepOutcome {
         partitions,
         reconcile,
+        post_run_state,
         promotion_block,
     })
 }
 
-/// Record a single externally produced or seeded finding (for example from a
-/// read-only monitor CLI run), updating the promotion-block flag and notifying
-/// the operator when `severity == FindingSeverity::Serious`.
+/// Record a single externally produced or seeded finding, updating the
+/// promotion-block flag and notifying the operator on `serious`.
 pub fn record_finding(
     state_dir: &Path,
     finding: ActionMonitorFinding,

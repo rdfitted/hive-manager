@@ -27,16 +27,30 @@ pub(super) fn guard_args<'a>(
         }
         caller.push(arg);
     }
+    // PTY launches put this override inside one cmd.exe batch argument. TOML
+    // literal strings keep the whole override free of embedded double quotes.
+    if hook.words().any(|word| {
+        word.contains(['"', '%', '!']) || word.contains("'''")
+            || word.chars().any(char::is_control)
+    }) {
+        return Err("Codex tool guard arguments cannot be quoted safely".into());
+    }
     let command = if cfg!(windows) {
-        let words: Vec<_> = hook.words().map(|word| format!("'{}'", word.replace('\'', "''"))).collect();
+        let words: Vec<_> = hook.words()
+            .map(|word| format!("'{}'", word.replace('\'', "''")))
+            .collect();
         format!("& {}", words.join(" "))
     } else {
-        let words: Vec<_> = hook.words().map(|word| format!("'{}'", word.replace('\'', "'\\''"))).collect();
+        let words: Vec<_> = hook.words()
+            .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
+            .collect();
         words.join(" ")
     };
-    let command = toml::Value::String(command);
+    if command.contains("'''") {
+        return Err("Codex tool guard arguments cannot be quoted safely".into());
+    }
     let config = format!(
-        "hooks.PreToolUse=[{{ matcher = \"*\", hooks = [{{ type = \"command\", command = {command}, timeout = 20 }}] }}]"
+        "hooks.PreToolUse=[{{ matcher = '*', hooks = [{{ type = 'command', command = '''{command}''', timeout = 20 }}] }}]"
     );
     Ok((caller, vec![TRUST.into(), "-c".into(), config, "-c".into(), "features.hooks=true".into()]))
 }

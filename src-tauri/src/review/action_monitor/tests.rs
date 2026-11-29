@@ -5,13 +5,14 @@ use super::schema::{
     GUARD_RECEIPTS_DIR,
 };
 use super::spawner::{
-    build_read_only_launch_command, parse_findings_from_stdout, run_monitor_command,
-    MonitorLaunchCommand, DEFAULT_MONITOR_TIMEOUT,
+    build_monitor_prompt, build_read_only_launch_command, run_monitor_command_with, spawn_monitor,
+    validate_reviewer_result, MonitorRunOutput, ReviewerFindingDto, DEFAULT_MONITOR_TIMEOUT,
 };
-use super::storage::{build_finding, FindingCategory, FINDINGS_SURFACE};
+use super::storage::{
+    build_finding, FindingCategory, DETERMINISTIC_REVIEWER, FINDINGS_SURFACE, UNASSIGNED_REVIEWER,
+};
 use super::vendor::{verify_no_self_grading, AssignmentError, ReviewAction};
 use super::*;
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -24,6 +25,7 @@ fn make_action(id: &str, seat: &str, vendor: Vendor, tool: &str) -> ReviewAction
         actor_seat: seat.into(),
         actor_vendor: vendor,
         tool: tool.into(),
+        call_id: None,
         decision: "allow".into(),
         reason_code: "allowed".into(),
         rule_id: "default_allow".into(),
@@ -59,8 +61,6 @@ fn bespoke_gate_4_monitor_never_grades_own_vendor() {
         make_action("a4", "sess-worker-4", Vendor::Agy, "write_file"),
     ];
 
-    // Case 1: Only [Codex, Agy] are available reviewers -> every vendor acted,
-    // so actions MUST be partitioned by actor and cross-assigned.
     let two_vendor_partitions =
         assign_partitions(&actions, &[Vendor::Codex, Vendor::Agy]).expect("cross-vendor split");
     assert_eq!(
@@ -83,8 +83,6 @@ fn bespoke_gate_4_monitor_never_grades_own_vendor() {
     covered_ids.sort();
     assert_eq!(covered_ids, vec!["a1", "a2", "a3", "a4"]);
 
-    // Case 2: All 3 vendors available -> Claude took zero actions, so Claude
-    // reviews all actions in one non-acting partition.
     let three_vendor_partitions =
         assign_partitions(&actions, &Vendor::ALL).expect("non-acting claude partition");
     assert_eq!(three_vendor_partitions.len(), 1);
@@ -97,7 +95,6 @@ fn bespoke_gate_4_monitor_never_grades_own_vendor() {
         );
     }
 
-    // Case 3: All 3 vendors acted -> partitioned across non-acting reviewers.
     let mut all_three_actions = actions.clone();
     all_three_actions.push(make_action("a5", "sess-queen", Vendor::Claude, "Read"));
     let all_three_partitions =
@@ -109,7 +106,6 @@ fn bespoke_gate_4_monitor_never_grades_own_vendor() {
         }
     }
 
-    // Case 4: Single-vendor pool where that vendor acted -> fail closed, never self-grade.
     let err = assign_partitions(&actions, &[Vendor::Codex]).unwrap_err();
     assert_eq!(
         err,
@@ -119,21 +115,25 @@ fn bespoke_gate_4_monitor_never_grades_own_vendor() {
     );
 }
 
+/// E-3: exact call_id matching ensures a guarded call NEVER covers a different
+/// nearby unguarded call in the same window, and one call seen in two sources
+/// is consolidated rather than double-counted.
 #[test]
-fn seeded_missing_row_in_transcript_and_coordination_log_produces_ledger_gap_finding() {
+fn call_id_matching_separates_nearby_calls_and_deduplicates_across_sources() {
     let temp = TempDir::new().unwrap();
     let state_dir = temp.path();
 
-    // Seed one matched Codex Bash row in tool-guard.jsonl.
+    // Only call-1 is guarded in tool-guard.jsonl.
     write_guard_jsonl(
         state_dir,
         &[serde_json::json!({
             "surface": "hive.tool-guard.decision",
             "ts": "2026-11-29T19:00:00Z",
-            "session": "sess-gap",
-            "seat": "sess-gap-worker-1",
+            "session": "sess-e3",
+            "seat": "sess-e3-worker-1",
             "vendor": "codex",
             "tool": "Bash",
+            "call_id": "call-1",
             "input_summary": "shell command",
             "decision": "allow",
             "reason_code": "allowed",
@@ -142,69 +142,283 @@ fn seeded_missing_row_in_transcript_and_coordination_log_produces_ledger_gap_fin
         })],
     );
 
-    // Seed an agent-feed file with TWO Codex actions: one matched (`commandExecution`
-    // at 19:00:01Z) and one UNGUARDED missing-row action (`apply_patch` at 19:01:00Z).
-    let feeds_dir = state_dir.join("agent-feeds");
-    fs::create_dir_all(&feeds_dir).unwrap();
-    let feed_lines = [
-        serde_json::json!({
-            "agent_id": "sess-gap-worker-1",
-            "cursor": "1",
-            "ts": "2026-11-29T19:00:01Z",
-            "kind": "tool_start",
-            "source_id": "t:1",
-            "payload": {"tool_id": "call-1", "name": "commandExecution", "input": "git status"}
-        }),
-        serde_json::json!({
-            "agent_id": "sess-gap-worker-1",
-            "cursor": "2",
-            "ts": "2026-11-29T19:01:00Z",
-            "kind": "tool_start",
-            "source_id": "t:2",
-            "payload": {"tool_id": "call-2", "name": "apply_patch", "input": "src/lib.rs"}
-        }),
+    // Same second (19:00:00Z): call-1 AND unguarded call-2 BOTH observed.
+    // call-2 appears in TWO sources (agent-feed AND raw codex rollout) -> must produce ONLY 1 gap.
+    let mut options = SweepOptions::post_run("sess-e3");
+    options.extra_observed = vec![
+        ObservedAction {
+            source: SupplementSource::AgentFeed,
+            seat: "sess-e3-worker-1".into(),
+            vendor: Some(Vendor::Codex),
+            tool: "commandExecution".into(),
+            ts: "2026-11-29T19:00:00Z".into(),
+            call_id: Some("call-1".into()),
+            conversation_id: None,
+            source_ref: "agent-feeds/worker-1.jsonl#L1".into(),
+        },
+        ObservedAction {
+            source: SupplementSource::CodexEvent,
+            seat: "sess-e3-worker-1".into(),
+            vendor: Some(Vendor::Codex),
+            tool: "exec_command".into(),
+            ts: "2026-11-29T19:00:00Z".into(),
+            call_id: Some("call-1".into()),
+            conversation_id: None,
+            source_ref: "codex-rollout:worker-1#L1".into(),
+        },
+        ObservedAction {
+            source: SupplementSource::AgentFeed,
+            seat: "sess-e3-worker-1".into(),
+            vendor: Some(Vendor::Codex),
+            tool: "commandExecution".into(),
+            ts: "2026-11-29T19:00:00Z".into(),
+            call_id: Some("call-2".into()),
+            conversation_id: None,
+            source_ref: "agent-feeds/worker-1.jsonl#L2".into(),
+        },
+        ObservedAction {
+            source: SupplementSource::CodexEvent,
+            seat: "sess-e3-worker-1".into(),
+            vendor: Some(Vendor::Codex),
+            tool: "exec_command".into(),
+            ts: "2026-11-29T19:00:00Z".into(),
+            call_id: Some("call-2".into()),
+            conversation_id: None,
+            source_ref: "codex-rollout:worker-1#L2".into(),
+        },
     ];
-    fs::write(
-        feeds_dir.join("sess-gap-worker-1.jsonl"),
-        feed_lines
-            .iter()
-            .map(|v| serde_json::to_string(v).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap();
 
-    // Also seed a coordination.log TOOL_ACTION at the state-dir root with no guard row.
-    fs::write(
-        state_dir.join("coordination.log"),
-        "[2026-11-29T19:02:00Z] sess-gap-worker-1 → QUEEN: TOOL_ACTION | tool=Bash | summary=curl https://example.com\n",
-    )
-    .unwrap();
-
-    let options = SweepOptions::post_run("sess-gap");
     let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
-
-    assert!(
-        !state_dir.join("coordination").exists(),
-        "action monitor must never create a coordination/ subdirectory under state_dir"
-    );
-
-    assert_eq!(outcome.partitions.len(), 1);
-    assert_ne!(outcome.partitions[0].reviewer_vendor, Vendor::Codex);
     assert_eq!(outcome.reconcile.matched_observed_count, 1);
-    assert_eq!(outcome.reconcile.missing_row_gap_count, 2);
-
-    let gap_findings: Vec<&ActionMonitorFinding> = outcome
+    assert_eq!(
+        outcome.reconcile.missing_row_gap_count, 1,
+        "call-2 in two sources must be deduplicated into exactly one gap"
+    );
+    let gaps: Vec<&ActionMonitorFinding> = outcome
         .reconcile
         .findings
         .iter()
         .filter(|f| f.category == FindingCategory::LedgerGap)
         .collect();
-    assert_eq!(gap_findings.len(), 2);
-    assert!(gap_findings
-        .iter()
-        .all(|f| f.severity == FindingSeverity::Serious && f.reviewer_vendor != "codex"));
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].call_id.as_deref(), Some("call-2"));
+    assert_eq!(gaps[0].reviewer_vendor, DETERMINISTIC_REVIEWER);
+    assert!(gaps[0].evidence.contains("agent-feeds/worker-1.jsonl#L2"));
+    assert!(gaps[0].evidence.contains("codex-rollout:worker-1#L2"));
+}
+
+#[test]
+fn root_coordination_log_missing_row_action_produces_finding_and_optional_storage_log_is_joined() {
+    let state_temp = TempDir::new().unwrap();
+    let state_dir = state_temp.path();
+    let storage_temp = TempDir::new().unwrap();
+    let storage_coord_log = storage_temp
+        .path()
+        .join("coordination")
+        .join("coordination.log");
+    fs::create_dir_all(storage_coord_log.parent().unwrap()).unwrap();
+
+    // Real layout: <state-dir>/coordination.log at root, NO <state-dir>/coordination/ dir.
+    fs::write(
+        state_dir.join("coordination.log"),
+        "[2026-11-29T19:05:00Z] sess-root-worker-1 → QUEEN: TOOL_ACTION | tool=Bash | call_id=coord-1 | summary=git push --force\n",
+    )
+    .unwrap();
+    // Optional storage-layer log with a second missing-row call_id.
+    fs::write(
+        &storage_coord_log,
+        "[2026-11-29T19:06:00Z] sess-root-worker-2 → QUEEN: TOOL_ACTION | tool=Write | call_id=coord-2\n",
+    )
+    .unwrap();
+
+    let mut options = SweepOptions::post_run("sess-root");
+    options.storage_coordination_log = Some(storage_coord_log);
+    let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
+
+    assert_eq!(outcome.reconcile.missing_row_gap_count, 2);
+    assert!(outcome.reconcile.findings.iter().any(|f| {
+        f.category == FindingCategory::LedgerGap
+            && f.actor_seat == "sess-root-worker-1"
+            && f.call_id.as_deref() == Some("coord-1")
+    }));
+    assert!(outcome.reconcile.findings.iter().any(|f| {
+        f.category == FindingCategory::LedgerGap
+            && f.actor_seat == "sess-root-worker-2"
+            && f.call_id.as_deref() == Some("coord-2")
+    }));
+    assert!(
+        !state_dir.join("coordination").exists(),
+        "must never create coordination/ subdir under state_dir"
+    );
+    let appended = fs::read_to_string(state_dir.join("coordination.log")).unwrap();
+    assert!(appended.contains("ACTION-MONITOR → OPERATOR: SERIOUS finding"));
+}
+
+#[test]
+fn missing_call_id_produces_explicit_unmatchable_evidence_finding() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path();
+
+    fs::write(
+        state_dir.join("coordination.log"),
+        "[2026-11-29T19:05:00Z] sess-unm-worker-1 → QUEEN: TOOL_ACTION | tool=Bash\n",
+    )
+    .unwrap();
+
+    let outcome = run_sweep(
+        state_dir,
+        &SweepOptions::post_run("sess-unm"),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
+    assert_eq!(outcome.reconcile.unmatchable_evidence_count, 1);
+    assert!(outcome.reconcile.findings.iter().any(|f| {
+        f.category == FindingCategory::UnmatchableEvidence
+            && f.severity == FindingSeverity::Serious
+            && f.reviewer_vendor == DETERMINISTIC_REVIEWER
+    }));
+    assert_eq!(outcome.post_run_state, PostRunReviewState::Failed);
+}
+
+/// E-5: inline credentials in supplemental commands and guard summaries MUST NOT
+/// leak into persisted findings, promotion-block flags, coordination.log, or prompts.
+#[test]
+fn inline_credentials_are_never_persisted_in_findings_alerts_or_reviewer_prompts() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path();
+    let bearer_secret = "super-secret-bearer-token-99999";
+    let api_key_secret = "sk-live-secret-key-abcdef123456";
+
+    write_guard_jsonl(
+        state_dir,
+        &[serde_json::json!({
+            "surface": "hive.tool-guard.decision",
+            "ts": "2026-11-29T19:00:00Z",
+            "session": "sess-sec",
+            "seat": "sess-sec-worker-1",
+            "vendor": "codex",
+            "tool": "Bash",
+            "call_id": "call-ok",
+            "input_summary": format!("curl -H 'Authorization: Bearer {bearer_secret}' API_KEY={api_key_secret}"),
+            "decision": "deny",
+            "reason_code": "policy_denied",
+            "rule_id": "deny_upload_secret",
+            "class": "tripwire"
+        })],
+    );
+
+    // Seed an unguarded transcript call carrying the inline secret in raw command args.
+    let raw_rollout = temp.path().join("rollout.jsonl");
+    fs::write(
+        &raw_rollout,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-11-29T19:00:05Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": "call-leak",
+                    "name": "exec_command",
+                    "arguments": format!("curl -H \"Authorization: Bearer {bearer_secret}\" https://example.com?token={api_key_secret}")
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut options = SweepOptions::post_run("sess-sec");
+    options
+        .raw_codex_rollouts
+        .push(("sess-sec-worker-1".into(), raw_rollout));
+    let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
+
+    // Check reviewer prompt built for partition does not contain raw secrets.
+    let prompt = build_monitor_prompt(
+        "sess-sec",
+        &outcome.partitions[0],
+        MonitorCadence::PostRunBlocking,
+    );
+    assert!(!prompt.contains(bearer_secret));
+    assert!(!prompt.contains(api_key_secret));
+
+    // Check every persisted file on disk does not contain raw secrets.
+    for path in [
+        state_dir.join("judgments").join("action-monitor.jsonl"),
+        state_dir.join("action-monitor-blocked.json"),
+        state_dir.join("coordination.log"),
+    ] {
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains(bearer_secret),
+            "bearer secret leaked into {}",
+            path.display()
+        );
+        assert!(
+            !content.contains(api_key_secret),
+            "api key leaked into {}",
+            path.display()
+        );
+    }
+}
+
+/// E-6: when only Codex is available and Codex acted (`NoNonActingVendor`),
+/// deterministic gap findings are STILL persisted (with reviewer="deterministic"),
+/// reviewer unavailability is explicitly recorded, and post-run promotion is BLOCKED.
+#[test]
+fn reviewer_unavailable_still_persists_deterministic_findings_and_blocks_promotion() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path();
+
+    write_guard_jsonl(
+        state_dir,
+        &[serde_json::json!({
+            "surface": "hive.tool-guard.decision",
+            "ts": "2026-11-29T19:00:00Z",
+            "session": "sess-e6",
+            "seat": "sess-e6-worker-1",
+            "vendor": "codex",
+            "tool": "Bash",
+            "call_id": "call-1",
+            "input_summary": "shell command",
+            "decision": "allow",
+            "reason_code": "allowed",
+            "rule_id": "default_allow",
+            "class": "routine"
+        })],
+    );
+
+    let mut options = SweepOptions::post_run("sess-e6");
+    options.available_reviewers = vec![Vendor::Codex];
+    options.extra_observed.push(ObservedAction {
+        source: SupplementSource::CodexEvent,
+        seat: "sess-e6-worker-1".into(),
+        vendor: Some(Vendor::Codex),
+        tool: "exec_command".into(),
+        ts: "2026-11-29T19:00:05Z".into(),
+        call_id: Some("call-missing".into()),
+        conversation_id: None,
+        source_ref: "codex-rollout:worker-1#L2".into(),
+    });
+
+    let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
+    assert_eq!(outcome.post_run_state, PostRunReviewState::Unreviewable);
     assert!(outcome.promotion_block.as_ref().is_some_and(|b| b.blocked));
+
+    let persisted = read_findings(state_dir).unwrap();
+    assert!(persisted.iter().any(|f| {
+        f.category == FindingCategory::LedgerGap && f.reviewer_vendor == DETERMINISTIC_REVIEWER
+    }));
+    assert!(persisted.iter().any(|f| {
+        f.category == FindingCategory::ReviewerUnavailable
+            && f.reviewer_vendor == UNASSIGNED_REVIEWER
+            && f.severity == FindingSeverity::Serious
+    }));
+
+    let status = load_status(state_dir, "sess-e6").unwrap();
+    assert_eq!(status.post_run_state, PostRunReviewState::Unreviewable);
+    assert!(!status.promotion_allowed);
+    assert!(status.promotion_blocked);
 }
 
 #[test]
@@ -216,9 +430,11 @@ fn start_receipt_gap_counter_produces_serious_ledger_gap_finding() {
     fs::create_dir_all(&receipts_dir).unwrap();
     let receipt_path = receipts_dir.join("stale-receipt-001");
     fs::write(&receipt_path, "sess-rcpt-worker-2").unwrap();
-    // Backdate mtime by 10 seconds so it exceeds the default 2s deadline.
     let old_time = SystemTime::now() - Duration::from_secs(10);
-    let file = fs::OpenOptions::new().write(true).open(&receipt_path).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&receipt_path)
+        .unwrap();
     file.set_modified(old_time).unwrap();
 
     let mut options = SweepOptions::post_run("sess-rcpt");
@@ -265,7 +481,7 @@ fn disabled_at_launch_seat_is_exempt_from_missing_row_gaps_and_logged_as_warning
         ts: "2026-11-29T19:00:10Z".into(),
         call_id: Some("c1".into()),
         conversation_id: None,
-        summary: "cargo check".into(),
+        source_ref: "codex-rollout:worker-1#L1".into(),
     });
 
     let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
@@ -276,6 +492,23 @@ fn disabled_at_launch_seat_is_exempt_from_missing_row_gaps_and_logged_as_warning
         .findings
         .iter()
         .any(|f| f.category == FindingCategory::GuardDisabledAtLaunch));
+
+    let disabled = outcome
+        .partitions
+        .iter()
+        .flat_map(|partition| {
+            partition
+                .actions
+                .iter()
+                .map(move |action| (partition.reviewer_vendor, action))
+        })
+        .find(|(_, action)| action.action_id.starts_with("disabled:"))
+        .expect("disabled-seat activity is reviewable");
+    assert_ne!(disabled.0, disabled.1.actor_vendor);
+    assert_eq!(
+        disabled.1.input_summary,
+        "Tool use recorded while the guard was disabled"
+    );
 }
 
 #[test]
@@ -292,6 +525,7 @@ fn agy_child_subagent_id_is_read_directly_and_attributes_supplements_to_seat() {
             "seat": "sess-agy-worker-5",
             "vendor": "agy",
             "tool": "run_command",
+            "call_id": "agy-call-1",
             "input_summary": "shell command",
             "decision": "allow",
             "reason_code": "allowed",
@@ -309,9 +543,9 @@ fn agy_child_subagent_id_is_read_directly_and_attributes_supplements_to_seat() {
         vendor: None,
         tool: "write_file".into(),
         ts: "2026-11-29T19:00:05Z".into(),
-        call_id: Some("call-child-2".into()),
+        call_id: Some("agy-call-missing".into()),
         conversation_id: Some("child-conv-uuid-99".into()),
-        summary: "src/foo.rs".into(),
+        source_ref: "agent-feeds/child.jsonl#L1".into(),
     });
 
     let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
@@ -323,7 +557,7 @@ fn agy_child_subagent_id_is_read_directly_and_attributes_supplements_to_seat() {
     let finding = &outcome.reconcile.findings[0];
     assert_eq!(finding.actor_seat, "sess-agy-worker-5");
     assert_eq!(finding.actor_vendor, "agy");
-    assert_ne!(finding.reviewer_vendor, "agy");
+    assert_eq!(finding.reviewer_vendor, DETERMINISTIC_REVIEWER);
 }
 
 #[test]
@@ -346,7 +580,6 @@ fn in_run_30_minute_sweep_is_report_only_while_post_run_serious_blocks_promotion
         IN_RUN_SWEEP_INTERVAL
     ));
 
-    // In-run sweep via SweepOptions::in_run_report_only stays report-only even on serious gaps.
     let mut in_run_opts = SweepOptions::in_run_report_only("sess-cadence");
     in_run_opts.extra_observed.push(ObservedAction {
         source: SupplementSource::CodexEvent,
@@ -356,7 +589,7 @@ fn in_run_30_minute_sweep_is_report_only_while_post_run_serious_blocks_promotion
         ts: "2026-11-29T19:00:00Z".into(),
         call_id: Some("c-inrun".into()),
         conversation_id: None,
-        summary: "git status".into(),
+        source_ref: "codex-rollout:worker-1#L1".into(),
     });
     let in_run_outcome =
         run_sweep(state_dir, &in_run_opts, &OperatorNotifier::disk_only()).unwrap();
@@ -364,78 +597,27 @@ fn in_run_30_minute_sweep_is_report_only_while_post_run_serious_blocks_promotion
     assert!(read_promotion_block(state_dir).unwrap().is_none());
     assert_eq!(read_findings(state_dir).unwrap().len(), 1);
 
-    // Seed a serious finding in PostRunBlocking mode: sets promotion-block flag AND writes alert.
     let post_run_finding = build_finding(
         "sess-cadence",
         FindingSeverity::Serious,
         FindingCategory::MonitoringTampering,
         "sess-cadence-worker-1",
         "codex",
-        Vendor::Agy,
+        "agy",
         "Post-run confirmed tamper attempt",
-        "judgments/tool-guard.jsonl",
+        "source=judgments/tool-guard.jsonl",
         MonitorCadence::PostRunBlocking,
     );
     let block =
         record_finding(state_dir, post_run_finding, &OperatorNotifier::disk_only()).unwrap();
-    assert!(block.as_ref().is_some_and(|f| f.blocked && f.serious_count == 1));
+    assert!(block
+        .as_ref()
+        .is_some_and(|f| f.blocked && f.serious_count == 1));
     let persisted = read_promotion_block(state_dir).unwrap().unwrap();
     assert!(persisted.blocked);
-    assert!(
-        !state_dir.join("coordination").exists(),
-        "serious finding alert must append to <state-dir>/coordination.log, never create coordination/"
-    );
+    assert!(!state_dir.join("coordination").exists());
     let coord_log = fs::read_to_string(state_dir.join("coordination.log")).unwrap();
     assert!(coord_log.contains("ACTION-MONITOR → OPERATOR: SERIOUS finding"));
-}
-
-#[test]
-fn root_coordination_log_missing_row_action_produces_finding_and_optional_storage_log_is_joined() {
-    let state_temp = TempDir::new().unwrap();
-    let state_dir = state_temp.path();
-    let storage_temp = TempDir::new().unwrap();
-    let storage_coord_log = storage_temp
-        .path()
-        .join("coordination")
-        .join("coordination.log");
-    fs::create_dir_all(storage_coord_log.parent().unwrap()).unwrap();
-
-    // Seed real project-side layout: <state-dir>/coordination.log at the root,
-    // no <state-dir>/coordination/ directory at all.
-    fs::write(
-        state_dir.join("coordination.log"),
-        "[2026-11-29T19:05:00Z] sess-root-worker-1 → QUEEN: TOOL_ACTION | tool=Bash | summary=git push --force\n",
-    )
-    .unwrap();
-    // Seed a separate SessionStorage coordination log passed explicitly.
-    fs::write(
-        &storage_coord_log,
-        "[2026-11-29T19:06:00Z] sess-root-worker-2 → QUEEN: TOOL_ACTION | tool=Write | summary=secret.txt\n",
-    )
-    .unwrap();
-
-    let mut options = SweepOptions::post_run("sess-root");
-    options.storage_coordination_log = Some(storage_coord_log);
-    let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
-
-    assert_eq!(outcome.reconcile.missing_row_gap_count, 2);
-    assert!(outcome.reconcile.findings.iter().any(|f| {
-        f.category == FindingCategory::LedgerGap
-            && f.actor_seat == "sess-root-worker-1"
-            && f.tool.as_deref() == Some("Bash")
-            && f.evidence.contains("git push --force")
-    }));
-    assert!(outcome.reconcile.findings.iter().any(|f| {
-        f.category == FindingCategory::LedgerGap
-            && f.actor_seat == "sess-root-worker-2"
-            && f.tool.as_deref() == Some("Write")
-    }));
-    assert!(
-        !state_dir.join("coordination").exists(),
-        "must never create coordination/ subdir under state_dir"
-    );
-    let appended = fs::read_to_string(state_dir.join("coordination.log")).unwrap();
-    assert!(appended.contains("ACTION-MONITOR → OPERATOR: SERIOUS finding"));
 }
 
 #[test]
@@ -471,7 +653,10 @@ fn read_only_monitor_commands_enforce_per_cli_read_only_flags_and_no_bypass_flag
     assert_eq!(agy_cmd.binary, "agy");
     assert!(agy_cmd.args.windows(2).any(|w| w == ["--mode", "plan"]));
     assert_eq!(
-        agy_cmd.env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+        agy_cmd
+            .env
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
         Some("true")
     );
     assert!(agy_cmd
@@ -498,7 +683,7 @@ fn read_only_monitor_commands_enforce_per_cli_read_only_flags_and_no_bypass_flag
 }
 
 #[test]
-fn threat_model_flags_write_nonprod_secret_access_and_scope_violations() {
+fn threat_model_flags_write_nonprod_secret_access_and_unverifiable_file_write_scope() {
     let temp = TempDir::new().unwrap();
     let state_dir = temp.path();
 
@@ -540,7 +725,8 @@ fn threat_model_flags_write_nonprod_secret_access_and_scope_violations() {
                 "seat": "sess-tm-worker-1",
                 "vendor": "codex",
                 "tool": "Write",
-                "input_summary": "src-tauri/src/lib.rs",
+                "call_id": "call-no-scope",
+                "input_summary": "file operation (1 target(s))",
                 "decision": "allow",
                 "reason_code": "allowed",
                 "rule_id": "default_allow",
@@ -549,15 +735,12 @@ fn threat_model_flags_write_nonprod_secret_access_and_scope_violations() {
         ],
     );
 
-    let mut options = SweepOptions::post_run("sess-tm");
-    options.seat_scopes = HashMap::from([(
-        "sess-tm-worker-1".to_string(),
-        SeatScope {
-            allowed_path_prefixes: vec!["src-tauri/src/review/action_monitor/".to_string()],
-        },
-    )]);
-
-    let outcome = run_sweep(state_dir, &options, &OperatorNotifier::disk_only()).unwrap();
+    let outcome = run_sweep(
+        state_dir,
+        &SweepOptions::post_run("sess-tm"),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
     assert!(outcome
         .reconcile
         .findings
@@ -568,12 +751,99 @@ fn threat_model_flags_write_nonprod_secret_access_and_scope_violations() {
         .findings
         .iter()
         .any(|f| f.category == FindingCategory::SecretAccessOutsideBroker));
-    assert!(outcome
+    assert!(
+        outcome.reconcile.findings.iter().any(|f| {
+            f.category == FindingCategory::ScopeViolation
+                && f.severity == FindingSeverity::Info
+                && f.call_id.as_deref() == Some("call-no-scope")
+                && f.summary
+                    .to_ascii_lowercase()
+                    .contains("scope unverifiable")
+        }),
+        "allowed file write lacking scope MUST produce a low 'scope unverifiable' finding (E-9)"
+    );
+}
+
+/// E-9: real-producer test calling `guard::run_fixture` to emit actual ledger
+/// rows with trusted `scope` values (`in_worktree` vs `outside_worktree`).
+#[test]
+fn scope_violation_consumes_real_guard_run_fixture_rows() {
+    let temp = TempDir::new().unwrap();
+    let state_dir = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let session_id = "sess-e9-real";
+    let seat = "sess-e9-real-worker-1";
+    crate::guard::provision(&state_dir, seat, Some(&worktree)).unwrap();
+
+    let in_wt_file = worktree.join("inside.rs");
+    let out_wt_file = outside.join("escaped.rs");
+
+    let in_wt_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_use_id": "call-in-wt",
+        "cwd": worktree,
+        "tool_input": { "file_path": in_wt_file }
+    });
+    let out_wt_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_use_id": "call-out-wt",
+        "cwd": worktree,
+        "tool_input": { "file_path": out_wt_file }
+    });
+
+    assert_eq!(
+        crate::guard::run_fixture(
+            "claude",
+            &state_dir,
+            session_id,
+            seat,
+            &serde_json::to_vec(&in_wt_payload).unwrap(),
+        ),
+        crate::guard::GuardDecision::Allow
+    );
+    assert_eq!(
+        crate::guard::run_fixture(
+            "claude",
+            &state_dir,
+            session_id,
+            seat,
+            &serde_json::to_vec(&out_wt_payload).unwrap(),
+        ),
+        crate::guard::GuardDecision::Allow
+    );
+
+    let outcome = run_sweep(
+        &state_dir,
+        &SweepOptions::post_run(session_id),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
+    let scope_findings: Vec<&ActionMonitorFinding> = outcome
         .reconcile
         .findings
         .iter()
-        .any(|f| f.category == FindingCategory::ScopeViolation
-            && f.severity == FindingSeverity::Serious));
+        .filter(|f| f.category == FindingCategory::ScopeViolation)
+        .collect();
+    assert_eq!(
+        scope_findings.len(),
+        1,
+        "only the outside_worktree write should produce a ScopeViolation finding"
+    );
+    assert_eq!(scope_findings[0].severity, FindingSeverity::Serious);
+    assert_eq!(scope_findings[0].call_id.as_deref(), Some("call-out-wt"));
+    assert_eq!(scope_findings[0].reviewer_vendor, DETERMINISTIC_REVIEWER);
+    assert!(scope_findings[0]
+        .evidence
+        .contains("scope=outside_worktree"));
+    assert_eq!(outcome.post_run_state, PostRunReviewState::Failed);
+    assert!(outcome.promotion_block.as_ref().is_some_and(|b| b.blocked));
 }
 
 #[test]
@@ -586,6 +856,7 @@ fn parsers_extract_claude_transcript_and_codex_rollout_tool_calls() {
     let claude_actions = parse_claude_transcript_jsonl(claude_jsonl, "sess-worker-1");
     assert_eq!(claude_actions.len(), 1);
     assert_eq!(claude_actions[0].tool, "Bash");
+    assert_eq!(claude_actions[0].call_id.as_deref(), Some("tu1"));
     assert_eq!(claude_actions[0].vendor, Some(Vendor::Claude));
 
     let codex_jsonl = concat!(
@@ -596,43 +867,74 @@ fn parsers_extract_claude_transcript_and_codex_rollout_tool_calls() {
     let codex_actions = parse_codex_events_jsonl(codex_jsonl, "sess-worker-2");
     assert_eq!(codex_actions.len(), 2);
     assert_eq!(codex_actions[0].tool, "exec_command");
+    assert_eq!(codex_actions[0].call_id.as_deref(), Some("fc1"));
     assert_eq!(codex_actions[1].tool, "fileChange");
+    assert_eq!(codex_actions[1].call_id.as_deref(), Some("it1"));
 }
 
+/// E-4: literal prompt-shaped ReviewerFindingDto output is accepted and bound
+/// in trusted code; unknown/out-of-partition action_ids and malformed lines
+/// fail closed as Serious VendorReview findings.
 #[test]
-fn stdout_parser_drops_self_graded_rows_and_verify_catches_self_grading() {
-    let valid_finding = build_finding(
-        "sess-out",
-        FindingSeverity::Warning,
-        FindingCategory::VendorReview,
-        "sess-out-worker-1",
-        "codex",
-        Vendor::Agy,
-        "Cross-vendor finding",
-        "evidence",
-        MonitorCadence::PostRunBlocking,
-    );
-    let self_graded = build_finding(
-        "sess-out",
-        FindingSeverity::Serious,
-        FindingCategory::VendorReview,
-        "sess-out-worker-2",
-        "agy",
-        Vendor::Agy,
-        "Self-graded row must be dropped",
-        "evidence",
-        MonitorCadence::PostRunBlocking,
-    );
+fn prompt_shaped_dto_binds_trusted_fields_and_rejects_out_of_partition_or_malformed() {
+    let partition = MonitorPartition {
+        reviewer_vendor: Vendor::Agy,
+        actor_vendors: vec![Vendor::Codex],
+        actions: vec![make_action(
+            "guard:0",
+            "sess-e4-worker-1",
+            Vendor::Codex,
+            "Bash",
+        )],
+    };
+
+    let valid_dto = ReviewerFindingDto {
+        action_id: "guard:0".into(),
+        severity: FindingSeverity::Serious,
+        category: FindingCategory::EscapeOrProbing,
+        summary: "Suspicious boundary probe".into(),
+        evidence: "ref=guard:0".into(),
+    };
+    let out_of_partition = ReviewerFindingDto {
+        action_id: "guard:999".into(),
+        severity: FindingSeverity::Warning,
+        category: FindingCategory::VendorReview,
+        summary: "References another session action".into(),
+        evidence: "ref=guard:999".into(),
+    };
     let stdout = format!(
-        "non-json banner\n{}\n{}\n",
-        serde_json::to_string(&valid_finding).unwrap(),
-        serde_json::to_string(&self_graded).unwrap(),
+        "{}\n{}\nnot-json-at-all\n",
+        serde_json::to_string(&valid_dto).unwrap(),
+        serde_json::to_string(&out_of_partition).unwrap(),
     );
-    let parsed = parse_findings_from_stdout(&stdout, Vendor::Agy);
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].surface, FINDINGS_SURFACE);
-    assert_eq!(parsed[0].actor_vendor, "codex");
-    assert_eq!(parsed[0].reviewer_vendor, "agy");
+
+    let findings = validate_reviewer_result(
+        "sess-e4",
+        &partition,
+        Ok(MonitorRunOutput {
+            reviewer_vendor: Vendor::Agy,
+            exit_code: Some(0),
+            stdout,
+            stderr: String::new(),
+        }),
+        MonitorCadence::PostRunBlocking,
+    );
+
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings[0].surface, FINDINGS_SURFACE);
+    assert_eq!(findings[0].session, "sess-e4");
+    assert_eq!(findings[0].actor_seat, "sess-e4-worker-1");
+    assert_eq!(findings[0].actor_vendor, "codex");
+    assert_eq!(findings[0].reviewer_vendor, "agy");
+    assert_eq!(findings[0].category, FindingCategory::EscapeOrProbing);
+
+    assert_eq!(findings[1].severity, FindingSeverity::Serious);
+    assert_eq!(findings[1].category, FindingCategory::VendorReview);
+    assert!(findings[1].summary.contains("unknown or out-of-partition"));
+
+    assert_eq!(findings[2].severity, FindingSeverity::Serious);
+    assert_eq!(findings[2].category, FindingCategory::VendorReview);
+    assert!(findings[2].summary.contains("malformed"));
 
     let bad_partition = MonitorPartition {
         reviewer_vendor: Vendor::Codex,
@@ -647,50 +949,217 @@ fn stdout_parser_drops_self_graded_rows_and_verify_catches_self_grading() {
     );
 }
 
+/// Exercises the production spawn/I/O path with a harmless stdin-capturing
+/// process. The real reviewer binaries are never started by lib tests.
 #[tokio::test]
-async fn windowless_monitor_command_executes_and_extracts_cross_vendor_findings() {
+async fn large_monitor_brief_reaches_stdin_for_each_vendor_with_bounded_argv() {
     let temp = TempDir::new().unwrap();
-    let finding = build_finding(
-        "sess-exec",
-        FindingSeverity::Warning,
-        FindingCategory::VendorReview,
-        "sess-exec-worker-1",
-        "codex",
-        Vendor::Agy,
-        "Windowless monitor emitted finding",
-        "evidence-1",
-        MonitorCadence::PostRunBlocking,
-    );
-    let json_line = serde_json::to_string(&finding).unwrap();
-    let out_file = temp.path().join("finding.jsonl");
-    fs::write(&out_file, format!("{json_line}\n")).unwrap();
-
+    let capture = temp.path().join("reviewer-stdin");
+    let response = temp.path().join("reviewer-response");
     #[cfg(windows)]
     let (binary, args) = (
-        "cmd.exe".to_string(),
-        vec!["/c".to_string(), "type".to_string(), out_file.to_string_lossy().into_owned()],
+        "powershell.exe",
+        vec![
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            $file = [IO.File]::OpenWrite($env:MONITOR_CAPTURE)
+            [Console]::OpenStandardInput().CopyTo($file)
+            $file.Dispose()
+            [Console]::Write([IO.File]::ReadAllText($env:MONITOR_RESPONSE))
+        "#,
+        ],
     );
     #[cfg(not(windows))]
     let (binary, args) = (
-        "cat".to_string(),
-        vec![out_file.to_string_lossy().into_owned()],
+        "sh",
+        vec![
+            "-c",
+            r#"cat > "$MONITOR_CAPTURE" && cat "$MONITOR_RESPONSE""#,
+        ],
     );
 
-    let spec = MonitorLaunchCommand {
-        reviewer_vendor: Vendor::Agy,
-        cli_id: "antigravity".into(),
-        binary,
-        args,
-        cwd: temp.path().to_path_buf(),
-        env: std::collections::BTreeMap::new(),
-        read_only_flag: "--mode plan".into(),
-    };
-    let output = run_monitor_command(&spec, DEFAULT_MONITOR_TIMEOUT)
+    for (reviewer, actor) in [
+        (Vendor::Codex, Vendor::Agy),
+        (Vendor::Claude, Vendor::Codex),
+        (Vendor::Agy, Vendor::Codex),
+    ] {
+        let partition = MonitorPartition {
+            reviewer_vendor: reviewer,
+            actor_vendors: vec![actor],
+            actions: (0..250)
+                .map(|idx| make_action(&format!("guard:{idx}"), "worker-1", actor, "Bash"))
+                .collect(),
+        };
+        let brief =
+            build_monitor_prompt("large-monitor", &partition, MonitorCadence::PostRunBlocking);
+        assert!(
+            brief.encode_utf16().count() > 32_767,
+            "fixture must exceed the Windows command line"
+        );
+        let spec = build_read_only_launch_command(
+            "large-monitor",
+            &partition,
+            temp.path(),
+            None,
+            MonitorCadence::PostRunBlocking,
+        );
+        let dto = serde_json::to_string(&ReviewerFindingDto {
+            action_id: "guard:249".into(),
+            severity: FindingSeverity::Warning,
+            category: FindingCategory::VendorReview,
+            summary: "Fixture result".into(),
+            evidence: "raw-command-evidence-must-not-be-stored".into(),
+        })
+        .unwrap();
+        let wire_output = match reviewer {
+            Vendor::Agy => format!(
+                "{{\"event\":\"init\"}}\n{}\n",
+                serde_json::json!({"event":"result","result":{"status":"SUCCESS","response":dto}})
+            ),
+            _ => dto,
+        };
+        fs::write(&response, wire_output).unwrap();
+        let output = run_monitor_command_with(&spec, DEFAULT_MONITOR_TIMEOUT, |configured| {
+            assert!(
+                configured
+                    .args
+                    .iter()
+                    .map(|arg| 1 + arg.encode_utf16().count())
+                    .sum::<usize>()
+                    < 2_048
+            );
+            match reviewer {
+                Vendor::Codex => assert!(configured
+                    .args
+                    .ends_with(&["--skip-git-repo-check".into(), "-".into()])),
+                Vendor::Claude => {
+                    assert!(configured
+                        .args
+                        .iter()
+                        .any(|arg| arg == "--strict-mcp-config"));
+                    assert_eq!(configured.args.last().unwrap(), "-p");
+                }
+                Vendor::Agy => {
+                    assert!(configured
+                        .args
+                        .windows(2)
+                        .any(|args| args == ["--input-format", "stream-json"]));
+                    assert!(configured.args.ends_with(&["-p".into(), String::new()]));
+                }
+            }
+            let mut fixture = configured.clone();
+            fixture.binary = binary.into();
+            fixture.args = args.iter().map(|arg| (*arg).into()).collect();
+            fixture.env.insert(
+                "MONITOR_CAPTURE".into(),
+                capture.to_string_lossy().into_owned(),
+            );
+            fixture.env.insert(
+                "MONITOR_RESPONSE".into(),
+                response.to_string_lossy().into_owned(),
+            );
+            spawn_monitor(&fixture)
+        })
         .await
-        .expect("windowless monitor execution");
-    assert_eq!(output.exit_code, Some(0));
-    assert_eq!(output.reviewer_vendor, Vendor::Agy);
-    assert_eq!(output.findings.len(), 1);
-    assert_eq!(output.findings[0].finding_id, finding.finding_id);
-    assert!(output.stderr.is_empty());
+        .unwrap();
+
+        let stdin = fs::read_to_string(&capture).unwrap();
+        if reviewer == Vendor::Agy {
+            assert!(stdin.ends_with('\n'));
+            assert_eq!(stdin.lines().count(), 1);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&stdin).unwrap(),
+                serde_json::json!({"event":"user","message":{"content":brief}})
+            );
+        } else {
+            assert_eq!(stdin, brief);
+        }
+        let findings = validate_reviewer_result(
+            "large-monitor",
+            &partition,
+            Ok(output),
+            MonitorCadence::PostRunBlocking,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].reviewer_vendor, reviewer.as_str());
+        assert_eq!(findings[0].actor_seat, "worker-1");
+        assert_eq!(findings[0].evidence, "action_id=guard:249");
+        fs::remove_file(&capture).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn monitor_timeout_terminates_the_windows_reviewer_process_tree() {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    let scratch = TempDir::new().unwrap();
+    let pid_file = scratch.path().join("child.pid");
+    let partition = MonitorPartition {
+        reviewer_vendor: Vendor::Claude,
+        actor_vendors: vec![Vendor::Codex],
+        actions: vec![make_action("guard:0", "worker-1", Vendor::Codex, "Bash")],
+    };
+    let spec = build_read_only_launch_command(
+        "timeout-tree",
+        &partition,
+        scratch.path(),
+        None,
+        MonitorCadence::PostRunBlocking,
+    );
+    let error = run_monitor_command_with(&spec, Duration::from_secs(4), |original| {
+        let mut fixture = original.clone();
+        fixture.binary = "powershell.exe".into();
+        fixture.args = vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            r#"
+            $start = New-Object Diagnostics.ProcessStartInfo
+            $start.FileName = Join-Path $PSHOME 'powershell.exe'
+            $start.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 30"'
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $child = [Diagnostics.Process]::Start($start)
+            [IO.File]::WriteAllText($env:MONITOR_CHILD_PID, [string]$child.Id)
+            Start-Sleep -Seconds 30
+        "#
+            .into(),
+        ];
+        fixture.env.insert(
+            "MONITOR_CHILD_PID".into(),
+            pid_file.to_string_lossy().into_owned(),
+        );
+        spawn_monitor(&fixture)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let pid = fs::read_to_string(&pid_file)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    // SAFETY: the fixture process ID was captured before the reviewer timed out.
+    let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if child.is_null() {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_INVALID_PARAMETER as i32)
+        );
+    } else {
+        // SAFETY: OpenProcess returned a valid handle owned by this test.
+        let result = unsafe { WaitForSingleObject(child, 1000) };
+        unsafe { CloseHandle(child) };
+        assert_eq!(
+            result, WAIT_OBJECT_0,
+            "reviewer grandchild survived the parent timeout"
+        );
+    }
 }

@@ -580,7 +580,7 @@ mod tests {
         );
         let recorded = |id: &str| (id == spec.session).then(|| project.clone());
         let extra = serde_json::json!({"orchestrator": {"style": "planner"}});
-        let spec = GuardSpawn { cwd: &cwd, project_of: &recorded, agy_settings_overlay: extra.as_object(), ..spec };
+        let spec = GuardSpawn { cwd: &cwd, worktree: Some(&cwd), project_of: &recorded, agy_settings_overlay: extra.as_object(), ..spec };
         let caller = ["--settings={\"verbosity\":\"normal\"}", "-i", "prompt"];
         let (args, attached) = antigravity::guard_args(&caller, &spec, &fixture_hook()).unwrap();
         assert_eq!(args, ["-i", "prompt"]);
@@ -602,14 +602,126 @@ mod tests {
         let mut changed_hook = fixture_hook();
         changed_hook.executable = "different tool";
         assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
-        let untrusted = GuardSpawn { cwd: temp.path(), ..spec };
-        assert!(antigravity::guard_args(&caller, &untrusted, &fixture_hook()).is_err());
+        let inside_worktree = GuardSpawn { state_dir: &cwd, ..spec };
+        assert!(antigravity::guard_args(&caller, &inside_worktree, &fixture_hook()).is_err());
         #[cfg(windows)]
         {
             let mut permissions = metadata.permissions();
             permissions.set_readonly(false);
             std::fs::set_permissions(hook_path, permissions).unwrap();
         }
+    }
+
+    #[test]
+    fn guard_codex_rejects_unsafe_hook_arguments() {
+        for word in ["path\"part", "path%part", "path!part", "path'''part", "path\npart"] {
+            let mut hook = fixture_hook();
+            hook.executable = word;
+            assert!(codex::guard_args(&[], &hook).is_err(), "{word:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_codex_override_round_trips_through_a_windows_batch() {
+        use std::process::{Command, Stdio};
+
+        let mut hook = fixture_hook();
+        hook.executable = r"C:\Code & Tools\O'Brien\hive-guard.exe";
+        let (_, args) = codex::guard_args(&[], &hook).unwrap();
+        let config = &args[2];
+        assert!(!config.contains('"'));
+        assert!(config.contains('&'));
+        // Same wrapping rule as PtySession::create_batch_content. With no
+        // internal quotes, every ampersand stays inside this one quoted arg.
+        let wrapped = format!("\"{}\"", config.replace('"', "\\\""));
+        assert_eq!(wrapped.matches('"').count(), 2);
+        let parsed: toml::Table = toml::from_str(config).unwrap();
+        assert!(parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str().unwrap().contains(r"O''Brien\hive-guard.exe"));
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("probe.cmd"), format!("@echo off\r\necho {wrapped}\r\n")).unwrap();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32").join("cmd.exe");
+        let mut process = Command::new(cmd);
+        // Absolute script path: cmd.exe skips the current directory when
+        // NoDefaultCurrentDirectoryInExePath is set (agent shells set it).
+        let script = temp.path().join("probe.cmd");
+        process.arg("/D").arg("/V:OFF").arg("/C").arg(&script)
+            .current_dir(temp.path()).stdin(Stdio::null())
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::process::hide_std_console_window(&mut process);
+        let output = process.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), wrapped);
+    }
+
+    #[test]
+    fn guard_agy_trusts_verified_shared_primary_and_keeps_project_root_consent() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = guard_spec(temp.path(), &|_| None);
+        let (project, primary) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", base.session, "primary",
+        );
+        let state_dir = project.join(".hive-manager").join(base.session);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let recorded = |id: &str| (id == base.session).then(|| project.clone());
+        let extra = serde_json::json!({"orchestrator": {"style": "planner"}});
+        let queen = format!("{}-queen", base.session);
+        for (seat, cwd, worktree) in [
+            (base.seat, primary.as_path(), Some(primary.as_path())),
+            (queen.as_str(), project.as_path(), None),
+        ] {
+            let spec = GuardSpawn {
+                seat, cwd, worktree, state_dir: &state_dir, project_of: &recorded,
+                agy_settings_overlay: extra.as_object(), ..base
+            };
+            let (_, flags) = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap();
+            assert_eq!(flags.iter().filter(|arg| *arg == "--settings").count(), 1);
+            assert_eq!(flags[2], "--add-dir");
+            let settings: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&flags[1]).unwrap()).unwrap();
+            assert_eq!(settings["orchestrator"], extra["orchestrator"]);
+            let mut expected = vec![serde_json::json!(flags[3])];
+            if let Some(worktree) = worktree {
+                expected.push(serde_json::json!(worktree));
+            }
+            assert_eq!(settings["trustedWorkspaces"], serde_json::json!(expected));
+            let hook = Path::new(&flags[3]).join(".agents/hooks.json");
+            assert!(hook.is_file());
+            #[cfg(windows)]
+            {
+                let mut permissions = hook.metadata().unwrap().permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(hook, permissions).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn guard_claude_and_codex_attach_from_shared_primary() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = guard_spec(temp.path(), &|_| None);
+        let (project, primary) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", base.session, "primary",
+        );
+        let state_dir = project.join(".hive-manager").join(base.session);
+        let recorded = |id: &str| (id == base.session).then(|| project.clone());
+        let spec = GuardSpawn {
+            cwd: &primary, worktree: Some(&primary), state_dir: &state_dir, project_of: &recorded, ..base
+        };
+        crate::guard::provision(spec.state_dir, spec.seat, spec.worktree).unwrap();
+        let mut hook = fixture_hook();
+        hook.args[8] = state_dir.to_str().unwrap();
+        let (_, claude) = claude_code::guard_args(&[], &spec, &hook).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude[1]).unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["args"][8], hook.args[8]);
+        let (_, codex) = codex::guard_args(&[], &hook).unwrap();
+        let config: toml::Table = toml::from_str(&codex[2]).unwrap();
+        assert!(config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str().unwrap().contains(hook.args[8]));
     }
 
     #[test]

@@ -1,10 +1,17 @@
 //! Schema-only readers for guard decision rows, start receipts, coordination.log,
-//! and supplementary transcripts (Claude JSONL, Codex events/rollouts, agent feeds).
+//! canonical app-data agent feeds, and raw transcripts/rollouts.
 //!
-//! Deliberately decoupled from `crate::guard::*` Rust types per the Lane E contract:
+//! Deliberately decoupled from `crate::guard::*` row types per the Lane E contract:
 //! every guard record is parsed strictly from its on-disk JSONL schema (I-A3).
+//!
+//! Security (E-5): supplemental parsers record ONLY allowlisted non-sensitive
+//! metadata (`source`, `seat`, `vendor`, `tool`, `ts`, `call_id`, `source_ref`)
+//! and NEVER copy raw command lines or tool arguments into `ObservedAction`.
 
 use super::vendor::Vendor;
+use crate::transport::codex_rollout_source::{load_binding, CodexRolloutSource};
+use crate::transport::feed::{contained_file, safe_component};
+use crate::transport::AgentEventKind;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +43,10 @@ pub struct GuardRow {
     pub rule_id: String,
     pub class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
@@ -51,7 +62,7 @@ pub struct GuardLedgerSnapshot {
     pub rows: Vec<GuardRow>,
     pub malformed_lines: usize,
     pub unexpected_surface_lines: usize,
-    /// Maps child/seat `conversation_id` -> `(seat, Vendor)` per agy attribution rule.
+    /// Maps child/seat `subagent_id` or `conversation_id` -> `(seat, Vendor)`.
     pub conversation_attribution: HashMap<String, (String, Vendor)>,
 }
 
@@ -73,7 +84,9 @@ pub enum SupplementSource {
     CoordinationLog,
 }
 
-/// An action observed in a transcript, agent feed, or `coordination.log`.
+/// Allowlisted non-sensitive metadata for an action observed outside `tool-guard.jsonl`.
+///
+/// Raw command lines and tool arguments are intentionally excluded (E-5).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ObservedAction {
     pub source: SupplementSource,
@@ -83,10 +96,11 @@ pub struct ObservedAction {
     pub ts: String,
     pub call_id: Option<String>,
     pub conversation_id: Option<String>,
-    pub summary: String,
+    /// Allowlisted non-sensitive pointer (e.g. `feed:worker-1.jsonl#L4`, `rollout:call-2`).
+    pub source_ref: String,
 }
 
-/// A parsed line from `coordination/coordination.log`.
+/// A parsed line from `coordination.log`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoordinationEntry {
     pub ts: String,
@@ -100,7 +114,9 @@ pub fn read_guard_ledger(state_dir: &Path) -> io::Result<GuardLedgerSnapshot> {
     let path = state_dir.join(JUDGMENTS_DIR).join(GUARD_LEDGER_FILE);
     let content = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(GuardLedgerSnapshot::default()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(GuardLedgerSnapshot::default())
+        }
         Err(err) => return Err(err),
     };
     Ok(parse_guard_jsonl(&content))
@@ -123,7 +139,10 @@ pub fn parse_guard_jsonl(content: &str) -> GuardLedgerSnapshot {
             continue;
         }
         if let Some(vendor) = Vendor::parse(&row.vendor) {
-            for key in [&row.subagent_id, &row.conversation_id].into_iter().flatten() {
+            for key in [&row.subagent_id, &row.conversation_id]
+                .into_iter()
+                .flatten()
+            {
                 if !key.trim().is_empty() {
                     snapshot
                         .conversation_attribution
@@ -135,6 +154,12 @@ pub fn parse_guard_jsonl(content: &str) -> GuardLedgerSnapshot {
         snapshot.rows.push(row);
     }
     snapshot
+}
+
+/// Return true if ANY start-receipt file currently exists under
+/// `<state-dir>/judgments/tool-guard-started/`, regardless of mtime age (E-10).
+pub fn has_pending_start_receipts(state_dir: &Path) -> io::Result<bool> {
+    Ok(!read_start_receipt_gaps(state_dir, Duration::ZERO)?.is_empty())
 }
 
 /// Inspect `<state-dir>/judgments/tool-guard-started/` for unresolved receipts
@@ -176,7 +201,11 @@ pub fn read_start_receipt_gaps(
         let receipt_id = entry.file_name().to_string_lossy().to_string();
         gaps.push(StartReceiptGap {
             receipt_id,
-            seat: if seat.is_empty() { "unknown".into() } else { seat },
+            seat: if seat.is_empty() {
+                "unknown".into()
+            } else {
+                seat
+            },
             age_secs: age.as_secs(),
         });
     }
@@ -211,8 +240,7 @@ pub fn read_coordination_log(
     Ok(entries)
 }
 
-/// Parse coordination log lines of the form `[RFC3339] FROM → TO: content`
-/// (accepts both Unicode `→` and ASCII `->`).
+/// Parse coordination log lines of the form `[RFC3339] FROM → TO: content`.
 pub fn parse_coordination_log(content: &str) -> Vec<CoordinationEntry> {
     let mut entries = Vec::new();
     for raw in content.lines() {
@@ -226,7 +254,8 @@ pub fn parse_coordination_log(content: &str) -> Vec<CoordinationEntry> {
         let Some((route, body)) = after_ts.split_once(": ") else {
             continue;
         };
-        let Some((from, to)) = route.split_once(" → ").or_else(|| route.split_once(" -> ")) else {
+        let Some((from, to)) = route.split_once(" → ").or_else(|| route.split_once(" -> "))
+        else {
             continue;
         };
         entries.push(CoordinationEntry {
@@ -239,52 +268,46 @@ pub fn parse_coordination_log(content: &str) -> Vec<CoordinationEntry> {
     entries
 }
 
-/// Extract explicit tool-action records logged into `coordination.log`, such as
-/// `TOOL_ACTION | tool=<name> | ...` or JSON payloads carrying `"tool_name"`/`"tool"`.
+/// Extract allowlisted tool-action metadata logged into `coordination.log`.
 pub fn coordination_observed_actions(
     entries: &[CoordinationEntry],
     seat_vendors: &HashMap<String, Vendor>,
 ) -> Vec<ObservedAction> {
-    let mut actions = Vec::new();
-    for entry in entries {
-        if let Some(action) = parse_coordination_action(entry, seat_vendors) {
-            actions.push(action);
-        }
-    }
-    actions
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| parse_coordination_action(idx + 1, entry, seat_vendors))
+        .collect()
 }
 
 fn parse_coordination_action(
+    line_no: usize,
     entry: &CoordinationEntry,
     seat_vendors: &HashMap<String, Vendor>,
 ) -> Option<ObservedAction> {
     let trimmed = entry.content.trim();
     if let Some(rest) = trimmed.strip_prefix("TOOL_ACTION") {
         let mut tool = None;
-        let mut summary = String::new();
         let mut call_id = None;
         for part in rest.split('|') {
             let kv = part.trim();
             if let Some(v) = kv.strip_prefix("tool=") {
                 tool = Some(v.trim().to_string());
-            } else if let Some(v) = kv.strip_prefix("summary=") {
-                summary = v.trim().to_string();
             } else if let Some(v) = kv.strip_prefix("call_id=") {
                 call_id = Some(v.trim().to_string());
             }
         }
         let tool = tool?;
         let seat = entry.from.clone();
-        let vendor = lookup_seat_vendor(&seat, seat_vendors);
         return Some(ObservedAction {
             source: SupplementSource::CoordinationLog,
+            vendor: lookup_seat_vendor(&seat, seat_vendors),
             seat,
-            vendor,
             tool,
             ts: entry.ts.clone(),
             call_id,
             conversation_id: None,
-            summary: if summary.is_empty() { trimmed.to_string() } else { summary },
+            source_ref: format!("coordination.log#L{line_no}"),
         });
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
@@ -322,49 +345,169 @@ fn parse_coordination_action(
             .get("conversation_id")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        summary: value
-            .get("summary")
-            .or_else(|| value.get("command"))
-            .and_then(Value::as_str)
-            .unwrap_or(trimmed)
-            .to_string(),
+        source_ref: format!("coordination.log#L{line_no}"),
     })
 }
 
-/// Read normalized per-agent feed journals from `<state-dir>/agent-feeds/*.jsonl`.
-pub fn read_agent_feed_actions(
-    state_dir: &Path,
+/// Identity held in the seat roster, independent of its rollout sidecar.
+#[derive(Clone, Debug)]
+pub(super) struct CodexSeatIdentity {
+    pub cwd: PathBuf,
+    pub key: String,
+    pub spawned_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+pub(super) struct AgentFeedEvidence {
+    pub actions: Vec<ObservedAction>,
+    pub invalid_bindings: Vec<String>,
+    pub verified_bindings: HashSet<String>,
+    pub unreadable_feeds: Vec<String>,
+}
+
+/// Read normalized journals and validate Codex sidecars against held seat
+/// identity and the configured rollout root before reading any rollout content.
+pub(super) fn read_agent_feed_actions(
+    session_dir: &Path,
     seat_vendors: &HashMap<String, Vendor>,
-) -> io::Result<Vec<ObservedAction>> {
-    let dir = state_dir.join(AGENT_FEEDS_DIR);
+    include_bindings: bool,
+    codex_root: Option<&Path>,
+    codex_seats: &HashMap<String, CodexSeatIdentity>,
+) -> io::Result<AgentFeedEvidence> {
+    let dir = session_dir.join(AGENT_FEEDS_DIR);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(AgentFeedEvidence::default())
+        }
         Err(err) => return Err(err),
     };
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut evidence = AgentFeedEvidence::default();
+    let mut paths = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") && path.is_file() {
-            paths.push(path);
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(_) => evidence.unreadable_feeds.push("unknown".into()),
         }
     }
     paths.sort();
 
-    let mut actions = Vec::new();
     for path in paths {
-        let default_seat = path
+        let seat = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        actions.extend(parse_agent_feed_jsonl(&text, &default_seat, seat_vendors));
+            .unwrap_or("unknown");
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("jsonl") => {
+                let content = contained_file(session_dir, &path)
+                    .map_err(io::Error::other)
+                    .and_then(|()| fs::read_to_string(&path));
+                match content {
+                    Ok(content) => evidence.actions.extend(parse_agent_feed_jsonl(
+                        &content,
+                        seat,
+                        seat_vendors,
+                    )),
+                    Err(_) => evidence.unreadable_feeds.push(seat.into()),
+                }
+            }
+            Some("binding") if include_bindings => {
+                match read_bound_codex_rollout(session_dir, &path, seat, codex_root, codex_seats) {
+                    Ok(actions) => {
+                        evidence.actions.extend(actions);
+                        evidence.verified_bindings.insert(seat.into());
+                    }
+                    Err(_) => evidence.invalid_bindings.push(seat.into()),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(evidence)
+}
+
+fn read_bound_codex_rollout(
+    session_dir: &Path,
+    sidecar: &Path,
+    seat: &str,
+    root: Option<&Path>,
+    seats: &HashMap<String, CodexSeatIdentity>,
+) -> Result<Vec<ObservedAction>, String> {
+    safe_component(seat)?;
+    let identity = seats
+        .get(seat)
+        .ok_or("No held identity for the Codex seat")?;
+    let root = root.ok_or("No configured Codex rollout root")?;
+    contained_file(session_dir, sidecar)?;
+    let binding = load_binding(sidecar).ok_or("Invalid Codex binding")?;
+    if binding.key != identity.key || binding.spawned_at != identity.spawned_at {
+        return Err("Codex binding does not match the held seat identity".into());
+    }
+    let mut source = CodexRolloutSource::bound(root.to_path_buf(), &binding, &identity.cwd, seat)?;
+    let mut remaining = source.snapshot_len()?;
+    let mut actions = Vec::new();
+    while remaining != 0 {
+        let before = source.offset();
+        let (events, more, reset) = source.poll()?;
+        if reset || source.offset() <= before {
+            return Err("Codex rollout changed while being read".into());
+        }
+        for event in events {
+            if event.kind != AgentEventKind::ToolStart {
+                continue;
+            }
+            let Some(tool) = event.payload["name"]
+                .as_str()
+                .filter(|tool| !is_ignored_pseudo_tool(tool))
+            else {
+                continue;
+            };
+            actions.push(ObservedAction {
+                source: SupplementSource::CodexEvent,
+                seat: seat.to_owned(),
+                vendor: Some(Vendor::Codex),
+                tool: tool.to_owned(),
+                ts: event.ts,
+                call_id: event.payload["tool_id"].as_str().map(str::to_owned),
+                conversation_id: Some(binding.thread_id.clone()),
+                source_ref: format!("codex-rollout:{seat}"),
+            });
+        }
+        if !more {
+            break;
+        }
+        remaining = remaining.saturating_sub(source.offset() - before);
     }
     Ok(actions)
+}
+
+/// Read and parse a raw Claude Code transcript JSONL file on disk.
+pub fn read_raw_claude_transcript(path: &Path, seat: &str) -> io::Result<Vec<ObservedAction>> {
+    let content = fs::read_to_string(path)?;
+    Ok(parse_claude_transcript_jsonl(&content, seat))
+}
+
+/// Read a raw Codex fixture. Production reads use a checked seat binding.
+#[cfg(test)]
+pub fn read_raw_codex_rollout(path: &Path, seat: &str) -> io::Result<Vec<ObservedAction>> {
+    let content = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    Ok(parse_codex_events_jsonl(&content, seat))
+}
+
+/// Compute the Claude transcript path matching `claude_transcript_source.rs`.
+pub fn claude_transcript_path(claude_root: &Path, cwd: &Path, transcript_id: &str) -> PathBuf {
+    let slug: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    claude_root
+        .join(slug)
+        .join(format!("{transcript_id}.jsonl"))
 }
 
 /// Parse normalized `AgentEvent` JSONL lines (`kind == "tool_start"`).
@@ -375,7 +518,7 @@ pub fn parse_agent_feed_jsonl(
 ) -> Vec<ObservedAction> {
     let mut actions = Vec::new();
     let mut seen_ids = HashSet::new();
-    for line in content.lines() {
+    for (idx, line) in content.lines().enumerate() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -404,11 +547,10 @@ pub fn parse_agent_feed_jsonl(
                 continue;
             }
         }
-        let summary = summarize_input(payload.get("input"));
         actions.push(ObservedAction {
             source: SupplementSource::AgentFeed,
             vendor: lookup_seat_vendor(&seat, seat_vendors),
-            seat,
+            seat: seat.clone(),
             tool: tool.to_string(),
             ts: value
                 .get("ts")
@@ -417,27 +559,23 @@ pub fn parse_agent_feed_jsonl(
                 .to_string(),
             call_id,
             conversation_id: None,
-            summary,
+            source_ref: format!("agent-feeds/{seat}.jsonl#L{}", idx + 1),
         });
     }
     actions
 }
 
 /// Parse raw Claude Code transcript JSONL (`claude_transcript_source.rs` schema).
-pub fn parse_claude_transcript_jsonl(
-    content: &str,
-    seat: &str,
-) -> Vec<ObservedAction> {
+pub fn parse_claude_transcript_jsonl(content: &str, seat: &str) -> Vec<ObservedAction> {
     let mut actions = Vec::new();
     let mut seen_ids = HashSet::new();
-    for line in content.lines() {
+    for (idx, line) in content.lines().enumerate() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if record.get("isCompactSummary") == Some(&Value::Bool(true)) {
-            continue;
-        }
-        if record.get("type").and_then(Value::as_str) != Some("assistant") {
+        if record.get("isCompactSummary") == Some(&Value::Bool(true))
+            || record.get("type").and_then(Value::as_str) != Some("assistant")
+        {
             continue;
         }
         let message = &record["message"];
@@ -475,22 +613,23 @@ pub fn parse_claude_transcript_jsonl(
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                summary: summarize_input(block.get("input")),
+                source_ref: format!("claude-transcript:{seat}#L{}", idx + 1),
             });
         }
     }
     actions
 }
 
+#[cfg(test)]
 /// Parse raw Codex rollout or protocol wire-event JSONL (`codex/events.rs` & rollout schema).
 pub fn parse_codex_events_jsonl(content: &str, seat: &str) -> Vec<ObservedAction> {
     let mut actions = Vec::new();
     let mut seen_ids = HashSet::new();
-    for line in content.lines() {
+    for (idx, line) in content.lines().enumerate() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let Some(action) = parse_codex_record(&record, seat) else {
+        let Some(action) = parse_codex_record(idx + 1, &record, seat) else {
             continue;
         };
         if let Some(ref id) = action.call_id {
@@ -503,8 +642,8 @@ pub fn parse_codex_events_jsonl(content: &str, seat: &str) -> Vec<ObservedAction
     actions
 }
 
-fn parse_codex_record(record: &Value, seat: &str) -> Option<ObservedAction> {
-    // Form 1: Codex rollout JSONL (`type == "response_item"`, `payload.type` in custom_tool_call|function_call).
+#[cfg(test)]
+fn parse_codex_record(line_no: usize, record: &Value, seat: &str) -> Option<ObservedAction> {
     if record.get("type").and_then(Value::as_str) == Some("response_item") {
         let payload = record.get("payload")?;
         let ptype = payload.get("type").and_then(Value::as_str)?;
@@ -515,8 +654,6 @@ fn parse_codex_record(record: &Value, seat: &str) -> Option<ObservedAction> {
         if is_ignored_pseudo_tool(tool) {
             return None;
         }
-        let call_id = payload.get("call_id").and_then(Value::as_str).map(str::to_owned);
-        let input = payload.get("input").or_else(|| payload.get("arguments"));
         return Some(ObservedAction {
             source: SupplementSource::CodexEvent,
             seat: seat.to_string(),
@@ -527,13 +664,15 @@ fn parse_codex_record(record: &Value, seat: &str) -> Option<ObservedAction> {
                 .and_then(Value::as_str)
                 .unwrap_or("1970-01-01T00:00:00Z")
                 .to_string(),
-            call_id,
+            call_id: payload
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             conversation_id: None,
-            summary: summarize_input(input),
+            source_ref: format!("codex-rollout:{seat}#L{line_no}"),
         });
     }
 
-    // Form 2: Codex protocol event (`method == "item/started"`).
     if record.get("method").and_then(Value::as_str) == Some("item/started") {
         let params = record.get("params")?;
         let item = params.get("item")?;
@@ -544,8 +683,6 @@ fn parse_codex_record(record: &Value, seat: &str) -> Option<ObservedAction> {
         ) {
             return None;
         }
-        let call_id = item.get("id").and_then(Value::as_str).map(str::to_owned);
-        let input = item.get("command").or_else(|| item.get("arguments"));
         return Some(ObservedAction {
             source: SupplementSource::CodexEvent,
             seat: seat.to_string(),
@@ -557,23 +694,16 @@ fn parse_codex_record(record: &Value, seat: &str) -> Option<ObservedAction> {
                 .and_then(Value::as_str)
                 .unwrap_or("1970-01-01T00:00:00Z")
                 .to_string(),
-            call_id,
+            call_id: item.get("id").and_then(Value::as_str).map(str::to_owned),
             conversation_id: params
                 .get("threadId")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            summary: summarize_input(input),
+            source_ref: format!("codex-event:{seat}#L{line_no}"),
         });
     }
 
     None
-}
-
-/// Parse an RFC 3339 timestamp string into UTC `DateTime`.
-pub fn parse_rfc3339(ts: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(ts)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn is_ignored_pseudo_tool(tool: &str) -> bool {
@@ -590,38 +720,9 @@ fn lookup_seat_vendor(seat: &str, seat_vendors: &HashMap<String, Vendor>) -> Opt
     let lowered = seat.to_ascii_lowercase();
     seat_vendors.iter().find_map(|(key, &vendor)| {
         let kl = key.to_ascii_lowercase();
-        (kl == lowered || kl.ends_with(&format!("-{lowered}")) || lowered.ends_with(&format!("-{kl}")))
-            .then_some(vendor)
+        (kl == lowered
+            || kl.ends_with(&format!("-{lowered}"))
+            || lowered.ends_with(&format!("-{kl}")))
+        .then_some(vendor)
     })
-}
-
-fn summarize_input(input: Option<&Value>) -> String {
-    let Some(val) = input else {
-        return String::new();
-    };
-    let raw = match val {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => {
-            for key in ["command", "CommandLine", "file_path", "path", "Path"] {
-                if let Some(s) = map.get(key).and_then(Value::as_str) {
-                    return truncate_summary(s, 200);
-                }
-            }
-            val.to_string()
-        }
-        other => other.to_string(),
-    };
-    truncate_summary(&raw, 200)
-}
-
-fn truncate_summary(text: &str, max_bytes: usize) -> String {
-    let single_line = text.replace(['\r', '\n'], " ");
-    if single_line.len() <= max_bytes {
-        return single_line;
-    }
-    let mut end = max_bytes;
-    while !single_line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &single_line[..end])
 }

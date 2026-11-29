@@ -10,6 +10,7 @@ pub mod ledger;
 mod paths;
 mod policy;
 pub mod redact;
+mod structured;
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -17,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use entry::run_cli;
-pub use ledger::{DecisionClass, DecisionRow, GuardDecision};
+#[cfg(test)]
+pub(crate) use entry::run_fixture;
+pub use ledger::{DecisionClass, DecisionRow, DecisionScope, GuardDecision};
 
 pub const DEFAULT_POLICY: &str = include_str!("policy.default.toml");
 pub const POLICY_FILE: &str = "guard-policy.toml";

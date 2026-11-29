@@ -181,9 +181,23 @@ pub(crate) fn list_pending(state_dir: &Path) -> Result<Vec<Pending>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(Failure::ApprovalUnavailable),
     };
+    collect_pending(
+        state_dir,
+        files.map(|entry| entry.map(|entry| entry.path())),
+    )
+}
+
+fn collect_pending(
+    state_dir: &Path,
+    paths: impl Iterator<Item = io::Result<PathBuf>>,
+) -> Result<Vec<Pending>> {
     let mut pending = Vec::new();
-    for file in files.take(4096) {
-        let path = file.map_err(|_| Failure::ApprovalUnavailable)?.path();
+    for path in paths.take(4096) {
+        let path = match path {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Failure::ApprovalUnavailable),
+        };
         let Some(id) = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -195,13 +209,41 @@ pub(crate) fn list_pending(state_dir: &Path) -> Result<Vec<Pending>> {
         if record(state_dir, id, "decision.json").exists() {
             continue;
         }
-        let data: Pending = decode(File::open(path).map_err(|_| Failure::ApprovalUnavailable)?)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Failure::ApprovalUnavailable),
+        };
+        let data: Pending = decode(file)?;
         if id == data.invocation_id && data.valid() {
             pending.push(data);
         }
     }
     pending.sort_by_key(|row| row.created_at);
     Ok(pending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_pending_ignores_entries_removed_after_enumeration() {
+        let state = tempfile::tempdir().unwrap();
+        let removed = fixture_pending(state.path(), "fixture-session", "fixture-seat").unwrap();
+        let remaining = fixture_pending(state.path(), "fixture-session", "fixture-seat").unwrap();
+        let paths = fs::read_dir(state.path().join(DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        fs::remove_file(record(state.path(), removed.invocation_id, "json")).unwrap();
+
+        let vanished_entry = Err(io::ErrorKind::NotFound.into());
+        let entries = std::iter::once(vanished_entry).chain(paths.into_iter().map(Ok));
+        let pending = collect_pending(state.path(), entries).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].invocation_id, remaining.invocation_id);
+    }
 }
 
 impl Pending {

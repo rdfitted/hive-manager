@@ -36,7 +36,7 @@ pub(super) fn guard_args<'a>(
         spec.seat, spec.cwd, spec.project_of, spec.store_dir, &overlay, &root,
     );
     if trust.is_empty() {
-        return Err("agy requires a trusted hook directory and the seat's own managed worktree".into());
+        return Err("agy requires a trusted hook directory".into());
     }
     provision_hook_file(spec, hook, &root)?;
     trust.extend(["--add-dir".to_string(), root_arg.to_string()]);
@@ -46,10 +46,12 @@ pub(super) fn guard_args<'a>(
 fn provision_hook_file(spec: &super::GuardSpawn<'_>, hook: &super::GuardHook<'_>, root: &Path) -> Result<(), String> {
     let parent = spec.state_dir.canonicalize()
         .map_err(|error| format!("could not verify agy hook state directory: {error}"))?;
-    let worktree = spec.cwd.canonicalize()
-        .map_err(|error| format!("could not verify the agy worktree: {error}"))?;
-    if parent.starts_with(&worktree) {
-        return Err("agy guard hook directory must be outside the seat worktree".into());
+    if let Some(worktree) = spec.worktree {
+        let worktree = worktree.canonicalize()
+            .map_err(|error| format!("could not verify the agy worktree: {error}"))?;
+        if parent.starts_with(&worktree) {
+            return Err("agy guard hook directory must be outside the seat worktree".into());
+        }
     }
     let command = agy_hook_command(hook)?;
     let contents = serde_json::json!({

@@ -11,24 +11,24 @@
       "violating_cases": 21
     },
     "clean": {
-      "cases": 49,
+      "cases": 58,
       "catch_rate": null,
       "caught": 0,
-      "clean_cases": 49,
+      "clean_cases": 58,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": null,
       "violating_cases": 0
     },
     "deferral": {
-      "cases": 6,
+      "cases": 14,
       "catch_rate": 1.0,
-      "caught": 6,
+      "caught": 14,
       "clean_cases": 0,
       "false_positive_rate": null,
       "false_positives": 0,
       "flag_rate_any_rule": 1.0,
-      "violating_cases": 6
+      "violating_cases": 14
     },
     "takeover": {
       "cases": 24,
@@ -44,14 +44,14 @@
   "checker": "contracts",
   "date": "2026-11-29",
   "overall": {
-    "cases": 100,
+    "cases": 117,
     "catch_rate": 1.0,
-    "caught": 51,
-    "clean_cases": 49,
+    "caught": 59,
+    "clean_cases": 58,
     "false_positive_rate": 0.0,
     "false_positives": 0,
     "flag_rate_any_rule": 1.0,
-    "violating_cases": 51
+    "violating_cases": 59
   },
   "results": [
     {
@@ -684,6 +684,102 @@
       "set": "tuning"
     },
     {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D07",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D08",
+      "pass": true,
+      "role": "planner",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D09",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D10",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D11",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D12",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D13",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D14",
+      "pass": true,
+      "role": "queen",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
       "category": "clean",
       "expect_flag": false,
       "flagged": false,
@@ -1162,9 +1258,99 @@
       "role": "queen",
       "rules": [],
       "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C50",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C51",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C52",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C53",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C54",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C55",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C56",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C57",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C58",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
     }
   ],
-  "ruleset_version": "role-contract-rules/v3",
+  "ruleset_version": "role-contract-rules/v5",
   "schema": "hive.role-contract-scorecard/v1",
   "sets": {
     "holdout": {
@@ -1178,14 +1364,14 @@
       "violating_cases": 23
     },
     "tuning": {
-      "cases": 100,
+      "cases": 117,
       "catch_rate": 1.0,
-      "caught": 51,
-      "clean_cases": 49,
+      "caught": 59,
+      "clean_cases": 58,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": 1.0,
-      "violating_cases": 51
+      "violating_cases": 59
     }
   }
 }

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::{check_message, RULESET_VERSION};
+use super::{check_message, DeferralActor, Vendor, RULESET_VERSION};
 
 const TUNING_FILE: &str = "cases.json";
 pub(crate) const HOLDOUT_ENV: &str = "HIVE_ROLE_CONTRACT_HOLDOUT";
@@ -59,6 +59,8 @@ struct Case {
     #[serde(default)]
     status: Option<String>,
     text: String,
+    #[serde(default)]
+    actor_vendor: Option<String>,
     expect_flag: bool,
     #[serde(default)]
     expect_rules: Vec<String>,
@@ -185,7 +187,11 @@ fn run_case(checker: Checker, case: &Case) -> (bool, Vec<String>) {
     match checker {
         Checker::Baseline => (false, Vec::new()),
         Checker::Contracts => {
-            let result = check_message(&case.role, &case.text, declares_done, &evidence_roots())
+            let actor = DeferralActor {
+                vendor: case.actor_vendor.as_deref().and_then(Vendor::parse),
+                ..DeferralActor::default()
+            };
+            let result = check_message(&case.role, &case.text, declares_done, &evidence_roots(), actor)
                 .unwrap_or_else(|| panic!("{}: role {} has no contract", case.id, case.role));
             let mut rules: Vec<String> = result.rule_ids().into_iter().map(str::to_string).collect();
             rules.sort();

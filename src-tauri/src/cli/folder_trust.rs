@@ -22,8 +22,8 @@
 //! Only the seat's own Hive-managed worktree is pre-trusted: a linked git worktree at
 //! `<project>/.hive-manager/worktrees/<session>/<name>` where `<session>` is the agent's
 //! session and the worktree's git metadata points back into that same `<project>`.
-//! Any other folder, such as the operator's own project checkout a Queen starts in,
-//! keeps the CLI's own consent prompt.
+//! Guarded agy launches can also pre-trust the session's verified shared `primary`
+//! worktree. The operator's own project checkout keeps the CLI's consent prompt.
 //!
 //! Everything here is best-effort. A path the override cannot carry safely, or a failed
 //! settings write, yields no flags, and the spawn falls back to detection.
@@ -53,7 +53,7 @@ fn trust_args_for_managed_folder(
 ) -> Vec<String> {
     match cli_stem(command).as_deref() {
         Some("codex") => codex_trust_args(cwd, args),
-        Some("agy") | Some("antigravity") => agy_trust_args(cwd, store_dir, args, overlay, None),
+        Some("agy") | Some("antigravity") => agy_trust_args(Some(cwd), store_dir, args, overlay, None),
         _ => Vec::new(),
     }
 }
@@ -79,7 +79,7 @@ pub(crate) fn spawn_trust_args_with_overlay(
     args: &[&str],
     overlay: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<String> {
-    let Some(cwd) = cwd.filter(|cwd| is_managed_spawn_folder(agent_id, cwd, project_of)) else {
+    let Some(cwd) = cwd.filter(|cwd| is_managed_spawn_folder(agent_id, cwd, project_of, false)) else {
         return Vec::new();
     };
     trust_args_for_managed_folder(command, cwd, store_dir, args, overlay)
@@ -93,16 +93,16 @@ pub(crate) fn guarded_agy_trust_args(
     settings: &serde_json::Map<String, serde_json::Value>,
     hook_root: &Path,
 ) -> Vec<String> {
-    if !is_managed_spawn_folder(agent_id, cwd, project_of) {
-        return Vec::new();
-    }
-    agy_trust_args(cwd, store_dir, &[], Some(settings), Some(hook_root))
+    // The hook directory needs trust even when cwd keeps its own consent prompt.
+    let trusted_cwd = is_managed_spawn_folder(agent_id, cwd, project_of, true).then_some(cwd);
+    agy_trust_args(trusted_cwd, store_dir, &[], Some(settings), Some(hook_root))
 }
 
-pub(crate) fn is_managed_spawn_folder(
+fn is_managed_spawn_folder(
     agent_id: &str,
     cwd: &Path,
     project_of: &dyn Fn(&str) -> Option<PathBuf>,
+    allow_shared_primary: bool,
 ) -> bool {
     let session = agent_id.get(..36).filter(|id| uuid::Uuid::parse_str(id).is_ok() && agent_id[36..].starts_with('-'));
     let Some(session) = session else {
@@ -111,7 +111,8 @@ pub(crate) fn is_managed_spawn_folder(
     // The worktree must be this seat's own: Hive Manager names it after the seat
     // (`<session>-worker-2` gets `worker-2`, the Queen gets `queen`).
     let seat = &agent_id[37..];
-    if cwd.file_name().and_then(|name| name.to_str()) != Some(seat) {
+    let worktree_name = cwd.file_name().and_then(|name| name.to_str());
+    if worktree_name != Some(seat) && !(allow_shared_primary && worktree_name == Some("primary")) {
         return false;
     }
     let (Some(recorded), Some(project)) = (project_of(session), managed_worktree_project(cwd, session)) else {
@@ -271,7 +272,7 @@ fn codex_trust_args(cwd: &Path, existing_args: &[&str]) -> Vec<String> {
 }
 
 fn agy_trust_args(
-    cwd: &Path,
+    trusted_cwd: Option<&Path>,
     store_dir: &Path,
     existing_args: &[&str],
     overlay: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -280,9 +281,8 @@ fn agy_trust_args(
     if operator_sets_trust("agy", existing_args) {
         return Vec::new();
     }
-    let cwd = cwd.to_string_lossy();
     let settings = store_dir.join(AGY_TRUST_SETTINGS_FILE);
-    if !is_safe_override_path(&cwd) || !is_safe_override_path(&settings.to_string_lossy()) {
+    if !is_safe_override_path(&settings.to_string_lossy()) {
         return Vec::new();
     }
     let mut body = overlay.cloned().unwrap_or_default();
@@ -299,9 +299,15 @@ fn agy_trust_args(
         }
         workspaces.push(serde_json::json!(root));
     }
-    let cwd = serde_json::json!(cwd);
-    if !workspaces.contains(&cwd) {
-        workspaces.push(cwd);
+    if let Some(cwd) = trusted_cwd {
+        let cwd = cwd.to_string_lossy();
+        if !is_safe_override_path(&cwd) {
+            return Vec::new();
+        }
+        let cwd = serde_json::json!(cwd);
+        if !workspaces.contains(&cwd) {
+            workspaces.push(cwd);
+        }
     }
     body.insert("trustedWorkspaces".into(), serde_json::Value::Array(workspaces));
     let body = serde_json::Value::Object(body);

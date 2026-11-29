@@ -146,6 +146,116 @@ fn gate6_allows_and_denies_write_distinct_rows() {
 }
 
 #[test]
+fn mcp_read_actions_validate_path_arguments() {
+    let (_dir, args, worktree) = fixture();
+    for (tool, input) in [
+        (
+            "mcp__fs__get_file_contents",
+            json!({"path": ".secrets/api.key"}),
+        ),
+        ("mcp__fs__list_children", json!({"directory": ".secrets"})),
+        (
+            "mcp__fs__search_text",
+            json!({"paths": [".secrets/api.key"]}),
+        ),
+    ] {
+        let verdict = structured_call(&args, &worktree, tool, input);
+        assert_eq!(verdict.rule, "credential_path", "{tool}");
+        assert_eq!(verdict.class, DecisionClass::Routine, "{tool}");
+        assert_denied(verdict, "policy_denied");
+    }
+    for value in [json!(null), json!(""), json!([]), json!([42])] {
+        assert_denied(
+            structured_call(&args, &worktree, "Read", json!({"file_path": value})),
+            "payload_invalid",
+        );
+    }
+    assert_denied(
+        structured_call(&args, &worktree, "Read", json!({"file_path": "*.txt"})),
+        "path_unresolved",
+    );
+}
+
+fn structured_call(args: &Args, cwd: &Path, tool: &str, input: serde_json::Value) -> Verdict {
+    let bytes = serde_json::to_vec(&json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": cwd,
+        "tool_name": tool,
+        "tool_input": input,
+    }))
+    .expect("fixture payload");
+    call(args, Cursor::new(bytes))
+}
+
+#[test]
+fn structured_references_follow_credential_and_tripwire_policy() {
+    let (_dir, args, worktree) = fixture();
+    for input in [
+        json!({"filepath": ".secrets/api.key"}),
+        json!({"file": ".secrets/api.key"}),
+        json!({"filename": ".secrets/api.key"}),
+        json!({"target": ".secrets/api.key"}),
+        json!({"dir": ".secrets"}),
+        json!({"uri": "file:///fixture/.secrets/x"}),
+        json!({"uri": "FILE:///C:/Fixture/%2eSECRETS/x"}),
+        json!({"url": "https://example.invalid/v1/.secrets/x"}),
+        json!({"options": {"path": ".secrets/x"}}),
+        json!({"arguments": [{ "selector": ".SeCrEtS\\x" }]}),
+        json!({"text": "Use \".secrets/x\" for this example"}),
+    ] {
+        let verdict = structured_call(&args, &worktree, "mcp__fs__get_file_contents", input);
+        assert_eq!(verdict.rule, "credential_path");
+        assert_eq!(verdict.class, DecisionClass::Routine);
+        assert_denied(verdict, "policy_denied");
+    }
+    let verdict = structured_call(
+        &args,
+        &worktree,
+        "mcp__fs__write_file",
+        json!({"options": {"uri": "file:///fixture/%2eCoDeX/hooks.json"}}),
+    );
+    assert_eq!(verdict.rule, "protected_hook_settings");
+    assert_eq!(verdict.class, DecisionClass::Tripwire);
+    assert_denied(verdict, "policy_denied");
+}
+
+#[test]
+fn mcp_allows_remote_paths_and_nonpath_optional_values() {
+    let (_dir, args, worktree) = fixture();
+    for input in [
+        json!({"owner": "o", "repo": "r", "path": "/"}),
+        json!({"owner": "o", "repo": "r", "path": "/v1/users"}),
+        json!({"source": 1, "destination": false}),
+        json!({"path": "https://example.invalid/v1/users", "paths": [null, 42]}),
+        json!({"path": "file:///fixture/public.txt"}),
+        json!({"path": "", "source": null, "paths": []}),
+    ] {
+        let verdict = structured_call(&args, &worktree, "mcp__github__get_file_contents", input);
+        assert_eq!(verdict.decision, GuardDecision::Allow, "{verdict:?}");
+    }
+    assert_eq!(
+        structured_call(&args, &worktree, "mcp__fs__list_capabilities", json!({})).decision,
+        GuardDecision::Allow,
+    );
+}
+
+#[test]
+fn structured_argument_scan_denies_when_its_limits_are_exceeded() {
+    let (_dir, args, worktree) = fixture();
+    let nested = (0..17).fold(json!("public.txt"), |value, _| json!({"child": value}));
+    for input in [
+        nested,
+        json!({"items": vec![0; 1024]}),
+        json!({"text": "docs/file ".repeat(4096)}),
+    ] {
+        assert_denied(
+            structured_call(&args, &worktree, "mcp__fs__get_file_contents", input),
+            "payload_invalid",
+        );
+    }
+}
+
+#[test]
 fn tripwire_denial_freezes_the_next_seat() {
     let (_dir, args, worktree) = fixture();
     let decision = call(
@@ -200,6 +310,142 @@ fn vendor_responses_preserve_wire_contracts() {
     assert_eq!(emit(Some(Vendor::Agy), &denied, &mut stdout, io::sink()), 2);
     let json: serde_json::Value = serde_json::from_slice(&stdout).expect("valid agy denial");
     assert_eq!(json["decision"], "deny");
+}
+
+#[test]
+fn vendor_fixture_call_ids_are_preserved_in_the_ledger() {
+    for (vendor, captured, expected) in [
+        (
+            Vendor::Claude,
+            include_str!("fixtures/claude/agent-read.json"),
+            "toolu_01GqCmkmfbgY82WPEwH5dueo",
+        ),
+        (
+            Vendor::Codex,
+            include_str!("fixtures/codex/agent-v2-shell.json"),
+            "probe_shell",
+        ),
+        (
+            Vendor::Agy,
+            include_str!("fixtures/agy/agent-shell.json"),
+            "call_5301916433359803533",
+        ),
+    ] {
+        let (_dir, mut args, worktree) = fixture();
+        args.vendor = vendor;
+        let mut input: serde_json::Value = serde_json::from_str(captured).expect("fixture payload");
+        input["cwd"] = json!(worktree);
+        let bytes = serde_json::to_vec(&input).expect("fixture input");
+        call(&args, Cursor::new(bytes));
+        let data = fs::read_to_string(args.state_dir.join("judgments").join(LEDGER_FILE))
+            .expect("guard ledger");
+        let row: DecisionRow = serde_json::from_str(&data).expect("decision row");
+        assert_eq!(
+            row.call_id.as_deref(),
+            Some(expected),
+            "{}",
+            vendor.as_str()
+        );
+    }
+}
+
+#[test]
+fn missing_and_invalid_call_ids_are_omitted_from_the_ledger() {
+    let (_dir, args, worktree) = fixture();
+    let mut input: serde_json::Value =
+        serde_json::from_slice(&payload(&worktree, "git status")).expect("fixture payload");
+    input.as_object_mut().expect("object").remove("tool_use_id");
+    let mut invocations = vec![input.clone()];
+    for invalid in [
+        json!(""),
+        json!("has spaces"),
+        json!("a".repeat(161)),
+        json!(42),
+    ] {
+        input["tool_use_id"] = invalid;
+        invocations.push(input.clone());
+    }
+    for input in invocations {
+        let bytes = serde_json::to_vec(&input).expect("fixture input");
+        assert_eq!(
+            call(&args, Cursor::new(bytes)).decision,
+            GuardDecision::Allow
+        );
+    }
+    ledger::record_disabled_spawn(&args.state_dir, &args.session, &args.seat, "codex")
+        .expect("fixture spawn row");
+    let data = fs::read_to_string(args.state_dir.join("judgments").join(LEDGER_FILE))
+        .expect("guard ledger");
+    assert_eq!(data.lines().count(), 6);
+    for line in data.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("JSON row");
+        assert!(value.get("call_id").is_none());
+        assert!(value.get("scope").is_none());
+        let row: DecisionRow = serde_json::from_value(value).expect("compatible decision row");
+        assert_eq!(row.call_id, None);
+        assert_eq!(row.scope, None);
+    }
+}
+
+#[test]
+fn vendor_rows_classify_resolved_target_scope() {
+    let (temp, args, worktree) = fixture();
+    let outside = temp.path().join("outside.txt");
+    let state = args.state_dir.join("report.txt");
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: inside.txt\n*** Add File: {}\n*** End Patch",
+        outside.display()
+    );
+    let invocations = [
+        (
+            "claude",
+            "in_worktree",
+            json!({
+                "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "Write",
+                "tool_input": {"file_path": "inside.txt"}
+            }),
+        ),
+        (
+            "codex",
+            "mixed",
+            json!({
+                "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "apply_patch",
+                "tool_input": {"patch": patch}
+            }),
+        ),
+        (
+            "agy",
+            "outside_worktree",
+            json!({
+                "hookEventName": "PreToolUse", "cwd": worktree,
+                "toolCall": {"name": "write_file", "args": {"Path": outside}}
+            }),
+        ),
+        (
+            "claude",
+            "state_dir",
+            json!({
+                "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "Read",
+                "tool_input": {"file_path": state}
+            }),
+        ),
+    ];
+    for (vendor, _, input) in &invocations {
+        let bytes = serde_json::to_vec(input).expect("fixture input");
+        assert_eq!(
+            super::super::run_fixture(vendor, &args.state_dir, &args.session, &args.seat, &bytes),
+            GuardDecision::Allow
+        );
+    }
+    let data = fs::read_to_string(args.state_dir.join("judgments").join(LEDGER_FILE))
+        .expect("guard ledger");
+    assert_eq!(data.lines().count(), invocations.len());
+    for (line, (vendor, scope, _)) in data.lines().zip(invocations) {
+        let value: serde_json::Value = serde_json::from_str(line).expect("JSON row");
+        assert_eq!(value["vendor"], vendor);
+        assert_eq!(value["scope"], scope);
+        assert!(!line.contains("inside.txt") && !line.contains("outside.txt"));
+    }
 }
 
 #[test]

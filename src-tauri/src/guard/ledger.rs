@@ -30,6 +30,15 @@ pub enum DecisionClass {
     Tripwire,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionScope {
+    InWorktree,
+    OutsideWorktree,
+    StateDir,
+    Mixed,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DecisionRow {
     pub surface: String,
@@ -43,6 +52,10 @@ pub struct DecisionRow {
     pub reason_code: String,
     pub rule_id: String,
     pub class: DecisionClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<DecisionScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +132,8 @@ pub fn record_disabled_spawn(
             reason_code: "guard_disabled_at_launch".into(),
             rule_id: "launch_override".into(),
             class: DecisionClass::Routine,
+            call_id: None,
+            scope: None,
             subagent_id: None,
             conversation_id: None,
             profile: None,

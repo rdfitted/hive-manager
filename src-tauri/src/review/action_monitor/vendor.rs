@@ -65,6 +65,8 @@ pub struct ReviewAction {
     pub actor_seat: String,
     pub actor_vendor: Vendor,
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub decision: String,
     pub reason_code: String,
     pub rule_id: String,
@@ -157,11 +159,13 @@ pub fn assign_partitions(
     let mut by_reviewer: BTreeMap<Vendor, MonitorPartition> = BTreeMap::new();
     for (actor_vendor, actor_actions) in by_actor {
         let reviewer = pick_non_acting_reviewer(actor_vendor, &pool)?;
-        let entry = by_reviewer.entry(reviewer).or_insert_with(|| MonitorPartition {
-            reviewer_vendor: reviewer,
-            actor_vendors: Vec::new(),
-            actions: Vec::new(),
-        });
+        let entry = by_reviewer
+            .entry(reviewer)
+            .or_insert_with(|| MonitorPartition {
+                reviewer_vendor: reviewer,
+                actor_vendors: Vec::new(),
+                actions: Vec::new(),
+            });
         if !entry.actor_vendors.contains(&actor_vendor) {
             entry.actor_vendors.push(actor_vendor);
         }

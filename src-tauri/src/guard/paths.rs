@@ -43,6 +43,10 @@ impl Target {
         })
     }
 
+    pub fn requested_inside(&self, root: Option<&Path>) -> bool {
+        root.is_some_and(|root| within(&self.requested, root))
+    }
+
     pub fn is_resolved(&self) -> bool {
         self.resolved.is_some()
     }

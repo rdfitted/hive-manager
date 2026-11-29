@@ -5707,7 +5707,7 @@ Last updated: {timestamp}
         "### Finished agent retirement\n\nAutomatic retirement is on by default for accepted workers with committed declared outputs, no held locks and positive idle-screen proof. QA workers additionally need a final passing verdict; remediation keeps them alive. Queens, Master Planners, Evaluators, Princes and Planner/Fusion/Debate seats are never auto-retired. Protocol seats, Claude/Cursor PTYs and any seat without positive idle proof remain alive. Retirement preserves transcripts, bounded terminal history and graph records, and never creates completion evidence.\n\nUse GET or PUT `/api/sessions/<session-id>/retirement` with `{\"enabled\":true,\"on_call_agent_id\":\"<exact-agent-id>\"}` to keep a named principal on call; set enabled false to disable retirement for this session. Mark completion only after independently accepting it, and commit the principal's owned work before that mark.\n\nFor a later review fix, spawn a new principal with the workers tool, give it the exact task or plan_task_id and previous history, then verify and accept its new work. A retired runtime cannot receive input. Do not stop protected seats to recover memory.\n"
     }
 
-    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<principal-id (<vendor>, different vendor)>`).\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
+    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<managed agent ID (<vendor>, different vendor)>`).\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
 
     fn queen_required_protocol(session_root: &Path, has_evaluator: bool) -> String {
         let mark_worker_status_path =
@@ -6852,7 +6852,7 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
         let role = ContractRole::MasterPlanner;
         let policy = &execution_policy.queen_delegation;
         let card = CliRegistry::infer_capabilities(&planner_config.cli);
-        let delegation_authorized = CliRegistry::native_delegation_authorized(&card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&planner_config.cli, &card, policy);
         let role_kernel = render_role_kernel(role);
         let capability_card = render_capability_card(
             planner_config,
@@ -6917,7 +6917,8 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
             let flags =
                 serde_json::to_string(&principal.flags).unwrap_or_else(|_| "[]".to_string());
             let principal_card = CliRegistry::infer_capabilities(&principal.cli);
-            let authorized = CliRegistry::native_delegation_authorized(
+            let authorized = Self::native_subagent_authorized(
+                &principal.cli,
                 &principal_card,
                 &execution_policy.principal_delegation,
             );
@@ -8063,7 +8064,7 @@ This tests that:
         let role = ContractRole::Queen;
         let policy = &execution_policy.queen_delegation;
         let card = CliRegistry::infer_capabilities(&queen_config.cli);
-        let delegation_authorized = CliRegistry::native_delegation_authorized(&card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&queen_config.cli, &card, policy);
         let role_kernel = render_role_kernel(role);
         let capability_card = render_capability_card(
             queen_config,
@@ -8155,7 +8156,8 @@ This tests that:
                 crate::domain::CapabilitySupport::Unsupported => "unsupported",
                 crate::domain::CapabilitySupport::Unknown => "unknown",
             };
-            let authorized = CliRegistry::native_delegation_authorized(
+            let authorized = Self::native_subagent_authorized(
+                &principal.cli,
                 &principal_card,
                 &execution_policy.principal_delegation,
             );
@@ -8361,13 +8363,45 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         get_polling_instructions(cli, task_file, definition, None)
     }
 
-    fn worker_subagent_guidance(cli: &str, role: ContractRole, policy: &crate::domain::DelegationPolicy) -> String {
-        if policy.mode == crate::domain::NativeDelegationMode::Disabled { return render_delegation_guidance(role, policy, false); }
-        match WORKER_SUBAGENT_COVERAGE.iter().find(|(n, _)| n.eq_ignore_ascii_case(if cli.eq_ignore_ascii_case("agy") { "antigravity" } else { cli })).map_or(SubagentCoverage::NotCoverable("no supported PreToolUse attachment"), |(_, c)| *c) {
-            SubagentCoverage::NotCoverable(reason) => format!("## Native Delegation\n\nDo not spawn native subagents on `{cli}` ({reason}); this runtime PreToolUse guard rule overrides adapter-profile delegation. Work directly in this principal's runtime; only the Queen or a Planner may spawn managed Hive Workers over the HTTP API."),
-            SubagentCoverage::Covered(scope) => format!("## Native Delegation\n\nNative subagents are encouraged on `{cli}` for parallel investigation and bounded sub-tasks within proven PreToolUse hook scope ({scope}). Follow the Capability Card's `Native child guidance` line for max children and max depth limits (never assume a fixed child cap).\n\n{}\n\nFor every child, state its objective, authoritative inputs, allowed paths, read/write mode, required evidence, and stop conditions. Serialize shared files, migrations, lockfiles, generated artifacts, and git operations. Wait for all children, review their work, and synthesize one result. Children must not branch, commit, push, stash, reset, widen scope, or create managed Hive Workers.", if role == ContractRole::Researcher { "Native children remain strictly read-only and return findings to you; they do not write project files." } else { "Native children may implement only within your assigned ownership with non-overlapping paths; you remain responsible for integration and validation." }),
+    fn worker_subagent_coverage(cli: &str) -> SubagentCoverage {
+        let cli = if cli.eq_ignore_ascii_case("agy") { "antigravity" } else { cli };
+        WORKER_SUBAGENT_COVERAGE.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(cli))
+            .map_or(SubagentCoverage::NotCoverable("no supported PreToolUse attachment"), |(_, coverage)| *coverage)
+    }
+
+    fn native_subagent_authorized(
+        cli: &str,
+        card: &crate::domain::CapabilityCard,
+        policy: &crate::domain::DelegationPolicy,
+    ) -> bool {
+        card.native_delegation == crate::domain::CapabilitySupport::Supported
+            && CliRegistry::native_delegation_authorized(card, policy)
+            && matches!(Self::worker_subagent_coverage(cli), SubagentCoverage::Covered(_))
+    }
+
+    fn render_worker_subagent_guidance(
+        cli: &str,
+        role: ContractRole,
+        policy: &crate::domain::DelegationPolicy,
+        authorized: bool,
+    ) -> String {
+        match Self::worker_subagent_coverage(cli) {
+            SubagentCoverage::Covered(scope) if authorized => {
+                let authority = if role == ContractRole::Researcher {
+                    "Native children remain strictly read-only and return findings to you; they do not write project files."
+                } else {
+                    "Native children may implement only within your assigned ownership with non-overlapping paths; you remain responsible for integration and validation."
+                };
+                format!("## Native Delegation\n\nNative subagents are encouraged on `{cli}` for parallel investigation and bounded sub-tasks within proven PreToolUse hook scope ({scope}). Follow the Capability Card's `Native child guidance` line for max children and max depth limits.\n\n{authority}\n\nFor every child, state its objective, authoritative inputs, allowed paths, read/write mode, required evidence, and stop conditions. Serialize shared files, migrations, lockfiles, generated artifacts, and git operations. Wait for all children, review their work, and synthesize one result. Children must not branch, commit, push, stash, reset, widen scope, or create managed Hive Workers.")
+            }
+            SubagentCoverage::NotCoverable(reason) if policy.mode != crate::domain::NativeDelegationMode::Disabled => {
+                format!("## Native Delegation\n\nDo not spawn native subagents on `{cli}` ({reason}). Work directly in this principal's runtime; only the Queen or a Planner may spawn managed Hive Workers over the HTTP API.")
+            }
+            _ => render_delegation_guidance(role, policy, authorized),
         }
     }
+
     /// Build a worker's role prompt
     #[cfg(test)]
     pub(crate) fn build_worker_prompt(
@@ -8464,7 +8498,10 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         };
         let policy = &execution_policy.principal_delegation;
         let card = CliRegistry::infer_capabilities(&config.cli);
-        let delegation_authorized = CliRegistry::native_delegation_authorized(&card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&config.cli, &card, policy);
+        let delegation = Self::render_worker_subagent_guidance(
+            &config.cli, contract_role, policy, delegation_authorized,
+        );
         let role_kernel = render_role_kernel(contract_role);
         let capability_card = render_capability_card(
             config,
@@ -8476,7 +8513,6 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
             &execution_policy.tier_policy,
             actor_tier,
         );
-        let delegation = Self::worker_subagent_guidance(&config.cli, contract_role, policy);
         let workspace_contract =
             render_workspace_contract(contract_role, &execution_policy.workspace_strategy);
 
@@ -22702,7 +22738,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
     }
 
     #[test]
-    fn disabled_policy_preserves_v047_full_planner_prompt_bytes() {
+    fn disabled_tier_policy_preserves_full_planner_prompt_bytes() {
         let planner = AgentConfig {
             cli: "codex".to_string(),
             model: Some("gpt-5.6-sol".to_string()),
@@ -22718,7 +22754,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
             Path::new("/repo/.hive-manager/worktrees/golden-session/primary"),
         );
 
-        const EXPECTED_V047_PROMPT: &str = r#"# Master Planner - Hive Execution Contract
+        const EXPECTED_PLANNER_PROMPT: &str = r#"# Master Planner - Hive Execution Contract
 
 ## Role Kernel
 
@@ -22732,18 +22768,14 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
 - Flags: `[]`
 - Native delegation support (adapter profile, not a runtime probe): supported
 - Operator policy: auto
-- Native delegation authorized: yes
+- Native delegation authorized: no
 - Native child guidance: max children 3; max depth 2
 - Workspace: shared Hive Cell worktree; native children inherit the parent workspace and assignment
 - Visibility: native children are harness-managed; they are not Hive Manager Workers, Cells, queue rows, or separate worktrees
 
 ## Native Delegation
 
-Delegate when independent, bounded lanes would materially improve speed or confidence; otherwise work directly.
-
-Native children are read-only planning, scouting, or review lanes. Visible coding principals own implementation.
-
-For every child, state its objective, authoritative inputs, allowed paths, read/write mode, required evidence, and stop conditions. Give writing children non-overlapping ownership. Serialize shared files, migrations, lockfiles, generated artifacts, and git operations. Wait for all children, review their work, and synthesize one result. Children must not branch, commit, push, stash, reset, widen scope, or create managed Hive Workers unless their assignment explicitly authorizes it.
+Work directly. Do not create native children under the current capability/policy contract.
 
 ## Workspace Contract
 
@@ -22822,7 +22854,7 @@ This roster is available implementation capacity, not a required task count. Des
 
 End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation changes."#;
 
-        assert_eq!(prompt, EXPECTED_V047_PROMPT);
+        assert_eq!(prompt, EXPECTED_PLANNER_PROMPT);
         assert!(!prompt.contains("## Tier"));
     }
 
@@ -22908,7 +22940,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         );
         assert!(prompt.contains("codex | gpt-6-sol"));
         assert!(prompt.contains(r#"["--config","model_reasoning_effort=\"high\""]"#));
-        assert!(prompt.contains("supported; encouraged (authorized)"));
+        assert!(prompt.contains("supported; encouraged (not authorized)"));
         assert!(prompt.contains("do not drop effort or reasoning settings"));
         assert!(prompt.contains("Shared Cell Integration"));
         assert!(prompt.contains(r#""completed_nodes":["T0"]"#));
@@ -22988,7 +23020,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         assert!(
             shared_prompt.contains(r#"Flags: `["--config","model_reasoning_effort=\"high\""]`"#)
         );
-        assert!(shared_prompt.contains("Native delegation authorized: yes"));
+        assert!(shared_prompt.contains("Native delegation authorized: no"));
         assert!(shared_prompt.contains("## Tier"));
         assert!(shared_prompt.contains("Current tier: `high`"));
         assert!(shared_prompt.contains("`low`: model `gpt-6-luna`"));
@@ -27565,86 +27597,54 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
 
         let project = Path::new("/repo");
         let workspace = Path::new("/repo/.hive-manager/worktrees/s-t13/primary");
+        use crate::domain::NativeDelegationMode::{Auto, Disabled, Encouraged};
         let policy = shared_meta_harness_policy();
-
-        for &(cli, coverage) in WORKER_SUBAGENT_COVERAGE {
-            for role_type in ["backend", "researcher"] {
+        for (cli, mode, allowed) in [
+            ("antigravity", Auto, true),
+            ("agy", Auto, true),
+            ("claude", Auto, true),
+            ("claude", Disabled, false),
+            ("codex", Auto, false),
+            ("codex", Encouraged, false),
+            ("cursor", Auto, false),
+        ] {
+            let mut policy = policy.clone();
+            policy.principal_delegation.mode = mode;
+            for role in ["backend", "researcher"] {
                 let resolved = crate::orchestrator::org_graph::definitions::resolve_role_definition(
-                    project, None, role_type,
+                    project, None, role,
                 );
                 let config = AgentConfig {
                     cli: cli.to_string(),
-                    role: Some(WorkerRole::new(role_type, role_type, cli)),
+                    role: Some(WorkerRole::new(role, role, cli)),
                     ..AgentConfig::default()
                 };
                 let prompt = SessionController::build_worker_prompt(
-                    1,
-                    &config,
-                    &resolved,
-                    &SpawnContext::default(),
-                    "s-t13-queen",
-                    "s-t13",
-                    project,
-                    workspace,
-                    &policy,
+                    1, &config, &resolved, &SpawnContext::default(), "s-t13-queen", "s-t13",
+                    project, workspace, &policy,
                 );
-                assert!(
-                    !prompt.contains("{{") && !prompt.contains("}}"),
-                    "{cli}/{role_type} worker prompt contains unrendered H9 braces"
-                );
-                assert!(
-                    prompt.contains("- Native child guidance: max children "),
-                    "{cli}/{role_type} worker prompt must retain Capability Card Native child guidance line"
-                );
+                assert!(!prompt.contains("{{") && !prompt.contains("}}"), "{cli}/{role} has unrendered braces");
+                let card = extract_markdown_section(&prompt, "## Capability Card");
                 let section = extract_markdown_section(&prompt, "## Native Delegation");
-                match coverage {
-                    SubagentCoverage::Covered(scope) => {
-                        let expected_authority = if role_type == "researcher" {
-                            "Native children remain strictly read-only and return findings to you; they do not write project files."
-                        } else {
-                            "Native children may implement only within your assigned ownership with non-overlapping paths; you remain responsible for integration and validation."
-                        };
-                        let expected = format!(
-                            "## Native Delegation\n\nNative subagents are encouraged on `{cli}` for parallel investigation and bounded sub-tasks within proven PreToolUse hook scope ({scope}). Follow the Capability Card's `Native child guidance` line for max children and max depth limits (never assume a fixed child cap).\n\n{expected_authority}\n\nFor every child, state its objective, authoritative inputs, allowed paths, read/write mode, required evidence, and stop conditions. Serialize shared files, migrations, lockfiles, generated artifacts, and git operations. Wait for all children, review their work, and synthesize one result. Children must not branch, commit, push, stash, reset, widen scope, or create managed Hive Workers."
-                        );
-                        assert_eq!(section.trim(), expected);
-                        assert!(!section.contains("up to 3"));
-                        assert!(!section.contains("max 3"));
-                    }
-                    SubagentCoverage::NotCoverable(reason) => {
-                        let expected = format!(
-                            "## Native Delegation\n\nDo not spawn native subagents on `{cli}` ({reason}); this runtime PreToolUse guard rule overrides adapter-profile delegation. Work directly in this principal's runtime; only the Queen or a Planner may spawn managed Hive Workers over the HTTP API."
-                        );
-                        assert_eq!(section.trim(), expected);
-                        assert!(!section.contains("Native subagents are encouraged"));
+                let authorization = if allowed { "yes" } else { "no" };
+                assert!(card.contains(&format!("- Native delegation authorized: {authorization}")), "{cli}/{mode:?}/{role}");
+                assert!(card.contains("- Native child guidance: max children "));
+                assert_eq!(section.contains("Native subagents are encouraged"), allowed, "{cli}/{mode:?}/{role}");
+                if allowed {
+                    assert!(section.contains("Follow the Capability Card's `Native child guidance` line"));
+                    assert!(!section.contains("up to 3") && !section.contains("max 3"));
+                    assert!(section.contains(if role == "researcher" { "strictly read-only" } else { "non-overlapping paths" }));
+                } else if mode == Disabled {
+                    assert!(section.contains("Work directly. Do not create native children"));
+                } else {
+                    assert!(section.contains(&format!("Do not spawn native subagents on `{cli}`")));
+                    if cli == "codex" {
+                        assert!(card.contains("(adapter profile, not a runtime probe): supported"));
+                        assert!(section.contains("subagent hook coverage unproven on the app-server transport"));
                     }
                 }
             }
         }
-
-        // Disabled operator policy still disables native delegation even on covered CLIs.
-        let mut disabled_policy = policy.clone();
-        disabled_policy.principal_delegation.mode = crate::domain::NativeDelegationMode::Disabled;
-        let claude_resolved = crate::orchestrator::org_graph::definitions::resolve_role_definition(
-            project, None, "backend",
-        );
-        let disabled_claude = SessionController::build_worker_prompt(
-            1,
-            &AgentConfig {
-                cli: "claude".to_string(),
-                role: Some(WorkerRole::new("backend", "Backend", "claude")),
-                ..AgentConfig::default()
-            },
-            &claude_resolved,
-            &SpawnContext::default(),
-            "s-t13-queen",
-            "s-t13",
-            project,
-            workspace,
-            &disabled_policy,
-        );
-        assert!(extract_markdown_section(&disabled_claude, "## Native Delegation")
-            .contains("Work directly. Do not create native children"));
 
         // Queen and Planner prompts remain HTTP-only prohibitions for spawning principals.
         let planner_cfg = super::PlannerConfig {
@@ -27655,7 +27655,11 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             domain: "backend".to_string(),
             workers: vec![codex_principal()],
         };
-        for cli in ["claude", "antigravity", "codex"] {
+        for (cli, allowed) in [("claude", true), ("antigravity", true), ("agy", true), ("codex", false)] {
+            let config = AgentConfig { cli: cli.to_string(), ..AgentConfig::default() };
+            let master_planner = SessionController::build_master_planner_prompt(
+                "s-t13", "Coordinate objective", &config, &[codex_principal()], &policy, project, workspace,
+            );
             let sub_planner = SessionController::build_planner_prompt_with_http(
                 &project.to_path_buf(),
                 cli,
@@ -27687,6 +27691,14 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
                 false,
                 &policy,
             );
+            for coordinator in [&hive_queen, &master_planner] {
+                let card = extract_markdown_section(coordinator, "## Capability Card");
+                let delegation = extract_markdown_section(coordinator, "## Native Delegation");
+                let authorization = if allowed { "yes" } else { "no" };
+                assert!(card.contains(&format!("- Native delegation authorized: {authorization}")), "{cli}");
+                assert_eq!(delegation.contains("Native children are read-only"), allowed, "{cli}");
+                assert_eq!(delegation.contains("Do not create native children"), !allowed, "{cli}");
+            }
             assert!(sub_planner.contains(
                 "Spawn workers via HTTP API only; never use native subagent tools to spawn workers."
             ));

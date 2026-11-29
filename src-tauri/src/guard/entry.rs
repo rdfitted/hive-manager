@@ -4,7 +4,9 @@ use super::call::{normalize, Call, Vendor};
 use super::frozen::{self, FreezeRecord};
 use super::ledger::{self, Receipt, SURFACE};
 use super::policy::Policy;
-use super::{read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, GuardDecision};
+use super::{
+    read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, DecisionScope, GuardDecision,
+};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -30,6 +32,7 @@ struct Verdict {
     code: &'static str,
     rule: String,
     class: DecisionClass,
+    scope: Option<DecisionScope>,
     message: String,
 }
 
@@ -53,6 +56,7 @@ impl Verdict {
             code,
             rule: code.into(),
             class: DecisionClass::Routine,
+            scope: None,
             message: message.into(),
         }
     }
@@ -266,6 +270,29 @@ fn process(args: &Args, stdin: impl Read, cancelled: &AtomicBool, receipt: &Rece
     verdict
 }
 
+#[cfg(test)]
+pub(crate) fn run_fixture(
+    vendor: &str,
+    state_dir: &std::path::Path,
+    session: &str,
+    seat: &str,
+    input: &[u8],
+) -> GuardDecision {
+    let args = Args {
+        vendor: Vendor::parse(vendor).expect("fixture vendor"),
+        state_dir: state_dir.to_owned(),
+        session: session.to_owned(),
+        seat: seat.to_owned(),
+    };
+    process(
+        &args,
+        input,
+        &AtomicBool::new(false),
+        &Receipt::new(state_dir),
+    )
+    .decision
+}
+
 fn evaluate(
     args: &Args,
     stdin: impl Read,
@@ -297,7 +324,7 @@ fn evaluate(
     })?;
     let policy = Policy::parse(&bytes).map_err(|_| "policy_invalid")?;
     let state = seat_state(&args.state_dir, &args.seat).map_err(|_| "seat_state_invalid")?;
-    let rule = policy.decide(call, &state, &args.state_dir)?;
+    let (rule, scope) = policy.decide_with_scope(call, &state, &args.state_dir)?;
     Ok(Verdict {
         decision: rule.action,
         code: if rule.action == GuardDecision::Allow {
@@ -307,6 +334,7 @@ fn evaluate(
         },
         rule: rule.id.clone(),
         class: rule.class,
+        scope,
         message: rule.message.clone(),
     })
 }
@@ -325,6 +353,8 @@ fn row(args: &Args, call: Option<&Call>, verdict: &Verdict) -> DecisionRow {
         reason_code: verdict.code.into(),
         rule_id: verdict.rule.clone(),
         class: verdict.class,
+        call_id: call.and_then(|call| call.call_id.clone()),
+        scope: verdict.scope,
         subagent_id: call.and_then(|call| call.subagent_id.clone()),
         conversation_id: call.and_then(|call| call.conversation_id.clone()),
         profile: None,

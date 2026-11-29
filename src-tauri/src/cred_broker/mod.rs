@@ -327,6 +327,8 @@ impl<'a> Broker<'a> {
             reason_code: code.into(),
             rule_id: "credential_broker.v1".into(),
             class: DecisionClass::Routine,
+            call_id: None,
+            scope: None,
             subagent_id: None,
             conversation_id: None,
             profile: profile.map(str::to_owned),

@@ -1,5 +1,6 @@
 //! Vendor payload normalization. These values describe the call before policy rules run.
 
+use super::structured::{self, Structured};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
@@ -39,7 +40,7 @@ pub(super) enum Access {
 pub(super) enum Input {
     Command(String),
     Paths(Vec<String>),
-    Action,
+    Structured(Structured),
 }
 
 pub(super) struct Call {
@@ -47,6 +48,7 @@ pub(super) struct Call {
     pub input: Input,
     pub access: Access,
     pub cwd: PathBuf,
+    pub call_id: Option<String>,
     pub subagent_id: Option<String>,
     pub conversation_id: Option<String>,
 }
@@ -56,7 +58,10 @@ impl Call {
         match &self.input {
             Input::Paths(paths) => format!("file operation ({} target(s))", paths.len()),
             Input::Command(_) => "shell command".into(),
-            Input::Action => "structured tool operation".into(),
+            Input::Structured(input) if !input.paths.is_empty() => {
+                format!("file operation ({} target(s))", input.paths.len())
+            }
+            Input::Structured(_) => "structured tool operation".into(),
         }
     }
 }
@@ -104,16 +109,13 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
         input,
         access,
         cwd,
-        subagent_id: subagent
-            .and_then(Value::as_str)
-            .filter(|value| safe_label(value))
-            .map(str::to_owned),
+        call_id: optional_label(match vendor {
+            Vendor::Claude | Vendor::Codex => payload.get("tool_use_id"),
+            Vendor::Agy => payload.pointer("/toolCall/id"),
+        }),
+        subagent_id: optional_label(subagent),
         conversation_id: match vendor {
-            Vendor::Agy => payload
-                .get("conversationId")
-                .and_then(Value::as_str)
-                .filter(|value| safe_label(value))
-                .map(str::to_owned),
+            Vendor::Agy => optional_label(payload.get("conversationId")),
             _ => None,
         },
     })
@@ -123,8 +125,10 @@ fn normalize_action(
     tool: &str,
     args: &Map<String, Value>,
 ) -> Result<(Access, Input), &'static str> {
-    let name = tool.rsplit("__").next().unwrap_or(tool);
-    let access = match name.to_ascii_lowercase().as_str() {
+    let tool = tool.to_ascii_lowercase();
+    let mcp = tool.starts_with("mcp__");
+    let name = tool.rsplit("__").next().unwrap_or(&tool);
+    let (access, path_optional) = match name {
         "read"
         | "read_file"
         | "read_text_file"
@@ -142,7 +146,7 @@ fn normalize_action(
         | "grep_search"
         | "find_by_name"
         | "search_files"
-        | "notebookread" => Access::Read,
+        | "notebookread" => (Access::Read, false),
         "edit"
         | "write"
         | "multiedit"
@@ -155,67 +159,29 @@ fn normalize_action(
         | "move_file"
         | "delete_file"
         | "create_directory"
-        | "notebookedit" => Access::Write,
+        | "notebookedit" => (Access::Write, false),
         "update_plan" | "todowrite" | "toolsearch" | "list_allowed_directories" => {
-            return Ok((Access::Read, Input::Action));
+            (Access::Read, true)
         }
         "agent" | "task" | "spawn_agent" | "invoke_subagent" | "wait_agent" | "taskcreate"
-        | "taskget" | "tasklist" | "taskupdate" | "askuserquestion" => {
-            return Ok((Access::Write, Input::Action))
-        }
+        | "taskget" | "tasklist" | "taskupdate" | "askuserquestion" => (Access::Write, true),
         name if name.starts_with("get_")
             || name.starts_with("list_")
             || name.starts_with("search_") =>
         {
-            return Ok((Access::Read, Input::Action));
+            (Access::Read, true)
         }
         _ => return Err("tool_unsupported"),
     };
-    let mut paths = Vec::new();
-    for key in [
-        "file_path",
-        "FilePath",
-        "AbsolutePath",
-        "TargetFile",
-        "absolute_path",
-        "notebook_path",
-        "path",
-        "Path",
-        "DirectoryPath",
-        "SearchDirectory",
-        "SearchPath",
-        "BaseDir",
-        "directory",
-        "source",
-        "destination",
-        "paths",
-        "TargetFiles",
-    ] {
-        if let Some(value) = args.get(key) {
-            match value {
-                Value::String(path) if !path.is_empty() => paths.push(path.clone()),
-                Value::Array(items) => {
-                    for item in items {
-                        paths.push(
-                            item.as_str()
-                                .filter(|path| !path.is_empty())
-                                .ok_or("payload_invalid")?
-                                .into(),
-                        );
-                    }
-                }
-                _ => return Err("payload_invalid"),
-            }
-        }
-    }
-    if paths.is_empty() {
-        if matches!(name.to_ascii_lowercase().as_str(), "glob" | "grep") {
-            paths.push(".".into());
+    let mut input = structured::scan(args, mcp)?;
+    if input.paths.is_empty() && !path_optional && !mcp {
+        if matches!(name, "glob" | "grep") {
+            input.paths.push(".".into());
         } else {
             return Err("payload_invalid");
         }
     }
-    Ok((access, Input::Paths(paths)))
+    Ok((access, Input::Structured(input)))
 }
 
 fn patch_paths(patch: &str) -> Result<Vec<String>, &'static str> {
@@ -251,6 +217,13 @@ pub(super) fn safe_label(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+}
+
+fn optional_label(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|value| safe_label(value))
+        .map(str::to_owned)
 }
 
 fn field<'a>(args: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {

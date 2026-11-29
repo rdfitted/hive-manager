@@ -104,6 +104,8 @@ pub async fn stop_agent(
 ) -> Result<StatusCode, ApiError> {
     validate_session_id(&session_id)?;
     validate_agent_id(&agent_id)?;
+    crate::http::handlers::tripwire::guard_external_stop(&state, &session_id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
     stop_agent_and_release(&state, &session_id, &agent_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

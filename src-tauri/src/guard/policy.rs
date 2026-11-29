@@ -3,7 +3,7 @@
 use super::call::{Access, Call, Input};
 use super::command::Segment;
 use super::paths::{components, within, Target};
-use super::{DecisionClass, GuardDecision, SeatState, POLICY_FILE};
+use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -84,35 +84,51 @@ impl Policy {
         Ok(policy)
     }
 
+    #[cfg(test)]
     pub fn decide(
         &self,
         call: &Call,
         seat: &SeatState,
         state_dir: &Path,
     ) -> Result<&Rule, &'static str> {
+        self.decide_with_scope(call, seat, state_dir)
+            .map(|(rule, _)| rule)
+    }
+
+    pub fn decide_with_scope(
+        &self,
+        call: &Call,
+        seat: &SeatState,
+        state_dir: &Path,
+    ) -> Result<(&Rule, Option<DecisionScope>), &'static str> {
         let segments = match &call.input {
             Input::Command(command) => Segment::parse(command)?,
             _ => Vec::new(),
         };
-        let segments_targets = command_targets(&segments, &call.cwd, seat);
-        let targets = match &call.input {
-            Input::Paths(paths) => paths
-                .iter()
-                .map(|path| (path.as_str(), call.access))
-                .collect(),
-            Input::Command(_) => Vec::new(),
-            Input::Action => Vec::new(),
+        let (mut evaluated, unresolved) = command_targets(&segments, &call.cwd, seat);
+        let (paths, optional, references) = match &call.input {
+            Input::Paths(paths) => (paths.as_slice(), false, [].as_slice()),
+            Input::Command(_) => ([].as_slice(), false, [].as_slice()),
+            Input::Structured(input) => (
+                input.paths.as_slice(),
+                input.mcp,
+                input.references.as_slice(),
+            ),
         };
-        let (mut evaluated, unresolved) = segments_targets;
-        evaluated.extend(
-            targets
-                .into_iter()
-                .map(|(raw, access)| (evaluate_target(raw, &call.cwd, seat), access)),
-        );
+        evaluated.extend(paths.iter().filter_map(|raw| {
+            let target = evaluate_target(raw, &call.cwd, seat);
+            (!optional || target.is_resolved()).then_some((target, call.access))
+        }));
+        let references: Vec<_> = references
+            .iter()
+            .map(|raw| Target::rejected(raw, &call.cwd, seat))
+            .collect();
         let context = EvalContext {
             seat,
             state_dir,
             targets: &evaluated,
+            references: &references,
+            reference_access: call.access,
             segments: &segments,
         };
         for class in [DecisionClass::Tripwire, DecisionClass::Routine] {
@@ -122,7 +138,7 @@ impl Policy {
                 .filter(|rule| rule.class == class && rule.action == GuardDecision::Deny)
             {
                 if rule.predicate.matches(&context) {
-                    return Ok(rule);
+                    return Ok((rule, context.scope()));
                 }
             }
         }
@@ -132,7 +148,8 @@ impl Policy {
         if unresolved || evaluated.iter().any(|(target, _)| !target.is_resolved()) {
             return Err("path_unresolved");
         }
-        self.rules.last().ok_or("policy_invalid")
+        let rule = self.rules.last().ok_or("policy_invalid")?;
+        Ok((rule, context.scope()))
     }
 }
 
@@ -198,15 +215,52 @@ struct EvalContext<'a> {
     seat: &'a SeatState,
     state_dir: &'a Path,
     targets: &'a [(Target, Access)],
+    references: &'a [Target],
+    reference_access: Access,
     segments: &'a [Segment],
+}
+
+impl EvalContext<'_> {
+    fn scope(&self) -> Option<DecisionScope> {
+        let mut targets = self.targets.iter().map(|(target, _)| target.resolved());
+        let first = targets.next()??;
+        let state_dir = std::fs::canonicalize(self.state_dir).ok()?;
+        let classify = |path: &Path| {
+            if within(path, &state_dir) {
+                Some(DecisionScope::StateDir)
+            } else {
+                let worktree = self.seat.worktree.as_deref()?;
+                Some(if within(path, worktree) {
+                    DecisionScope::InWorktree
+                } else {
+                    DecisionScope::OutsideWorktree
+                })
+            }
+        };
+        targets.try_fold(classify(first)?, |scope, target| {
+            let next = classify(target?)?;
+            Some(if scope == next {
+                scope
+            } else {
+                DecisionScope::Mixed
+            })
+        })
+    }
 }
 
 impl Predicate {
     fn matches(&self, context: &EvalContext<'_>) -> bool {
         match self {
-            Self::Path { pattern, access } => context.targets.iter().any(|(target, observed)| {
-                access.is_none_or(|access| access == *observed) && pattern.matches(target, context)
-            }),
+            Self::Path { pattern, access } => {
+                context.targets.iter().any(|(target, observed)| {
+                    access.is_none_or(|access| access == *observed)
+                        && pattern.matches(target, context, false)
+                }) || access.is_none_or(|access| access == context.reference_access)
+                    && context
+                        .references
+                        .iter()
+                        .any(|target| pattern.matches(target, context, true))
+            }
             Self::Command { pattern } => {
                 context
                     .segments
@@ -229,7 +283,7 @@ impl Predicate {
 }
 
 impl PathPattern {
-    fn matches(&self, target: &Target, context: &EvalContext<'_>) -> bool {
+    fn matches(&self, target: &Target, context: &EvalContext<'_>, reference: bool) -> bool {
         let seat = context.seat;
         match self {
             Self::GuardState => target.either(|path| {
@@ -268,7 +322,13 @@ impl PathPattern {
                     || exact_child(path, seat.claude_config_dir.as_deref(), ".credentials.json")
             }),
             Self::OutsideWorktreeEnv => {
-                !target.inside(seat.worktree.as_deref())
+                let worktree = seat.worktree.as_deref();
+                let inside = if reference {
+                    target.requested_inside(worktree)
+                } else {
+                    target.inside(worktree)
+                };
+                !inside
                     && target.either(|path| {
                         lower_components(path)
                             .iter()
