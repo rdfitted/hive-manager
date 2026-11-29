@@ -602,6 +602,20 @@ impl PtySession {
     }
     // END SHARED SUBMIT KEYSTROKE PRIMITIVE
 
+    pub(super) fn retry_submit_if<T>(&self, admit: impl FnOnce() -> Option<T>) -> Result<bool, PtyError> {
+        let mut writer = self.writer.lock();
+        let Some(_admission) = admit() else { return Ok(false) };
+        self.pause_submit_after_payload_if_requested();
+        Self::write_submit_keystroke_locked(&mut writer)?;
+        Ok(true)
+    }
+
+    pub(crate) fn with_writer_for_test(&self, hold: impl FnOnce()) {
+        let writer = self.writer.lock();
+        hold();
+        parking_lot::MutexGuard::unlock_fair(writer);
+    }
+
     pub fn submit(&self, data: &[u8]) -> Result<PtySubmitResult, PtyError> {
         let mut writer = self.writer.lock();
         let payload_bytes_written = if data.is_empty() {

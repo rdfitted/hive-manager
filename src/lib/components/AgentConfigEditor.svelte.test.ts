@@ -19,6 +19,9 @@ const presets = [
   { provider: 'cursor', id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)', model: 'gemini-4-argon-high', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-4-neon-high', label: 'Gemini 4 Neon (High)', model: 'gemini-4-neon-high', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)', model: 'gemini-4-hydrogen-xhigh', flags: [] },
+  { provider: 'antigravity', id: 'agy-gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator (Carbon → Hydrogen)', model: 'gemini-pro-orchestrator', flags: [] },
+  { provider: 'antigravity', id: 'agy-gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator (Neon)', model: 'gemini-pro-orchestrator-neon', flags: [] },
+  { provider: 'antigravity', id: 'agy-gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator (Argon)', model: 'gemini-pro-orchestrator-argon', flags: [] },
 ];
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -218,6 +221,38 @@ describe('AgentConfigEditor', () => {
       model: 'gemini-4-hydrogen-xhigh',
       flags: [],
     });
+  });
+
+  it('lists Antigravity orchestrator presets with a "plans, then executes" hint and round-trips selection', async () => {
+    const { getByLabelText, getByTestId, getByText } = render(AgentConfigEditorHarness, {
+      props: {
+        idPrefix: 'agy-orchestrator',
+        config: {
+          cli: 'antigravity',
+          model: 'gemini-4-neon-high',
+          flags: [],
+        },
+      },
+    });
+
+    const preset = getByLabelText('Model & Effort') as HTMLSelectElement;
+    await waitFor(() => expect(preset.value).toBe('agy-gemini-4-neon-high'));
+
+    const optionLabels = Array.from(preset.options).map((opt) => opt.textContent?.trim());
+    expect(optionLabels).toContain('Gemini 4 Neon (High)');
+    expect(optionLabels).toContain('Gemini Pro Orchestrator (Carbon → Hydrogen) — plans, then executes');
+    expect(optionLabels).toContain('Gemini Pro Orchestrator (Neon) — plans, then executes');
+    expect(optionLabels).toContain('Gemini Pro Orchestrator (Argon) — plans, then executes');
+
+    await fireEvent.change(preset, { target: { value: 'agy-gemini-pro-orchestrator-neon' } });
+
+    expect(JSON.parse(getByTestId('config').textContent || 'null')).toEqual({
+      cli: 'antigravity',
+      model: 'gemini-pro-orchestrator-neon',
+      flags: [],
+    });
+    expect(getByText('Effective: gemini-pro-orchestrator-neon · plans, then executes')).toBeTruthy();
+    expect(getByText('Orchestrator preset (plans, then executes) — passes the agy model ID through --model')).toBeTruthy();
   });
 
 

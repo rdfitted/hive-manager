@@ -32,7 +32,12 @@
   export let retryTierLadder: () => void;
   export let removeCodingPrincipal: (index: number) => void;
   export let removeWorkGraphParameter: (index: number) => void;
-  export let handleTierRoutingToggle: (event: Event) => void;</script>
+  export let handleTierRoutingToggle: (event: Event) => void;
+
+  function updateCodingPrincipal(index: number, changes: Partial<CodingPrincipalFormConfig>) {
+    codingPrincipals[index] = { ...codingPrincipals[index], ...changes };
+  }
+</script>
 
 {#if mode === 'hive'}
           <div data-launch-owned class="form-section hive-policy-section lattice-forced-colors-boundary">
@@ -258,7 +263,8 @@
                     <label data-launch-owned for={`launch-principal-${i}-role`}>Specialization</label>
                     <select data-launch-owned
                       id={`launch-principal-${i}-role`}
-                      bind:value={principal.selectedRole}
+                      value={principal.selectedRole}
+                      on:change={(event) => updateCodingPrincipal(i, { selectedRole: event.currentTarget.value })}
                       class="role-select lattice-input"
                     >
                       {#each predefinedRoles as role}
@@ -273,7 +279,9 @@
                     </span>
                   </div>
                   <AgentConfigEditor
-                    bind:config={principal}
+                    config={principal}
+                    on:edit={({ detail: { kind, config: { label, cli, model, flags } } }) =>
+                      updateCodingPrincipal(i, kind === 'label' ? { label } : { cli, model, flags, generatedSlot: undefined })}
                     showLabel={true}
                     idPrefix={`launch-principal-${i}`}
                     {cliHealth}

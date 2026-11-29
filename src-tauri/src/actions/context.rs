@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::cli::model_preferences::ModelPreferencesSnapshot;
 use crate::http::state::AppState;
 
 /// Who is invoking an action. Exposed on [`ActionContext`] so an action's
@@ -33,6 +34,8 @@ pub struct ActionContext {
     pub state: Arc<AppState>,
     /// Credential owner resolved by the HTTP boundary, never from action input.
     pub(crate) requester_agent_id: Option<String>,
+    /// Frozen by the HTTP Hive create handler before deriving generated workers.
+    pub(crate) hive_launch_preferences: Option<ModelPreferencesSnapshot>,
 }
 
 impl ActionContext {
@@ -41,6 +44,7 @@ impl ActionContext {
             caller,
             state,
             requester_agent_id: None,
+            hive_launch_preferences: None,
         }
     }
 }

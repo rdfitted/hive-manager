@@ -41,9 +41,19 @@ pub fn trust_args(command: &str, cwd: &Path, session_id: &str, store_dir: &Path,
     if managed_worktree_project(cwd, session_id).is_none() {
         return Vec::new();
     }
+    trust_args_for_managed_folder(command, cwd, store_dir, existing_args, None)
+}
+
+fn trust_args_for_managed_folder(
+    command: &str,
+    cwd: &Path,
+    store_dir: &Path,
+    args: &[&str],
+    overlay: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<String> {
     match cli_stem(command).as_deref() {
-        Some("codex") => codex_trust_args(cwd, existing_args),
-        Some("agy") | Some("antigravity") => agy_trust_args(cwd, store_dir, existing_args),
+        Some("codex") => codex_trust_args(cwd, args),
+        Some("agy") | Some("antigravity") => agy_trust_args(cwd, store_dir, args, overlay),
         _ => Vec::new(),
     }
 }
@@ -57,8 +67,20 @@ pub fn spawn_trust_args(
     command: &str, agent_id: &str, cwd: Option<&str>, project_of: &dyn Fn(&str) -> Option<PathBuf>,
     store_dir: &Path, args: &[&str],
 ) -> Vec<String> {
+    spawn_trust_args_with_overlay(command, agent_id, cwd.map(Path::new), project_of, store_dir, args, None)
+}
+
+pub(crate) fn spawn_trust_args_with_overlay(
+    command: &str,
+    agent_id: &str,
+    cwd: Option<&Path>,
+    project_of: &dyn Fn(&str) -> Option<PathBuf>,
+    store_dir: &Path,
+    args: &[&str],
+    overlay: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<String> {
     let session = agent_id.get(..36).filter(|id| uuid::Uuid::parse_str(id).is_ok() && agent_id[36..].starts_with('-'));
-    let (Some(cwd), Some(session)) = (cwd.map(Path::new), session) else {
+    let (Some(cwd), Some(session)) = (cwd, session) else {
         return Vec::new();
     };
     // The worktree must be this seat's own: Hive Manager names it after the seat
@@ -73,7 +95,7 @@ pub fn spawn_trust_args(
     if !same_path(&recorded, &project) {
         return Vec::new();
     }
-    trust_args(command, cwd, session, store_dir, args)
+    trust_args_for_managed_folder(command, cwd, store_dir, args, overlay)
 }
 
 fn cli_stem(command: &str) -> Option<String> {
@@ -226,7 +248,12 @@ fn codex_trust_args(cwd: &Path, existing_args: &[&str]) -> Vec<String> {
     vec!["-c".to_string(), format!("projects={{{}}}", entries.join(","))]
 }
 
-fn agy_trust_args(cwd: &Path, store_dir: &Path, existing_args: &[&str]) -> Vec<String> {
+fn agy_trust_args(
+    cwd: &Path,
+    store_dir: &Path,
+    existing_args: &[&str],
+    overlay: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<String> {
     if operator_sets_trust("agy", existing_args) {
         return Vec::new();
     }
@@ -235,7 +262,9 @@ fn agy_trust_args(cwd: &Path, store_dir: &Path, existing_args: &[&str]) -> Vec<S
     if !is_safe_override_path(&cwd) || !is_safe_override_path(&settings.to_string_lossy()) {
         return Vec::new();
     }
-    let body = serde_json::json!({ "trustedWorkspaces": [cwd] });
+    let mut body = overlay.cloned().unwrap_or_default();
+    body.insert("trustedWorkspaces".into(), serde_json::json!([cwd]));
+    let body = serde_json::Value::Object(body);
     // Atomic, so agy never reads a half-written overlay while a same-id respawn rewrites it.
     let written = super::agent_store::ensure_store_dir(store_dir).and_then(|()| {
         let mut temp = tempfile::NamedTempFile::new_in(store_dir)?;
@@ -585,6 +614,53 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&args[1]).unwrap()).unwrap();
         assert_eq!(written, serde_json::json!({ "trustedWorkspaces": [cwd.to_string_lossy()] }));
         assert!(trust_args("agy", &cwd, "s1", &store, &["--settings", "mine.json"]).is_empty());
+    }
+
+    #[test]
+    fn agy_overlay_and_trust_use_one_managed_settings_argument() {
+        use crate::adapters::{AgentLaunchSpec, AntigravityAdapter};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let session = "00000000-0000-4000-8000-000000000475";
+        let (repo, cwd) = managed_worktree_fixture(temp.path(), "repo", session, "worker-1");
+        let store = temp.path().join("store");
+        let id = format!("{session}-worker-1");
+        let recorded = |candidate: &str| (candidate == session).then(|| repo.clone());
+        let mut spec: AgentLaunchSpec = serde_json::from_value(serde_json::json!({
+            "cli": "antigravity",
+            "cwd": cwd,
+            "flags": [],
+            "env": {},
+            "role": "worker",
+            "agy_settings_overlay": {
+                "orchestrator": {"_probe": true},
+                "trustedWorkspaces": ["outside-the-seat"],
+            },
+        })).unwrap();
+
+        let command = AntigravityAdapter.build_managed_launch_command(&spec, &id, &recorded, &store);
+        let settings: Vec<_> = command.args.iter()
+            .filter(|arg| *arg == "--settings" || arg.starts_with("--settings=")).collect();
+        assert_eq!(settings.len(), 1, "the seat must receive exactly one settings argument");
+        assert_eq!(command.args[0], "--settings");
+        assert_eq!(PathBuf::from(&command.args[1]), store.join(AGY_TRUST_SETTINGS_FILE));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&command.args[1]).unwrap()).unwrap();
+        assert_eq!(written["trustedWorkspaces"], serde_json::json!([cwd]));
+        assert_eq!(written["orchestrator"], serde_json::json!({"_probe": true}));
+
+        spec.flags.push("--settings=operator.json".to_string());
+        let operator_store = temp.path().join("operator-store");
+        let operator_command = AntigravityAdapter.build_managed_launch_command(
+            &spec, &id, &recorded, &operator_store,
+        );
+        assert_eq!(
+            operator_command.args.iter()
+                .filter(|arg| *arg == "--settings" || arg.starts_with("--settings="))
+                .map(String::as_str).collect::<Vec<_>>(),
+            ["--settings=operator.json"],
+        );
+        assert!(!operator_store.exists());
     }
 
     #[test]

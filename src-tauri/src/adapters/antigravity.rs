@@ -7,7 +7,8 @@
 //!   (`agy models` lists them; the effort level is part of the ID). Print mode
 //!   hard-fails on an unknown model instead of silently falling back.
 //! - Initial interactive prompt: `-i` (alias for `--prompt-interactive`)
-//! - Non-interactive single-shot: `-p` (alias for `--print`)
+//! - Non-interactive single-shot: `-p` (alias for `--print`). agy 1.5.18+
+//!   writes stdout to a pipe.
 //!
 //! The adapter was removed in July 2026 when `agy` had no per-invocation model
 //! flag; it returned once `--model` became reliable for interactive and
@@ -36,6 +37,44 @@ pub fn agy_spawn_env(command: &str) -> Vec<(String, String)> {
 
 /// Antigravity CLI (`agy`) adapter.
 pub struct AntigravityAdapter;
+
+impl AntigravityAdapter {
+    /// The idle footer is explicit. Unrecognized or incomplete frames remain unknown.
+    pub(crate) fn composer_is_idle(bytes: &[u8], size: (u16, u16)) -> bool {
+        let lines = agy_screen_lines(bytes, size);
+        agy_composer(&lines).is_some_and(|(_, footer)| {
+            footer.starts_with("? for shortcuts") && !footer.contains("esc to cancel")
+        })
+    }
+
+    pub(crate) fn composer_has_staged_text(bytes: &[u8], size: (u16, u16), nonce: &str) -> bool {
+        if nonce.is_empty() {
+            return false;
+        }
+        let lines = agy_screen_lines(bytes, size);
+        agy_composer(&lines)
+            .and_then(|(composer, _)| composer.iter().rev().find(|line| !line.trim().is_empty()))
+            .is_some_and(|line| line.trim_end().ends_with(nonce))
+    }
+
+    /// Build a managed seat's argv using its private settings directory and roster.
+    pub fn build_managed_launch_command(
+        &self,
+        spec: &AgentLaunchSpec,
+        agent_id: &str,
+        project_of: &dyn Fn(&str) -> Option<std::path::PathBuf>,
+        store_dir: &std::path::Path,
+    ) -> LaunchCommand {
+        let mut command = self.build_launch_command(spec);
+        let args: Vec<_> = command.args.iter().map(String::as_str).collect();
+        let trust = crate::cli::folder_trust::spawn_trust_args_with_overlay(
+            &command.binary, agent_id, Some(&command.cwd), project_of, store_dir,
+            &args, spec.agy_settings_overlay.as_ref(),
+        );
+        command.args.splice(..0, trust);
+        command
+    }
+}
 
 impl CliAdapter for AntigravityAdapter {
     fn cli_name(&self) -> &'static str {
@@ -78,14 +117,17 @@ impl CliAdapter for AntigravityAdapter {
         let line_lower = line.to_lowercase();
         let trimmed = line.trim_end();
 
-        if line_lower.contains("task completed") || line_lower.contains("finished") || line_lower.contains("done!") {
-            return Some(AgentSignal::Completed);
-        }
-
         if line_lower.contains("error:") || line_lower.contains("failed") || line_lower.contains("exception") {
             return Some(AgentSignal::Failed {
                 message: line.to_string(),
             });
+        }
+
+        let completion = line_lower.trim().trim_end_matches(['.', '!']);
+        if line_lower.contains("task completed")
+            || matches!(completion, "finished" | "task finished" | "done" | "task done")
+        {
+            return Some(AgentSignal::Completed);
         }
 
         if is_explicit_prompt_marker(&line_lower, trimmed) {
@@ -139,6 +181,26 @@ impl CliAdapter for AntigravityAdapter {
     }
 }
 
+fn agy_screen_lines(bytes: &[u8], (cols, rows): (u16, u16)) -> Vec<String> {
+    let mut screen = crate::pty::screen::Screen::new(cols, rows);
+    screen.feed(bytes);
+    screen.lines()
+}
+
+/// The first divider below the composer separates staged text from the footer.
+fn agy_composer(lines: &[String]) -> Option<(&[String], &str)> {
+    let prompt = lines.iter().rposition(|line| {
+        let line = line.trim_start();
+        line == ">" || line.starts_with("> ")
+    })?;
+    let separator = lines.iter().enumerate().skip(prompt + 1).find(|(_, line)| {
+        let line = line.trim();
+        line.starts_with('─') && line.chars().all(|character| character == '─')
+    })?.0;
+    let footer = lines[separator + 1..].iter().find(|line| !line.trim().is_empty())?;
+    Some((&lines[prompt..separator], footer.trim_start()))
+}
+
 fn extract_tool_name(line: &str) -> Option<String> {
     let patterns = ["calling function:", "using tool:", "function:"];
     let line_lower = line.to_lowercase();
@@ -167,6 +229,57 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn completion_signal_defers_to_failure() {
+        let line = "Error: task failed; cleanup finished";
+        assert_eq!(
+            AntigravityAdapter.detect_status_signal(line),
+            Some(AgentSignal::Failed { message: line.to_owned() })
+        );
+    }
+
+    #[test]
+    fn completion_signal_requires_a_whole_finished_or_done_phrase() {
+        assert_ne!(
+            AntigravityAdapter.detect_status_signal("Finished reading task.md"),
+            Some(AgentSignal::Completed)
+        );
+        assert_ne!(
+            AntigravityAdapter.detect_status_signal("Reading is done."),
+            Some(AgentSignal::Completed)
+        );
+        for line in ["Finished", "Task finished.", "Done!", "Task done."] {
+            assert_eq!(AntigravityAdapter.detect_status_signal(line), Some(AgentSignal::Completed));
+        }
+    }
+
+    const EMPTY_COMPOSER: &[u8] = include_bytes!("../delivery/fixtures/agy-pty-composer-empty.bin");
+    const STAGED_COMPOSER: &[u8] = include_bytes!("../delivery/fixtures/agy-pty-composer-staged.bin");
+    const FIXTURE_SIZE: (u16, u16) = (120, 40);
+    const FIXTURE_NONCE: &str = "[hive-msg:a1b2c3d4]";
+
+    #[test]
+    fn agy_staged_text_is_visible_with_its_footer_present() {
+        assert!(AntigravityAdapter::composer_has_staged_text(
+            STAGED_COMPOSER, FIXTURE_SIZE, FIXTURE_NONCE,
+        ), "{:?}", agy_screen_lines(STAGED_COMPOSER, FIXTURE_SIZE));
+    }
+
+    #[test]
+    fn agy_empty_composer_marks_idle_and_hides_staged_text() {
+        assert!(AntigravityAdapter::composer_is_idle(EMPTY_COMPOSER, FIXTURE_SIZE),
+            "{:?}", agy_screen_lines(EMPTY_COMPOSER, FIXTURE_SIZE));
+        assert!(!AntigravityAdapter::composer_has_staged_text(
+            EMPTY_COMPOSER, FIXTURE_SIZE, FIXTURE_NONCE,
+        ));
+        let start = EMPTY_COMPOSER.windows(b"? for shortcuts".len())
+            .rposition(|window| window == b"? for shortcuts").unwrap();
+        let mut busy = EMPTY_COMPOSER.to_vec();
+        busy.splice(start..start + b"? for shortcuts".len(), b"esc to cancel".iter().copied());
+        assert!(!AntigravityAdapter::composer_is_idle(&busy, FIXTURE_SIZE));
+        assert!(!AntigravityAdapter::composer_is_idle(b"no composer evidence", FIXTURE_SIZE));
+    }
+
     fn make_spec() -> AgentLaunchSpec {
         AgentLaunchSpec {
             cli: "antigravity".to_string(),
@@ -176,6 +289,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             prompt_file: Some(PathBuf::from("/project/task.md")),
             inline_task: None,
+            agy_settings_overlay: None,
             role: "worker".to_string(),
             label: Some("Worker 1".to_string()),
         }
@@ -205,6 +319,27 @@ mod tests {
         let solo = AntigravityAdapter.build_launch_command(&spec);
         assert_eq!(solo.env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str), Some("true"),
             "`1` is ignored by agy, so a spec value never replaces `true`");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_agy_manager_spawn_disables_the_windowed_auto_updater() {
+        use crate::pty::{AgentRole, PtyManager};
+
+        let manager = PtyManager::new();
+        for (index, command) in ["agy", r"C:\bin\Antigravity.exe"].iter().enumerate() {
+            let id = format!("00000000-0000-4000-8000-000000000475-worker-{}", index + 1);
+            let role = AgentRole::Worker { index: (index + 1) as u8, parent: None };
+            manager.create_session(id.clone(), role, command, &[], None, 80, 24).unwrap();
+            let env = manager.spawn_env_for_test(&id).unwrap();
+            assert_eq!(
+                env.iter().find(|(name, _)| name == AGY_DISABLE_AUTO_UPDATE_ENV)
+                    .map(|(_, value)| value.as_str()),
+                Some("true"),
+                "{command}",
+            );
+            manager.kill(&id).unwrap();
+        }
     }
 
     #[test]

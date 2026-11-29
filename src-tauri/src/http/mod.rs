@@ -42,6 +42,8 @@ mod tests_wg_roles;
 mod tests_wg_authority;
 #[cfg(test)]
 mod tests_wg_verifier;
+#[cfg(test)]
+mod tests_agy_parity;
 
 use crate::http::routes::create_router;
 use crate::http::state::AppState;

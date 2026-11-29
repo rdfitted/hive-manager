@@ -182,7 +182,9 @@ describe('inline composer landing', () => {
     mocks.launchHiveV2.mockRejectedValueOnce(new Error('Launch unavailable'));
     const view = render(Page);
     await fireEvent.input(textarea(view), { target: { value: 'Keep after failure' } });
-    await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
+    const launchButton = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    await waitFor(() => expect(launchButton.disabled).toBe(false));
+    await fireEvent.click(launchButton);
     await waitFor(() => expect(view.getByRole('alert').textContent).toContain('Launch unavailable'));
     expect(textarea(view).value).toBe('Keep after failure');
     expect(get(activeSession)).toBeNull();
@@ -193,7 +195,9 @@ describe('inline composer landing', () => {
     mocks.launchHiveV2.mockImplementationOnce(async () => { activateSession(); return running; });
     const view = render(Page);
     await fireEvent.input(textarea(view), { target: { value: 'Draft through launch' } });
-    await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
+    const launchButton = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    await waitFor(() => expect(launchButton.disabled).toBe(false));
+    await fireEvent.click(launchButton);
     await waitFor(() => expect(view.queryByLabelText(taskLabel)).toBeNull());
     expect(get(activeSession)).toBe(running);
     launch.open();

@@ -87,16 +87,18 @@ impl CliAdapter for CodexAdapter {
         let line_lower = line.to_lowercase();
         let trimmed = line.trim_end();
 
-        // Codex completion patterns
-        if line_lower.contains("task completed") || line_lower.contains("finished") || line_lower.contains("done.") {
-            return Some(AgentSignal::Completed);
-        }
-
         // Error patterns
         if line_lower.contains("error:") || line_lower.contains("failed") || line_lower.contains("exception") {
             return Some(AgentSignal::Failed {
                 message: line.to_string(),
             });
+        }
+
+        let completion = line_lower.trim().trim_end_matches(['.', '!']);
+        if line_lower.contains("task completed")
+            || matches!(completion, "finished" | "task finished" | "done" | "task done")
+        {
+            return Some(AgentSignal::Completed);
         }
 
         // Waiting for input patterns
@@ -183,6 +185,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn completion_signal_defers_to_failure() {
+        let line = "Error: task failed; cleanup finished";
+        assert_eq!(
+            CodexAdapter.detect_status_signal(line),
+            Some(AgentSignal::Failed { message: line.to_owned() })
+        );
+    }
+
+    #[test]
+    fn completion_signal_requires_a_whole_finished_or_done_phrase() {
+        assert_ne!(
+            CodexAdapter.detect_status_signal("Finished reading task.md"),
+            Some(AgentSignal::Completed)
+        );
+        assert_ne!(
+            CodexAdapter.detect_status_signal("Reading is done."),
+            Some(AgentSignal::Completed)
+        );
+        for line in ["Finished", "Task finished.", "Done!", "Task done."] {
+            assert_eq!(CodexAdapter.detect_status_signal(line), Some(AgentSignal::Completed));
+        }
+    }
+
     fn make_spec() -> AgentLaunchSpec {
         AgentLaunchSpec {
             cli: "codex".to_string(),
@@ -192,6 +218,7 @@ mod tests {
             env: std::collections::HashMap::new(),
             prompt_file: None,
             inline_task: Some("Fix the bug".to_string()),
+            agy_settings_overlay: None,
             role: "worker".to_string(),
             label: Some("Worker 1".to_string()),
         }

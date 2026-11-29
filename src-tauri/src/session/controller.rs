@@ -10,6 +10,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::artifacts::collector::ArtifactCollector;
+use crate::cli::model_preferences::ModelPreferencesSnapshot;
 use crate::cli::{CliBehavior, CliRegistry};
 use crate::coordination::queue_manager::{heartbeat_cadence_label, STUCK_CUTOFF_SECS};
 use crate::coordination::{HierarchyNode, StateManager, WorkerStateInfo};
@@ -1080,6 +1081,13 @@ pub struct SessionController {
     /// Projects of sessions still launching: their seats spawn before the session
     /// joins the roster, and spawn-time pre-trust needs the project then (#466).
     launching_projects: Arc<RwLock<HashMap<String, PathBuf>>>,
+    /// Optional fixture path override for `~/.claude/model-preferences.json` (#475).
+    model_preferences_path_override: RwLock<Option<PathBuf>>,
+    /// Frozen per-session model preference snapshots (#475).
+    model_preferences_snapshots:
+        RwLock<HashMap<String, crate::cli::model_preferences::ModelPreferencesSnapshot>>,
+    /// Configured per-session principal slots (`P1..Pn`) for bound-slot spawns (#475).
+    principal_slots: RwLock<HashMap<String, Vec<AgentConfig>>>,
 }
 
 // Explicitly implement Send + Sync
@@ -1325,9 +1333,24 @@ struct NewLaunchTransportSettings<'a> {
     controller: &'a SessionController,
     session_id: String,
     armed: bool,
+    staged_preferences: bool,
 }
 
 impl NewLaunchTransportSettings<'_> {
+    fn stage_preferences(
+        &mut self,
+        snapshot: ModelPreferencesSnapshot,
+        slots: &[AgentConfig],
+    ) -> Result<(), String> {
+        self.controller
+            .set_session_principal_slots(&self.session_id, slots.to_vec())
+            .map_err(|error| format!("Cannot persist principal slots: {error}"))?;
+        self.staged_preferences = true;
+        self.controller
+            .set_session_model_preferences_snapshot(&self.session_id, snapshot)
+            .map_err(|error| format!("Cannot persist frozen model preferences: {error}"))
+    }
+
     fn commit(mut self) {
         self.armed = false;
     }
@@ -1339,9 +1362,15 @@ impl Drop for NewLaunchTransportSettings<'_> {
             return;
         }
         self.controller.pty_manager.read().forget_transport_settings(&self.session_id);
+        let mut files = vec!["agent-transports.json", "retirement.json"];
+        if self.staged_preferences {
+            self.controller.model_preferences_snapshots.write().remove(&self.session_id);
+            self.controller.principal_slots.write().remove(&self.session_id);
+            files.extend(["model-preferences.json", "principal-slots.json"]);
+        }
         if let Some(storage) = &self.controller.storage {
             // Remove only the newly allocated setting, never its session directory.
-            for name in ["agent-transports.json", "retirement.json"] {
+            for name in files {
                 let path = storage.session_dir(&self.session_id).join(name);
                 if let Err(error) = std::fs::remove_file(path) {
                     if error.kind() != std::io::ErrorKind::NotFound {
@@ -1354,6 +1383,9 @@ impl Drop for NewLaunchTransportSettings<'_> {
 }
 
 impl SessionController {
+    pub(crate) const FROZEN_MODEL_PREFERENCES_UNAVAILABLE: &str =
+        "Cannot read frozen model preferences for this session";
+
     pub fn new(pty_manager: Arc<RwLock<PtyManager>>) -> Self {
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let launching_projects = Arc::new(RwLock::new(HashMap::new()));
@@ -1381,6 +1413,9 @@ impl SessionController {
             trust_guards: RwLock::new(HashMap::new()),
             trust_prior_status: RwLock::new(HashMap::new()),
             launching_projects,
+            model_preferences_path_override: RwLock::new(None),
+            model_preferences_snapshots: RwLock::new(HashMap::new()),
+            principal_slots: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1391,6 +1426,135 @@ impl SessionController {
 
     pub fn set_queue_repo(&mut self, repo: Arc<crate::storage::QueueRepo>) {
         self.queue_repo = Some(repo);
+    }
+
+    /// Override the model preferences file path for isolated tests (#475).
+    pub fn set_model_preferences_path_override(&self, path: Option<PathBuf>) {
+        *self.model_preferences_path_override.write() = path;
+    }
+
+    /// Preview the live model preferences file without stamping `snapshotAt` (#475).
+    pub fn resolve_live_model_preferences(
+        &self,
+    ) -> crate::cli::model_preferences::ModelPreferencesSnapshot {
+        let override_path = self.model_preferences_path_override.read().clone();
+        crate::cli::model_preferences::resolve_live_model_preferences(override_path.as_deref())
+    }
+
+    /// Resolve and freeze a fresh model preferences snapshot (#475).
+    pub fn snapshot_model_preferences(
+        &self,
+    ) -> crate::cli::model_preferences::ModelPreferencesSnapshot {
+        let override_path = self.model_preferences_path_override.read().clone();
+        crate::cli::model_preferences::snapshot_model_preferences(override_path.as_deref())
+    }
+
+    /// Persist and cache the frozen model preferences snapshot for a session (#475).
+    fn set_session_model_preferences_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: ModelPreferencesSnapshot,
+    ) -> Result<(), StorageError> {
+        if let Some(ref storage) = self.storage {
+            storage.save_model_preferences_snapshot(session_id, &snapshot)?;
+        }
+        self.model_preferences_snapshots
+            .write()
+            .insert(session_id.to_string(), snapshot);
+        Ok(())
+    }
+
+    /// Retrieve the frozen model preferences snapshot for a session, loading from
+    /// disk if needed. Returns `None` for pre-PR sessions that had no snapshot.
+    pub fn get_session_model_preferences_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ModelPreferencesSnapshot>, StorageError> {
+        if let Some(snapshot) = self
+            .model_preferences_snapshots
+            .read()
+            .get(session_id)
+            .cloned()
+        {
+            return Ok(Some(snapshot));
+        }
+        let Some(storage) = &self.storage else {
+            return Ok(None);
+        };
+        let loaded = storage.load_model_preferences_snapshot(session_id).inspect_err(|error| {
+            tracing::error!(session_id, %error, "Cannot read frozen model preferences");
+        })?;
+        if let Some(ref snapshot) = loaded {
+            self.model_preferences_snapshots
+                .write()
+                .insert(session_id.to_string(), snapshot.clone());
+        }
+        Ok(loaded)
+    }
+
+    /// Persist and cache the configured principal slots (`P1..Pn`) for a session (#475).
+    pub fn set_session_principal_slots(
+        &self,
+        session_id: &str,
+        slots: Vec<AgentConfig>,
+    ) -> Result<(), StorageError> {
+        if let Some(ref storage) = self.storage {
+            let persisted: Vec<crate::storage::PersistedAgentConfig> = slots
+                .iter()
+                .map(|slot| crate::storage::PersistedAgentConfig {
+                    cli: slot.cli.clone(),
+                    model: slot.model.clone(),
+                    flags: slot.flags.clone(),
+                    label: slot.label.clone(),
+                    name: slot.name.clone(),
+                    description: slot.description.clone(),
+                    role_type: slot.role.as_ref().map(|role| role.role_type.clone()),
+                    initial_prompt: slot.initial_prompt.clone(),
+                })
+                .collect();
+            storage.save_principal_slots(session_id, &persisted)?;
+        }
+        self.principal_slots
+            .write()
+            .insert(session_id.to_string(), slots);
+        Ok(())
+    }
+
+    /// Retrieve the configured principal slots (`P1..Pn`) for a session, loading
+    /// from disk if needed. An absent sidecar is a legacy session with no slots.
+    pub fn get_session_principal_slots(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AgentConfig>, StorageError> {
+        if let Some(slots) = self.principal_slots.read().get(session_id).cloned() {
+            return Ok(slots);
+        }
+        let Some(storage) = &self.storage else {
+            return Ok(Vec::new());
+        };
+        let loaded: Vec<AgentConfig> = storage
+            .load_principal_slots(session_id)
+            .inspect_err(|error| {
+                tracing::error!(session_id, %error, "Cannot read configured principal slots");
+            })?
+            .into_iter()
+            .map(|slot| AgentConfig {
+                cli: slot.cli,
+                model: slot.model,
+                flags: slot.flags,
+                label: slot.label,
+                name: slot.name,
+                description: slot.description,
+                role: None,
+                initial_prompt: slot.initial_prompt,
+            })
+            .collect();
+        if !loaded.is_empty() {
+            self.principal_slots
+                .write()
+                .insert(session_id.to_string(), loaded.clone());
+        }
+        Ok(loaded)
     }
 
     /// Record a write-step as `Started`, returning its deterministic id. No-op (returns
@@ -4151,8 +4315,9 @@ impl SessionController {
         config
     }
 
-    fn configured_principal_defaults(
+    fn configured_principal_defaults_with_snapshot(
         workers: &[AgentConfig],
+        snapshot: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
     ) -> (Option<String>, Option<String>, Vec<String>) {
         if let Some(principal) = workers.first() {
             let model = principal
@@ -4160,6 +4325,15 @@ impl SessionController {
                 .clone()
                 .or_else(|| CliRegistry::default_model(&principal.cli).map(ToString::to_string));
             return (Some(principal.cli.clone()), model, principal.flags.clone());
+        }
+
+        if let Some(snapshot) = snapshot {
+            let principal = &snapshot.session_principal;
+            return (
+                Some(principal.cli.clone()),
+                Some(principal.model.clone()),
+                principal.flags.clone(),
+            );
         }
 
         (
@@ -5961,7 +6135,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
     fn build_prince_prompt(
         session_id: &str,
         config: &AgentConfig,
-        principal_defaults: &AgentConfig,
         execution_workspace: &str,
         workspace_strategy: WorkspaceStrategy,
         smoke_test: bool,
@@ -5981,25 +6154,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         } else {
             format!(r#""model": "{}", "#, default_model)
         };
-        let fixer_model = principal_defaults
-            .model
-            .as_deref()
-            .or_else(|| CliRegistry::default_model(&principal_defaults.cli))
-            .unwrap_or("");
-        let fixer_model_field = if fixer_model.is_empty() {
-            String::new()
-        } else {
-            format!(r#""model": "{}", "#, fixer_model)
-        };
-        let fixer_model_suffix = if fixer_model.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", fixer_model)
-        };
-        let fixer_flags_field = format!(
-            r#""flags": {}, "#,
-            serde_json::to_string(&principal_defaults.flags).unwrap_or_else(|_| "[]".to_string())
-        );
         let integration_protocol = match workspace_strategy {
             WorkspaceStrategy::SharedCell => format!(
                 "Fixers run in the shared execution workspace `{execution_workspace}`. Their edits are already present there: do not merge or cherry-pick fixer branches. Wait for every fixer, inspect the shared diff, and rerun the relevant checks before certifying. The Queen owns final commit and push authority."
@@ -6023,11 +6177,6 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         variables.insert("default_model".to_string(), default_model.to_string());
         variables.insert("default_model_field".to_string(), default_model_field);
         variables.insert("default_model_suffix".to_string(), default_model_suffix);
-        variables.insert("fixer_cli".to_string(), principal_defaults.cli.clone());
-        variables.insert("fixer_model".to_string(), fixer_model.to_string());
-        variables.insert("fixer_model_field".to_string(), fixer_model_field);
-        variables.insert("fixer_model_suffix".to_string(), fixer_model_suffix);
-        variables.insert("fixer_flags_field".to_string(), fixer_flags_field);
         variables.insert(
             "execution_workspace".to_string(),
             execution_workspace.to_string(),
@@ -6053,6 +6202,23 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         );
 
         Self::render_named_prompt("roles/prince", session_id, None, variables)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_prince_prompt_for_test(
+        &self,
+        session_id: &str,
+        config: &AgentConfig,
+    ) -> String {
+        let session = self.get_session(session_id).unwrap();
+        Self::build_prince_prompt(
+            session_id,
+            config,
+            &Self::execution_workspace(&session),
+            session.execution_policy.workspace_strategy,
+            false,
+            &session.project_path,
+        )
     }
 
     #[allow(dead_code)]
@@ -7028,7 +7194,7 @@ Each Planner will break their domain task into {workers_per} worker subtasks.
 
 Spawn 3 scout agents to investigate the codebase in parallel:
 
-Spawn each scout via the Task tool calling Codex through Bash. Launch all 3 in PARALLEL via a single message with three Task calls.
+Spawn each scout via the Task tool calling Codex through Bash (explicit documented default for Swarm Bash scouts per #475 R5; Hive Master Planner uses provider-neutral native scouts). Launch all 3 in PARALLEL via a single message with three Task calls.
 
 ### Scout 1 - Codex {codex_low_model} / low (Code Structure)
 
@@ -7758,6 +7924,91 @@ This tests that:
         )
     }
 
+    /// Render the resolved per-role model preferences and default lineup from the
+    /// session snapshot for inclusion in the Queen prompt and `spawn-worker.md` (#475).
+    fn render_model_preferences_prompt_block(
+        snapshot: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
+    ) -> String {
+        use crate::cli::model_preferences::{
+            builtin_model_preferences_snapshot, CandidateStatus, ModelPreferencesSourceKind,
+        };
+
+        let owned_builtin;
+        let snap = match snapshot {
+            Some(existing) => existing,
+            None => {
+                owned_builtin = builtin_model_preferences_snapshot(None, None, None);
+                &owned_builtin
+            }
+        };
+
+        let source_line = match snap.source.kind {
+            ModelPreferencesSourceKind::File => match snap.source.path.as_deref() {
+                Some(path) => format!("`file` (`{path}`)"),
+                None => "`file`".to_string(),
+            },
+            ModelPreferencesSourceKind::Builtin => "built-in defaults".to_string(),
+        };
+
+        let mut lines = vec![
+            "## Model preferences (session snapshot)".to_string(),
+            String::new(),
+            format!("- Source: {source_line}"),
+            format!(
+                "- Default session principal: `{}` / `{}` (role `{}`)",
+                snap.session_principal.cli,
+                snap.session_principal.model,
+                snap.session_principal.role
+            ),
+        ];
+
+        if !snap.roles.is_empty() {
+            lines.push("- Resolved roles:".to_string());
+            for (role_name, role_prefs) in &snap.roles {
+                if let Some(resolved) = role_prefs.resolved.as_ref() {
+                    let effort_suffix = resolved
+                        .effort
+                        .as_deref()
+                        .map(|effort| format!(" (effort `{effort}`)"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  - `{role_name}`: `{}` / `{}`{effort_suffix}",
+                        resolved.cli, resolved.model
+                    ));
+                } else {
+                    let ok_entries: Vec<String> = role_prefs
+                        .candidates
+                        .iter()
+                        .filter(|candidate| candidate.status == CandidateStatus::Ok)
+                        .map(|candidate| format!("`{}`/`{}`", candidate.cli, candidate.model))
+                        .collect();
+                    if ok_entries.is_empty() {
+                        lines.push(format!("  - `{role_name}`: unresolved (built-in defaults)"));
+                    } else {
+                        lines.push(format!("  - `{role_name}`: set ({})", ok_entries.join(", ")));
+                    }
+                }
+            }
+        }
+
+        if !snap.default_lineup.is_empty() {
+            lines.push("- Default lineup:".to_string());
+            for slot in &snap.default_lineup {
+                let effort_suffix = slot
+                    .effort
+                    .as_deref()
+                    .map(|effort| format!(" (effort `{effort}`)"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  - `{}`: `{}` / `{}`{effort_suffix} [{}]",
+                    slot.slot, slot.cli, slot.model, slot.role
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
+
     fn build_queen_master_prompt(
         queen_config: &AgentConfig,
         project_path: &Path,
@@ -7768,6 +8019,33 @@ This tests that:
         has_plan: bool,
         has_evaluator: bool,
         execution_policy: &HiveExecutionPolicy,
+    ) -> String {
+        Self::build_queen_master_prompt_with_preferences(
+            queen_config,
+            project_path,
+            queen_workspace_path,
+            session_id,
+            workers,
+            user_prompt,
+            has_plan,
+            has_evaluator,
+            execution_policy,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_queen_master_prompt_with_preferences(
+        queen_config: &AgentConfig,
+        project_path: &Path,
+        queen_workspace_path: &Path,
+        session_id: &str,
+        workers: &[AgentConfig],
+        user_prompt: Option<&str>,
+        has_plan: bool,
+        has_evaluator: bool,
+        execution_policy: &HiveExecutionPolicy,
+        model_preferences: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
     ) -> String {
         let path_for_cli = |path: &Path| Self::prompt_path_for_cli(path, &queen_config.cli);
         let api_curl = Self::api_curl(&queen_config.cli);
@@ -7941,6 +8219,9 @@ This tests that:
             &[],
         );
 
+        let model_preferences_section =
+            Self::render_model_preferences_prompt_block(model_preferences);
+
         format!(
             r#"# Queen - Hive Meta-Harness
 
@@ -7975,6 +8256,8 @@ Managed principals are visible Hive agents with their own lifecycle and task con
 | ID | Role | Harness | Model | Flags (JSON) | Native delegation | Workspace | Task file |
 |----|------|---------|-------|--------------|-------------------|-----------|-----------|
 {principal_roster}
+
+{model_preferences_section}
 
 ## Assignment and Coordination
 
@@ -8047,6 +8330,7 @@ When the objective and every configured gate are complete, send this `completed`
             required_protocol = required_protocol,
             plan_section = plan_section,
             principal_roster = principal_roster.trim_end(),
+            model_preferences_section = model_preferences_section,
             queen_heartbeat = queen_heartbeat,
             topology_instructions = topology_instructions,
             qa_milestone_handoff = qa_milestone_handoff,
@@ -9110,6 +9394,35 @@ Log each iteration to `{session_root_prompt}/coordination.log`:
         default_cli: &str,
         executor_cli: &str,
     ) -> Result<(), String> {
+        Self::write_tool_files_with_preferences(project_path, session_id, default_cli, executor_cli, None)
+    }
+
+    fn load_session_tool_preferences(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ModelPreferencesSnapshot>, String> {
+        self.get_session_model_preferences_snapshot(session_id)
+            .map_err(|_| Self::FROZEN_MODEL_PREFERENCES_UNAVAILABLE.to_string())
+    }
+
+    fn write_session_tool_files(&self, session: &Session) -> Result<(), String> {
+        let snapshot = self.load_session_tool_preferences(&session.id)?;
+        Self::write_tool_files_with_preferences(
+            &session.project_path,
+            &session.id,
+            Self::session_principal_cli(session),
+            &session.default_cli,
+            snapshot.as_ref(),
+        )
+    }
+
+    fn write_tool_files_with_preferences(
+        project_path: &PathBuf,
+        session_id: &str,
+        default_cli: &str,
+        executor_cli: &str,
+        model_preferences: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
+    ) -> Result<(), String> {
         // Shared session docs are consumed by the Queen; other roles have CLI-specific inline commands.
         let session_root = Self::session_prompt_root(project_path, session_id, executor_cli);
         let session_root_prompt = Self::prompt_path(&session_root);
@@ -9118,6 +9431,8 @@ Log each iteration to `{session_root_prompt}/coordination.log`:
         let qa_task_file_example =
             Self::prompt_path(&session_root.join("tasks").join("qa-worker-N-task.md"));
         let worker_one_task_file_example = "<absolute task path returned for worker 1>".to_string();
+        let model_preferences_section =
+            Self::render_model_preferences_prompt_block(model_preferences);
 
         // Spawn Worker tool
         let spawn_worker_tool = format!(
@@ -9149,15 +9464,19 @@ Content-Type: application/json
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | role_type | string | Yes | Worker role: backend, frontend, coherence, simplify, reviewer, resolver, tester, code-quality, researcher |
-| cli | string | No | CLI override: claude, codex, cursor, or antigravity. Omit to inherit the session principal CLI (`{default_cli}`). |
-| model | string | No | Model override (for example gpt-6.2-sol for Codex or fable/opus for Claude). Omit to inherit the principal model. |
-| flags | string[] | No | CLI flag override. Omit to inherit principal flags; send `[]` to clear them. |
+| cli | string | No | CLI override: claude, codex, cursor, or antigravity. Omit to inherit the session principal CLI (`{default_cli}`) or the bound plan slot / snapshot role preference. |
+| model | string | No | Model override (for example gemini-4-neon-high/gemini-pro-orchestrator for Antigravity, gpt-6.2-sol for Codex or fable/opus for Claude). Omit to inherit the bound plan slot, snapshot role, or principal model. |
+| flags | string[] | No | CLI flag override. Omit to inherit the bound plan slot, snapshot role, or principal flags. Send `[]` to clear them. |
 | name | string | No | Stable worker name; defaults to `Worker N (Role)` |
 | description | string | No | One-line task summary used for deterministic labels |
 | label | string | No | Legacy label field; kept as a fallback input |
 | initial_task | string | No | Initial task/prompt for the worker |
 | task_id | string | No | Exact stable plan task ID (for example `T6`). Copy it from `plan.md`; never infer it from prose. |
 | parent_id | string | No | Parent agent ID (defaults to Queen) |
+
+With tier routing enabled, nested workers inherit their parent's provider. A matching bound slot supplies omitted model and flags while tier routing still determines the dispatch tier. Incompatible provider pins return HTTP 409.
+
+{model_preferences_section}
 
 ## Example Usage
 
@@ -9239,7 +9558,8 @@ before stopping a finished principal.
 "#,
             session_id = session_id,
             default_cli = default_cli,
-            worker_task_file_example = worker_task_file_example
+            worker_task_file_example = worker_task_file_example,
+            model_preferences_section = model_preferences_section,
         );
 
         Self::write_tool_file(
@@ -10044,11 +10364,15 @@ Last updated: {timestamp}
         execution_policy: HiveExecutionPolicy,
         agent_transports: crate::domain::agent_transport::AgentTransports,
         retirement_settings: Option<super::retirement::RetirementSettings>,
+        model_preferences: Option<ModelPreferencesSnapshot>,
     ) -> Result<Session, String> {
         let session_id = Uuid::new_v4().to_string();
         let _launch_project = self.launching_project(&session_id, &project_path);
-        let settings = self.configure_new_launch_transports(&session_id, agent_transports)?;
+        let mut settings = self.configure_new_launch_transports(&session_id, agent_transports)?;
         self.configure_launch_retirement(&session_id, retirement_settings.as_ref())?;
+        if let Some(snapshot) = model_preferences.as_ref() {
+            settings.stage_preferences(snapshot.clone(), &[])?;
+        }
         let base_ref = resolve_fresh_base(&project_path);
         let solo_branch = format!("solo/{}/worker-1", session_id);
         let mut created_cells = Vec::new();
@@ -10168,11 +10492,12 @@ Last updated: {timestamp}
             resume_report: None,
         };
 
-        if let Err(err) = Self::write_tool_files(
+        if let Err(err) = Self::write_tool_files_with_preferences(
             &project_path,
             &session_id,
             Self::session_principal_cli(&session),
             &session.default_cli,
+            model_preferences.as_ref(),
         ) {
             self.rollback_launch_allocations(
                 &project_path,
@@ -10250,7 +10575,7 @@ Last updated: {timestamp}
     }
 
     fn configure_new_launch_transports(&self, session_id: &str, enabled: crate::domain::agent_transport::AgentTransports) -> Result<NewLaunchTransportSettings<'_>, String> {
-        let settings = NewLaunchTransportSettings { controller: self, session_id: session_id.into(), armed: true };
+        let settings = NewLaunchTransportSettings { controller: self, session_id: session_id.into(), armed: true, staged_preferences: false };
         self.configure_agent_transports(session_id, enabled)?;
         Ok(settings)
     }
@@ -10268,6 +10593,14 @@ Last updated: {timestamp}
 
     pub fn launch_solo(&self, config: HiveLaunchConfig) -> Result<Session, String> {
         crate::instance::refuse("agent launch")?;
+        self.launch_solo_with_preferences(config, None)
+    }
+
+    fn launch_solo_with_preferences(
+        &self,
+        config: HiveLaunchConfig,
+        model_preferences: Option<ModelPreferencesSnapshot>,
+    ) -> Result<Session, String> {
         let project_path = PathBuf::from(&config.project_path);
         let task_description = config
             .prompt
@@ -10278,6 +10611,8 @@ Last updated: {timestamp}
         // Solo always owns a dedicated worker worktree. Persist the effective
         // topology so Prince fixer integration cherry-picks into that worktree.
         execution_policy.workspace_strategy = WorkspaceStrategy::IsolatedCell;
+        let model_preferences =
+            model_preferences.unwrap_or_else(|| self.snapshot_model_preferences());
 
         self.launch_solo_internal(
             project_path.clone(),
@@ -10294,12 +10629,22 @@ Last updated: {timestamp}
             execution_policy,
             config.agent_transports.clone(),
             config.retirement_settings.clone(),
+            Some(model_preferences),
         )
     }
 
     pub fn launch_hive_v2(&self, config: HiveLaunchConfig) -> Result<Session, String> {
         crate::instance::refuse("agent launch")?;
-        self.launch_hive_internal(config, None, HashMap::new(), true, true)
+        self.launch_hive_v2_with_preferences(config, None)
+    }
+
+    pub(crate) fn launch_hive_v2_with_preferences(
+        &self,
+        config: HiveLaunchConfig,
+        model_preferences: Option<ModelPreferencesSnapshot>,
+    ) -> Result<Session, String> {
+        crate::instance::refuse("agent launch")?;
+        self.launch_hive_internal(config, None, HashMap::new(), true, true, model_preferences)
     }
 
     /// Shared Hive launch path. `launch_hive_v2` and `launch_research` both
@@ -10323,6 +10668,7 @@ Last updated: {timestamp}
         extra_queen_vars: HashMap<String, String>,
         use_worktrees: bool,
         pre_spawn_workers: bool,
+        model_preferences: Option<ModelPreferencesSnapshot>,
     ) -> Result<Session, String> {
         let session_id = Uuid::new_v4().to_string();
         let mut agents = Vec::new();
@@ -10355,14 +10701,16 @@ Last updated: {timestamp}
         if topology.launch_kind == HiveLaunchKind::Solo
             && (pre_spawn_workers || config.execution_policy.launch_kind == HiveLaunchKind::Solo)
         {
-            return self.launch_solo(config);
+            return self.launch_solo_with_preferences(config, model_preferences);
         }
 
-        let settings = self.configure_new_launch_transports(&session_id, config.agent_transports.clone())?;
+        let prefs_snapshot = model_preferences.unwrap_or_else(|| self.snapshot_model_preferences());
+        let mut settings = self.configure_new_launch_transports(&session_id, config.agent_transports.clone())?;
         self.configure_launch_retirement(&session_id, config.retirement_settings.as_ref())?;
+        settings.stage_preferences(prefs_snapshot.clone(), &config.workers)?;
         // If with_planning is true, spawn Master Planner first
         if config.with_planning {
-            let result = self.launch_planning_phase(session_id, config);
+            let result = self.launch_planning_phase(session_id, config, &prefs_snapshot);
             if result.is_ok() {
                 settings.commit();
             }
@@ -10434,7 +10782,7 @@ Last updated: {timestamp}
                 &config.queen_config.cli,
             )
         } else {
-            Self::build_queen_master_prompt(
+            Self::build_queen_master_prompt_with_preferences(
                 &config.queen_config,
                 &project_path,
                 Path::new(&queen_cwd),
@@ -10444,6 +10792,7 @@ Last updated: {timestamp}
                 has_plan,
                 config.with_evaluator,
                 &config.execution_policy,
+                Some(&prefs_snapshot),
             )
         };
         let prompt_file = match Self::write_prompt_file(
@@ -10471,8 +10820,14 @@ Last updated: {timestamp}
             .workers
             .first()
             .map(|principal| principal.cli.as_str())
-            .unwrap_or("codex");
-        if let Err(err) = Self::write_tool_files(&project_path, &session_id, principal_cli, &config.queen_config.cli,) {
+            .unwrap_or(prefs_snapshot.session_principal.cli.as_str());
+        if let Err(err) = Self::write_tool_files_with_preferences(
+            &project_path,
+            &session_id,
+            principal_cli,
+            &config.queen_config.cli,
+            Some(&prefs_snapshot),
+        ) {
             self.rollback_launch_allocations(
                 &project_path,
                 &session_id,
@@ -10737,7 +11092,10 @@ Last updated: {timestamp}
         }
 
         let (default_principal_cli, default_principal_model, default_principal_flags) =
-            Self::configured_principal_defaults(&config.workers);
+            Self::configured_principal_defaults_with_snapshot(
+                &config.workers,
+                Some(&prefs_snapshot),
+            );
         let (max_qa_iterations, qa_timeout_secs, auth_strategy) = default_session_qa_settings();
         let session = Session {
             id: session_id.clone(),
@@ -10827,6 +11185,11 @@ Last updated: {timestamp}
                     &created_cells,
                     &spawned_agent_ids,
                 );
+                if let Some(storage) = &self.storage {
+                    if let Err(error) = storage.delete_session(&session_id) {
+                        tracing::warn!(session_id, %error, "Failed to remove failed Hive launch from storage");
+                    }
+                }
                 err
             })?;
 
@@ -10918,6 +11281,7 @@ Last updated: {timestamp}
             extra_queen_vars,
             false,
             false,
+            None,
         )
     }
 
@@ -12085,6 +12449,7 @@ The backend composed and persisted the following authoritative skeleton before l
         &self,
         session_id: String,
         config: HiveLaunchConfig,
+        prefs_snapshot: &ModelPreferencesSnapshot,
     ) -> Result<Session, String> {
         let project_path = PathBuf::from(&config.project_path);
         let mut agents = Vec::new();
@@ -12290,7 +12655,10 @@ The backend composed and persisted the following authoritative skeleton before l
         }
 
         let (default_principal_cli, default_principal_model, default_principal_flags) =
-            Self::configured_principal_defaults(&config.workers);
+            Self::configured_principal_defaults_with_snapshot(
+                &config.workers,
+                Some(prefs_snapshot),
+            );
         let (max_qa_iterations, qa_timeout_secs, auth_strategy) = default_session_qa_settings();
         let session = Session {
             id: session_id.clone(),
@@ -15795,7 +16163,7 @@ The backend composed and persisted the following authoritative skeleton before l
 
     /// Reject stale launch selections before Planning becomes PlanReady. Missing pending
     /// files keep the existing graph-persistence/recovery path; no process can spawn there.
-    fn preflight_pending_continuation_clis(session: &Session) -> Result<(), String> {
+    fn preflight_pending_continuation_clis(session: &Session) -> Result<Option<HiveLaunchConfig>, String> {
         let filename = match &session.session_type {
             SessionType::Swarm { .. } => "pending-swarm-config.json",
             SessionType::Fusion { .. } => "pending-fusion-config.json",
@@ -15809,7 +16177,7 @@ The backend composed and persisted the following authoritative skeleton before l
             .join(filename);
         let json = match std::fs::read_to_string(path) {
             Ok(json) => json,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("Failed to read {filename}: {error}")),
         };
         let parse_error = |error| format!("Failed to parse {filename}: {error}");
@@ -15824,10 +16192,30 @@ The backend composed and persisted the following authoritative skeleton before l
             SessionType::Debate { .. } => Self::validate_debate_continuation_clis(
                 &serde_json::from_str(&json).map_err(parse_error)?,
             ),
-            _ => Self::validate_hive_continuation_clis(
-                &serde_json::from_str(&json).map_err(parse_error)?,
-            ),
+            _ => {
+                let config = serde_json::from_str(&json).map_err(parse_error)?;
+                Self::validate_hive_continuation_clis(&config)?;
+                return Ok(Some(config));
+            }
+        }?;
+        Ok(None)
+    }
+
+    fn backfill_hive_principal_slots(
+        &self,
+        session_id: &str,
+        config: &HiveLaunchConfig,
+    ) -> Result<(), String> {
+        if !config.workers.is_empty()
+            && self
+                .get_session_principal_slots(session_id)
+                .map_err(|error| format!("Cannot read configured principal slots: {error}"))?
+                .is_empty()
+        {
+            self.set_session_principal_slots(session_id, config.workers.clone())
+                .map_err(|error| format!("Cannot persist principal slots: {error}"))?;
         }
+        Ok(())
     }
 
     /// One-shot, session-scoped synchronization points for concurrency tests.
@@ -15903,7 +16291,15 @@ The backend composed and persisted the following authoritative skeleton before l
             ));
         }
 
-        Self::preflight_pending_continuation_clis(&session)?;
+        let existing_snapshot = if matches!(&session.session_type, SessionType::Hive { .. }) {
+            self.load_session_tool_preferences(session_id)?
+        } else {
+            None
+        };
+        let pending_hive = Self::preflight_pending_continuation_clis(&session)?;
+        if let Some(config) = &pending_hive {
+            self.backfill_hive_principal_slots(session_id, config)?;
+        }
 
         // The production continue action is the authoritative exit from Planning.
         // Build and persist the plan-derived graph before any session-type branch
@@ -15946,11 +16342,18 @@ The backend composed and persisted the following authoritative skeleton before l
             .join(".hive-manager")
             .join(session_id)
             .join("pending-config.json");
-        let config_json = std::fs::read_to_string(&pending_config_path)
-            .map_err(|e| format!("Failed to read pending config: {}", e))?;
-        let config: HiveLaunchConfig = serde_json::from_str(&config_json)
-            .map_err(|e| format!("Failed to parse pending config: {}", e))?;
-        Self::validate_hive_continuation_clis(&config)?;
+        let config = match pending_hive {
+            Some(config) => config,
+            None => {
+                let json = std::fs::read_to_string(&pending_config_path)
+                    .map_err(|e| format!("Failed to read pending config: {}", e))?;
+                let config = serde_json::from_str(&json)
+                    .map_err(|e| format!("Failed to parse pending config: {}", e))?;
+                Self::validate_hive_continuation_clis(&config)?;
+                self.backfill_hive_principal_slots(session_id, &config)?;
+                config
+            }
+        };
         let mut continuation_created_cells = Vec::new();
         let (cwd, worktree_branch) = match session.execution_policy.workspace_strategy {
             WorkspaceStrategy::SharedCell => (
@@ -16009,8 +16412,8 @@ The backend composed and persisted the following authoritative skeleton before l
             .join("plan.md")
             .exists();
 
-        // Write Queen prompt with plan reference
-        let master_prompt = Self::build_queen_master_prompt(
+        // Write Queen prompt with plan reference and frozen session model preferences (#475)
+        let master_prompt = Self::build_queen_master_prompt_with_preferences(
             &config.queen_config,
             &session.project_path,
             Path::new(&cwd),
@@ -16020,6 +16423,7 @@ The backend composed and persisted the following authoritative skeleton before l
             has_plan,
             config.with_evaluator,
             &session.execution_policy,
+            existing_snapshot.as_ref(),
         );
         let prompt_file = match Self::write_prompt_file(
             &session.project_path,
@@ -16041,14 +16445,25 @@ The backend composed and persisted the following authoritative skeleton before l
         let prompt_path = prompt_file.to_string_lossy().to_string();
         Self::add_prompt_to_args(&cmd, &mut args, &prompt_path);
 
-        // Write tool documentation files
+        // Write tool documentation files using configured slot 1, else the frozen snapshot principal (#475).
         let principal_cli = config
             .workers
             .first()
             .map(|principal| principal.cli.as_str())
+            .or_else(|| {
+                existing_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.session_principal.cli.as_str())
+            })
+            .or_else(|| session.default_principal_cli.as_deref())
             .unwrap_or("codex");
-        if let Err(error) = Self::write_tool_files(&session.project_path, session_id, principal_cli, &config.queen_config.cli,)
-        {
+        if let Err(error) = Self::write_tool_files_with_preferences(
+            &session.project_path,
+            session_id,
+            principal_cli,
+            &config.queen_config.cli,
+            existing_snapshot.as_ref(),
+        ) {
             self.rollback_launch_allocations(
                 &session.project_path,
                 session_id,
@@ -16110,7 +16525,10 @@ The backend composed and persisted the following authoritative skeleton before l
                 s.worktree_path = Some(cwd.clone());
                 s.worktree_branch = Some(worktree_branch);
                 if s.default_principal_cli.is_none() {
-                    let (cli, model, flags) = Self::configured_principal_defaults(&config.workers);
+                    let (cli, model, flags) = Self::configured_principal_defaults_with_snapshot(
+                        &config.workers,
+                        existing_snapshot.as_ref(),
+                    );
                     s.default_principal_cli = cli;
                     s.default_principal_model = model;
                     s.default_principal_flags = flags;
@@ -18111,6 +18529,7 @@ The backend composed and persisted the following authoritative skeleton before l
         if config.label.is_none() {
             config.label = Some("Evaluator".to_string());
         }
+        self.write_session_tool_files(&session)?;
 
         // #175(a): capture the state we are transitioning AWAY from, so the tail
         // can restore it. Restoring the captured state rather than a hardcoded
@@ -18141,13 +18560,6 @@ The backend composed and persisted the following authoritative skeleton before l
         if let Some(changes) = spawning_changes {
             self.emit_cell_status_changes(session_id, changes);
         }
-
-        Self::write_tool_files(
-            &session.project_path,
-            session_id,
-            Self::session_principal_cli(&session),
-            &session.default_cli,
-        )?;
 
         let worker_count = match session.session_type {
             SessionType::Hive { worker_count } => worker_count,
@@ -18274,8 +18686,9 @@ The backend composed and persisted the following authoritative skeleton before l
 
     /// Launch the Prince peer. Mirrors `launch_evaluator` but does NOT touch the
     /// session state or arm the QA timeout: the Prince idles, polling for the QA
-    /// verdict, and only acts once findings exist. Inherits the session default CLI
-    /// so its fix team uses the single agent type the operator selected.
+    /// verdict, and only acts once findings exist. The Prince uses the session
+    /// default CLI when none is specified. Its generated fixer requests inherit
+    /// the frozen fixer preference or fall back to the session principal defaults.
     pub fn launch_prince(
         &self,
         session_id: &str,
@@ -18318,15 +18731,11 @@ The backend composed and persisted the following authoritative skeleton before l
             config.label = Some("Prince".to_string());
         }
 
-        let principal_defaults = self
-            .get_session_principal_defaults(session_id)
-            .ok_or_else(|| format!("Session not found: {}", session_id))?;
-        Self::write_tool_files(&session.project_path, session_id, &principal_defaults.cli, &session.default_cli,)?;
+        self.write_session_tool_files(&session)?;
         let execution_workspace = Self::execution_workspace(&session);
         let prince_prompt = Self::build_prince_prompt(
             session_id,
             &config,
-            &principal_defaults,
             &execution_workspace,
             session.execution_policy.workspace_strategy,
             smoke_test,
@@ -18559,6 +18968,7 @@ The backend composed and persisted the following authoritative skeleton before l
                 session.state
             ));
         }
+        self.write_session_tool_files(&session)?;
 
         // Determine planner index
         let existing_planners = session
@@ -18605,14 +19015,6 @@ The backend composed and persisted the following authoritative skeleton before l
         )?;
         let prompt_path = prompt_file.to_string_lossy().to_string();
         Self::add_prompt_to_args(&cmd, &mut args, &prompt_path);
-
-        // Write tool files for the planner (spawn-worker.md)
-        Self::write_tool_files(
-            &session.project_path,
-            session_id,
-            Self::session_principal_cli(&session),
-            &session.default_cli,
-        )?;
 
         tracing::info!(
             "Adding Planner {} ({}) to session {}: {} {:?}",
@@ -20666,7 +21068,7 @@ mod tests {
             let result = if mode == "solo" {
                 controller.launch_solo(config)
             } else {
-                controller.launch_hive_internal(config, None, HashMap::new(), mode == "planning", true)
+                controller.launch_hive_internal(config, None, HashMap::new(), mode == "planning", true, None)
             };
             assert!(result.is_err(), "{mode} must exercise post-configuration failure");
             assert_eq!(controller.pty_manager.read().transport_settings_count_for_test(), 0,
@@ -21956,6 +22358,187 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
     }
 
     #[test]
+    fn write_tool_files_and_swarm_scouts_reflect_multi_provider_preferences_and_r5() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        SessionController::write_tool_files(
+            &PathBuf::from(temp_dir.path()),
+            "session-agy",
+            "antigravity",
+            "claude",
+        )
+        .expect("write tool files for antigravity principal");
+
+        let worker_tool_path = temp_dir
+            .path()
+            .join(".hive-manager")
+            .join("session-agy")
+            .join("tools")
+            .join("spawn-worker.md");
+        let worker_content =
+            std::fs::read_to_string(worker_tool_path).expect("read worker tool doc");
+        assert!(worker_content.contains("Omit to inherit the session principal CLI (`antigravity`)"));
+        assert!(worker_content.contains("gemini-4-neon-high/gemini-pro-orchestrator for Antigravity"));
+        assert!(worker_content.contains("\"cli\": \"antigravity\""));
+
+        let swarm_prompt = SessionController::build_swarm_master_planner_prompt(
+            "session-swarm",
+            "Test task",
+            2,
+            &[],
+            "claude",
+            temp_dir.path(),
+        );
+        assert!(
+            swarm_prompt.contains("explicit documented default for Swarm Bash scouts per #475 R5"),
+            "R5 decision must be explicitly documented in Swarm scout instructions"
+        );
+    }
+
+    #[test]
+    fn queen_prompt_and_spawn_worker_doc_render_resolved_model_preferences_snapshot() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let pref_path = temp_dir.path().join("model-preferences.json");
+        std::fs::write(
+            &pref_path,
+            r#"{
+  "schema_version": 1,
+  "updated": "2026-11-28",
+  "roles": {
+    "master_planner": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "queen": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "principal_design": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-4-neon-high", "effort": "high" },
+        { "cli": "antigravity", "model": "gemini-4-carbon-high", "effort": "high" },
+        { "cli": "codex", "model": "gpt-6.2-sol", "effort": "high" }
+      ]
+    },
+    "principal_mechanical_or_large": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-pro-orchestrator", "effort": "high" }
+      ]
+    }
+  },
+  "never": []
+}"#,
+        )
+        .expect("write fixture preferences");
+
+        let snapshot = crate::cli::model_preferences::resolve_model_preferences_from_path(
+            Some(&pref_path),
+            Some("2026-11-28T20:00:00Z".to_string()),
+        );
+        let queen_config = AgentConfig {
+            cli: "claude".to_string(),
+            model: Some("opus".to_string()),
+            ..AgentConfig::default()
+        };
+        let policy = HiveExecutionPolicy::default();
+
+        let queen_prompt = SessionController::build_queen_master_prompt_with_preferences(
+            &queen_config,
+            temp_dir.path(),
+            temp_dir.path(),
+            "session-prefs",
+            &[],
+            Some("Verify resolved preferences rendering"),
+            true,
+            false,
+            &policy,
+            Some(&snapshot),
+        );
+        SessionController::write_tool_files_with_preferences(
+            &PathBuf::from(temp_dir.path()),
+            "session-prefs",
+            &snapshot.session_principal.cli,
+            "claude",
+            Some(&snapshot),
+        )
+        .expect("write tool files with snapshot");
+        let spawn_worker_doc = std::fs::read_to_string(
+            temp_dir
+                .path()
+                .join(".hive-manager")
+                .join("session-prefs")
+                .join("tools")
+                .join("spawn-worker.md"),
+        )
+        .expect("read spawn-worker.md");
+
+        let path_str = pref_path.to_string_lossy();
+        for (surface, text) in [
+            ("queen prompt", queen_prompt.as_str()),
+            ("spawn-worker.md", spawn_worker_doc.as_str()),
+        ] {
+            assert!(
+                text.contains("## Model preferences (session snapshot)"),
+                "{surface} missing preferences header"
+            );
+            assert!(
+                text.contains(&format!("- Source: `file` (`{path_str}`)")),
+                "{surface} missing file source and path"
+            );
+            assert!(
+                text.contains("`principal_design`: `antigravity` / `gemini-4-neon-high` (effort `high`)"),
+                "{surface} missing resolved principal_design role"
+            );
+            let orchestrator = text.lines().find(|line| {
+                line.contains("`principal_mechanical_or_large`: `antigravity` / `gemini-pro-orchestrator`")
+            }).unwrap_or_else(|| panic!("{surface} missing resolved principal_mechanical_or_large role"));
+            assert!(
+                !orchestrator.contains("(effort"),
+                "{surface} claims an effective effort for the orchestrator: {orchestrator}"
+            );
+            assert!(
+                text.contains("`queen`: `claude` / `opus` (effort `high`)"),
+                "{surface} missing resolved queen role"
+            );
+            for slot in ["`P1`:", "`P2`:", "`P3`:", "`P4`:"] {
+                assert!(text.contains(slot), "{surface} missing defaultLineup slot {slot}");
+            }
+            let lower = text.to_ascii_lowercase();
+            assert!(
+                !lower.contains("only codex") && !lower.contains("codex only"),
+                "{surface} must not hardcode codex as the only principal"
+            );
+        }
+
+        // Builtin source renders as 'built-in defaults' in both surfaces.
+        let builtin_prompt = SessionController::build_queen_master_prompt_with_preferences(
+            &queen_config,
+            temp_dir.path(),
+            temp_dir.path(),
+            "session-builtin",
+            &[],
+            Some("Verify builtin fallback rendering"),
+            false,
+            false,
+            &policy,
+            None,
+        );
+        SessionController::write_tool_files_with_preferences(
+            &PathBuf::from(temp_dir.path()),
+            "session-builtin",
+            "codex",
+            "claude",
+            None,
+        )
+        .expect("write builtin tool files");
+        let builtin_spawn_doc = std::fs::read_to_string(
+            temp_dir
+                .path()
+                .join(".hive-manager")
+                .join("session-builtin")
+                .join("tools")
+                .join("spawn-worker.md"),
+        )
+        .expect("read builtin spawn-worker.md");
+
+        assert!(builtin_prompt.contains("- Source: built-in defaults"));
+        assert!(builtin_spawn_doc.contains("- Source: built-in defaults"));
+    }
+
+    #[test]
     fn write_tool_files_includes_spawn_qa_worker_doc() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         SessionController::write_tool_files(
@@ -21988,7 +22571,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         assert!(worker_content.contains("gpt-6.2-sol for Codex or fable/opus for Claude"));
         assert!(worker_content.contains("Omit to inherit the session principal CLI (`claude`)"));
         assert!(worker_content.contains("| flags | string[] | No |"));
-        assert!(worker_content.contains("Omit to inherit principal flags; send `[]` to clear them"));
+        assert!(worker_content.contains("Omit to inherit the bound plan slot, snapshot role, or principal flags. Send `[]` to clear them."));
         assert!(!worker_content.contains(r#"{\"role_type\": \"backend\", \"cli\""#));
         assert!(worker_content.contains("absolute `task_file` returned by the API"));
         assert!(worker_content.contains(r#""completed_nodes":["T0"]"#));
@@ -24837,35 +25420,38 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
     }
 
     #[test]
-    fn prince_uses_principal_defaults_and_topology_specific_integration() {
+    fn prince_leaves_fixer_defaults_to_the_resolver_and_explains_integration() {
         let prince = AgentConfig {
             cli: "claude".to_string(),
             model: Some("opus".to_string()),
             ..AgentConfig::default()
         };
-        let principal = codex_principal();
         let workspace = "/repo/.hive-manager/worktrees/session/primary";
 
         let shared = SessionController::build_prince_prompt(
             "session",
             &prince,
-            &principal,
             workspace,
             WorkspaceStrategy::SharedCell,
             false,
             Path::new("/repo"),
         );
-        assert!(shared.contains(r#""cli":"codex""#));
-        assert!(shared.contains(r#""parent_id":"session-prince""#));
-        assert!(shared.contains(r#""model": "gpt-6-sol""#));
-        assert!(shared.contains("model_reasoning_effort"));
+        let fixer_request = shared
+            .lines()
+            .find(|line| line.contains(r#""role_type":"prince-fixer""#))
+            .unwrap();
+        assert!(fixer_request.contains(r#""parent_id":"session-prince""#));
+        for field in [r#""cli""#, r#""model""#, r#""flags""#] {
+            assert!(!fixer_request.contains(field), "{fixer_request}");
+        }
+        assert!(shared.contains("`prince-fixer` preference, falling back to the session's configured principal defaults."));
+        assert!(shared.contains("Leave `cli`, `model`, and `flags` out of fixer requests"));
         assert!(shared.contains("do not merge or cherry-pick fixer branches"));
         assert!(shared.contains(workspace));
 
         let isolated = SessionController::build_prince_prompt(
             "session",
             &prince,
-            &principal,
             workspace,
             WorkspaceStrategy::IsolatedCell,
             false,
@@ -25571,7 +26157,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             ("debater", SessionController::build_debate_debater_prompt("p-session", &debater, "Topic", 1, 2, Path::new("D:/argument.md"), None, "Prior arguments", Path::new("D:/task.md"), Path::new(""), crate::wiki::WikiState::Absent)),
             ("debate-judge", SessionController::build_debate_judge_prompt("p-session", &debate, Path::new(""), cli, crate::wiki::WikiState::Absent, project)),
             ("evaluator", SessionController::build_evaluator_prompt("p-session", &config, &[], 2, "D:/Workspace", false, project)),
-            ("prince", SessionController::build_prince_prompt("p-session", &config, &config, "D:/Workspace", WorkspaceStrategy::SharedCell, false, project)),
+            ("prince", SessionController::build_prince_prompt("p-session", &config, "D:/Workspace", WorkspaceStrategy::SharedCell, false, project)),
             ("fusion-planner", SessionController::build_fusion_master_planner_prompt("p-session", "Task", &variant_configs, cli, project)),
             ("debate-planner", SessionController::build_debate_master_planner_prompt("p-session", "Topic", &[], 2, project, cli)),
             ("fusion-queen", SessionController::build_fusion_queen_prompt(cli, project, "p-session", &variants, "Task", true)),
@@ -25665,7 +26251,6 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
     fn p_curl_selection_uses_the_executor_in_mixed_cli_sessions() {
         let project = Path::new("D:/Project Root");
         let cursor = AgentConfig { cli: "cursor".to_string(), ..AgentConfig::default() };
-        let codex = AgentConfig { cli: "codex".to_string(), ..AgentConfig::default() };
         for (queen_cli, spawn_cli, expected, forbidden) in [
             ("cursor", "codex", "curl.exe ", "curl "),
             ("codex", "cursor", "curl ", "curl.exe "),
@@ -25682,9 +26267,9 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         let evaluator = SessionController::build_evaluator_prompt("p-session", &cursor, &qa, 0, "D:/Workspace", true, project);
         assert!(evaluator.contains("curl.exe -X POST"));
         assert!(evaluator.contains("\"cli\":\"codex\""));
-        let prince = SessionController::build_prince_prompt("p-session", &cursor, &codex, "D:/Workspace", WorkspaceStrategy::SharedCell, true, project);
+        let prince = SessionController::build_prince_prompt("p-session", &cursor, "D:/Workspace", WorkspaceStrategy::SharedCell, true, project);
         for line in prince.lines().filter(|line| line.contains("localhost:18800")) {
-            assert!(!line.contains("curl "), "Prince executor must win over fixer CLI: {line}");
+            assert!(!line.contains("curl "), "Prince must use its executor's curl command: {line}");
         }
     }
 

@@ -45,10 +45,21 @@ impl ProviderTierLadder {
     }
 }
 
+fn default_antigravity_tier_ladder() -> ProviderTierLadder {
+    ProviderTierLadder {
+        low: "agy-gemini-4-neon-low".to_string(),
+        medium: "agy-gemini-4-neon-medium".to_string(),
+        high: "agy-gemini-4-neon-high".to_string(),
+        critical: "agy-gemini-pro-orchestrator-neon".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct TierLadder {
     pub claude: ProviderTierLadder,
     pub codex: ProviderTierLadder,
+    #[serde(default = "default_antigravity_tier_ladder")]
+    pub antigravity: ProviderTierLadder,
 }
 
 impl TierLadder {
@@ -57,6 +68,7 @@ impl TierLadder {
         match provider {
             "claude" => Some(self.claude.preset_id(tier)),
             "codex" => Some(self.codex.preset_id(tier)),
+            "antigravity" => Some(self.antigravity.preset_id(tier)),
             _ => None,
         }
     }
@@ -125,6 +137,7 @@ struct TierLadderDocumentPatch {
 struct TierLadderPatch {
     claude: Option<ProviderTierLadderPatch>,
     codex: Option<ProviderTierLadderPatch>,
+    antigravity: Option<ProviderTierLadderPatch>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1076,6 +1089,27 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
         "gemini-3.8-flash-high",
         0
     ),
+    preset!(
+        "antigravity",
+        "agy-gemini-pro-orchestrator",
+        "Gemini Pro Orchestrator (Carbon → Hydrogen)",
+        "gemini-pro-orchestrator",
+        3
+    ),
+    preset!(
+        "antigravity",
+        "agy-gemini-pro-orchestrator-neon",
+        "Gemini Pro Orchestrator (Neon)",
+        "gemini-pro-orchestrator-neon",
+        3
+    ),
+    preset!(
+        "antigravity",
+        "agy-gemini-pro-orchestrator-argon",
+        "Gemini Pro Orchestrator (Argon)",
+        "gemini-pro-orchestrator-argon",
+        3
+    ),
 
 ];
 
@@ -1243,6 +1277,7 @@ fn parse_ladder(source: &str) -> Result<TierLadder, LadderLoadError> {
         })?;
     validate_provider("claude", &document.tier_ladder.claude)?;
     validate_provider("codex", &document.tier_ladder.codex)?;
+    validate_provider("antigravity", &document.tier_ladder.antigravity)?;
     Ok(document.tier_ladder)
 }
 
@@ -1279,6 +1314,15 @@ fn apply_project_override(
         apply_provider_patch(
             "codex",
             &mut ladder.codex,
+            provider_patch,
+            source_path,
+            issues,
+        );
+    }
+    if let Some(provider_patch) = patch.antigravity {
+        apply_provider_patch(
+            "antigravity",
+            &mut ladder.antigravity,
             provider_patch,
             source_path,
             issues,
@@ -1363,7 +1407,11 @@ fn warn_if_non_monotone(
     source_ref: &str,
     issues: &mut Vec<TierLadderResolutionIssue>,
 ) {
-    for (provider, provider_ladder) in [("claude", &ladder.claude), ("codex", &ladder.codex)] {
+    for (provider, provider_ladder) in [
+        ("claude", &ladder.claude),
+        ("codex", &ladder.codex),
+        ("antigravity", &ladder.antigravity),
+    ] {
         let cells = provider_ladder.cells();
         let ranks = cells.map(|(_, preset_id)| {
             expand_preset(provider, preset_id)
@@ -1510,6 +1558,47 @@ mod tests {
     }
 
     #[test]
+    fn embedded_ladder_resolves_antigravity_tier_row_and_keeps_legacy_institutional_compat() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join(".ai-docs")).unwrap();
+        let resolved = resolve_tier_ladder(project.path(), None);
+
+        let expected = [
+            (TaskTier::Low, "gemini-4-neon-low"),
+            (TaskTier::Medium, "gemini-4-neon-medium"),
+            (TaskTier::High, "gemini-4-neon-high"),
+            (TaskTier::Critical, "gemini-pro-orchestrator-neon"),
+        ];
+        for (tier, model) in expected {
+            let cell = resolved.resolve_tier("antigravity", tier).unwrap();
+            assert_eq!(cell.model, model);
+            assert!(cell.flags.is_empty());
+        }
+        assert!(
+            !resolved
+                .issues
+                .iter()
+                .any(|issue| issue.kind == TierLadderResolutionIssueKind::NonMonotone),
+            "embedded antigravity row must be monotone"
+        );
+
+        // Pre-PR institutional ladder lacking `antigravity` must still parse cleanly.
+        let legacy_ladder = r#"---
+{
+  "tier_ladder": {
+    "claude": { "low": "claude-haiku-5-5", "medium": "claude-sonnet-5-5", "high": "opus-high", "critical": "fable-high" },
+    "codex": { "low": "codex-gpt-6-luna-medium", "medium": "codex-gpt-6-2-sol-medium", "high": "codex-gpt-6-2-sol-xhigh", "critical": "codex-gpt-6-2-sol-max" }
+  }
+}
+---"#;
+        let parsed = parse_ladder(legacy_ladder).unwrap();
+        assert_eq!(
+            parsed.preset_id("antigravity", TaskTier::Critical),
+            Some("agy-gemini-pro-orchestrator-neon")
+        );
+    }
+
+    #[test]
     fn embedded_default_ladder_pins_codex_critical_to_sol_max_and_excludes_astra() {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(".ai-docs")).unwrap();
@@ -1639,16 +1728,19 @@ mod tests {
             assert_eq!(expansion.resolved.flags, preset.flags.to_vec());
         }
 
-        assert_eq!(preset_catalogue().len(), 111);
+        assert_eq!(preset_catalogue().len(), 114);
         assert_eq!(
             provider_counts,
             std::collections::BTreeMap::from([
-                ("antigravity", 17),
+                ("antigravity", 20),
                 ("claude", 21),
                 ("codex", 68),
                 ("cursor", 5),
             ])
         );
+        assert!(ids.contains("agy-gemini-pro-orchestrator"));
+        assert!(ids.contains("agy-gemini-pro-orchestrator-neon"));
+        assert!(ids.contains("agy-gemini-pro-orchestrator-argon"));
         assert!(ids.contains("codex-gpt-5-5-xhigh"));
         assert!(ids.contains("codex-gpt-5-4-xhigh"));
         assert!(ids.contains("codex-gpt-5-3-xhigh"));

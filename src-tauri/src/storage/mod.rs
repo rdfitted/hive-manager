@@ -523,6 +523,62 @@ impl SessionStorage {
         Ok(())
     }
 
+    /// Additive per-session model preferences snapshot (#475), stored beside
+    /// `session.json` so legacy persisted session files and literals stay unchanged.
+    pub fn save_model_preferences_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: &crate::cli::model_preferences::ModelPreferencesSnapshot,
+    ) -> Result<(), StorageError> {
+        let dir = self.session_dir(session_id);
+        fs::create_dir_all(&dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut temp, snapshot)?;
+        temp.persist(dir.join("model-preferences.json"))
+            .map_err(|error| StorageError::Io(error.error))?;
+        Ok(())
+    }
+
+    pub fn load_model_preferences_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::cli::model_preferences::ModelPreferencesSnapshot>, StorageError> {
+        match fs::read(self.session_dir(session_id).join("model-preferences.json")) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Additive configured principal slots (`P1..Pn`) for bound-slot spawns (#475).
+    pub fn save_principal_slots(
+        &self,
+        session_id: &str,
+        slots: &[PersistedAgentConfig],
+    ) -> Result<(), StorageError> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let dir = self.session_dir(session_id);
+        fs::create_dir_all(&dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut temp, slots)?;
+        temp.persist(dir.join("principal-slots.json"))
+            .map_err(|error| StorageError::Io(error.error))?;
+        Ok(())
+    }
+
+    pub fn load_principal_slots(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PersistedAgentConfig>, StorageError> {
+        match fs::read(self.session_dir(session_id).join("principal-slots.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Create a new session directory structure
     pub fn create_session_dir(&self, session_id: &str) -> Result<PathBuf, StorageError> {
         let session_dir = self.session_dir(session_id);

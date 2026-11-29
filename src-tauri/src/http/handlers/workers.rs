@@ -21,7 +21,7 @@ use crate::http::error::ApiError;
 use crate::http::state::AppState;
 use crate::orchestrator::org_graph::definitions::role_prompt_template;
 use crate::orchestrator::work_graph::review::MULTI_LENS_REVIEW_TEMPLATE;
-use crate::orchestrator::work_graph::schema::TaskTier;
+use crate::orchestrator::work_graph::schema::{BindingRef, TaskTier};
 use crate::orchestrator::work_graph::{NodeKind, TaskGraph};
 use crate::pty::{AgentConfig, AgentRole, AgentStatus, WorkerRole};
 use crate::session::{AddWorkerError, AddWorkerRejectionReason, Session, SessionController};
@@ -335,36 +335,88 @@ fn parent_plan_task_id(state: &AppState, session_id: &str, parent_id: &str) -> O
 fn resolve_worker_execution_for_request(
     state: &AppState,
     session: &Session,
-    parent_id: Option<&str>,
-    task_id: Option<&str>,
-    requested_model: Option<&str>,
-    requested_flags: Option<&[String]>,
-) -> Option<ResolvedWorkerExecution> {
-    if !session.execution_policy.tier_policy.enabled {
-        return None;
+    graph: Option<&TaskGraph>,
+    request: &AddWorkerRequest,
+    bound_selection: Option<(&str, &str, &[String])>,
+) -> Result<Option<ResolvedWorkerExecution>, ApiError> {
+    let policy = &session.execution_policy.tier_policy;
+    if !policy.enabled {
+        return Ok(None);
     }
 
-    let actual_parent_id = parent_id
-        .map(ToString::to_string)
+    let actual_parent_id = request
+        .parent_id
+        .clone()
         .unwrap_or_else(|| format!("{}-queen", session.id));
-    let parent = session
+    let Some(parent) = session
         .agents
         .iter()
-        .find(|agent| agent.id == actual_parent_id)?;
+        .find(|agent| agent.id == actual_parent_id)
+    else {
+        return Ok(None);
+    };
+    let task_id = request.task_id.as_deref();
+    let is_queen = matches!(parent.role, AgentRole::Queen);
+    if let (true, Some((provider, model, flags))) = (is_queen, bound_selection) {
+        let (tier, mut source) = task_tier(policy, graph, task_id);
+        let (effective_model, flags) =
+            CliRegistry::resolve_model_and_flags(provider, Some(model), None, flags);
+        if request.cli.is_some() || request.model.is_some() || request.flags.is_some() {
+            source = TierResolutionSource::Override;
+        }
+        return Ok(Some(ResolvedWorkerExecution {
+            executed_as: ExecutedAs {
+                provider: provider.to_string(),
+                tier,
+                model: effective_model.unwrap_or_else(|| model.to_string()),
+                flags,
+                channel: ExecutionChannel::Hive,
+                source,
+            },
+            parent_tier: parent_tier(&parent.role, graph, None).0,
+        }));
+    }
+
     let provider = parent.config.cli.as_str();
     let parent_task_id = parent_plan_task_id(state, &session.id, &actual_parent_id);
-    let graph = read_tier_graph(state, &session.id);
-
-    resolve_worker_execution(
-        &session.execution_policy.tier_policy,
+    let mut execution = resolve_worker_execution(
+        policy,
         provider,
         &parent.role,
-        graph.as_ref(),
+        graph,
         parent_task_id.as_deref(),
         task_id,
-        requested_model,
-        requested_flags,
-    )
+        request.model.as_deref(),
+        request.flags.as_deref(),
+    );
+    let pinned_provider = request
+        .cli
+        .as_deref()
+        .or(bound_selection.map(|(provider, _, _)| provider));
+    if let Some(requested) =
+        pinned_provider.filter(|requested| *requested != provider && (execution.is_some() || !is_queen))
+    {
+        return Err(ApiError::conflict_with_details(
+            format!(
+                "Tier routing requires the parent provider `{provider}`. This dispatch pins `{requested}`."
+            ),
+            HashMap::from([
+                (
+                    "reason".to_string(),
+                    json!("cli_conflicts_with_inherited_provider"),
+                ),
+                ("requested_cli".to_string(), json!(requested)),
+                ("inherited_cli".to_string(), json!(provider)),
+            ]),
+        ));
+    }
+    if let (Some(execution), Some((_, model, flags))) = (execution.as_mut(), bound_selection) {
+        let (effective_model, flags) =
+            CliRegistry::resolve_model_and_flags(provider, Some(model), None, flags);
+        execution.executed_as.model = effective_model.unwrap_or_else(|| model.to_string());
+        execution.executed_as.flags = flags;
+    }
+    Ok(execution)
 }
 
 fn plan_task_id_from_task_file(path: &FsPath) -> Option<String> {
@@ -629,6 +681,132 @@ pub struct AddWorkerResponse {
     pub task_file: String,
 }
 
+/// Parse a 1-based principal slot reference (`P1`, `P2`, `worker-3`) into a 0-based index.
+fn parse_principal_slot_index(binding: &str) -> Option<usize> {
+    let trimmed = binding.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix('P')
+        .or_else(|| trimmed.strip_prefix('p'))
+    {
+        let index: usize = rest.parse().ok()?;
+        return index.checked_sub(1);
+    }
+    let prefix = "worker-";
+    if trimmed.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        let index: usize = trimmed[prefix.len()..].parse().ok()?;
+        return index.checked_sub(1);
+    }
+    None
+}
+
+fn binding_role_for_task<'a>(
+    graph: Option<&'a TaskGraph>,
+    task_id: Option<&str>,
+) -> Option<&'a str> {
+    let task_id = task_id?;
+    let node = graph?.nodes.iter().find(|node| node.id == task_id)?;
+    match &node.binding {
+        BindingRef::Role(role) => Some(role),
+        BindingRef::Zone(_) => None,
+    }
+}
+
+/// Spawn resolution order 1-5 (handoff §5):
+/// 1. Explicit request `cli`, `model`, `flags`
+/// 2. Bound plan slot via `task_id` + `BindingRef::Role` -> `principal_slots`
+/// 3. Session snapshot's role preference (`model_preferences_snapshot.roles`)
+/// 4. Session principal (`default_principal_*` / legacy `default_cli`)
+/// 5. Built-in default (`codex` / `CliRegistry::default_model("codex")`)
+fn resolve_worker_cli_model_flags(
+    requested_cli: Option<&str>,
+    requested_model: Option<&str>,
+    requested_flags: Option<&[String]>,
+    role_type: &str,
+    bound_role: Option<&str>,
+    bound_slot: Option<&AgentConfig>,
+    snapshot: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
+    principal_defaults: Option<&AgentConfig>,
+) -> (String, Option<String>, Vec<String>) {
+    let mut base: Option<(String, Option<String>, Vec<String>)> = None;
+
+    // Step 2: bound plan slot via task_id + BindingRef::Role
+    if let Some(slot) = bound_slot {
+        let model = slot
+            .model
+            .clone()
+            .or_else(|| CliRegistry::default_model(&slot.cli).map(ToString::to_string));
+        base = Some((slot.cli.clone(), model, slot.flags.clone()));
+    }
+
+    // Step 3: session snapshot role preference (never reads the live preference file)
+    if base.is_none() {
+        if let Some(snap) = snapshot {
+            let role_candidate = bound_role
+                .and_then(|role| snap.roles.get(role))
+                .and_then(|entry| entry.resolved.as_ref())
+                .or_else(|| {
+                    snap.roles
+                        .get(role_type)
+                        .and_then(|entry| entry.resolved.as_ref())
+                });
+            if let Some(resolved) = role_candidate {
+                base = Some((
+                    resolved.cli.clone(),
+                    Some(resolved.model.clone()),
+                    resolved.flags.clone(),
+                ));
+            }
+        }
+    }
+
+    // Step 4: session principal
+    if base.is_none() {
+        if let Some(defaults) = principal_defaults {
+            base = Some((
+                defaults.cli.clone(),
+                defaults.model.clone(),
+                defaults.flags.clone(),
+            ));
+        }
+    }
+
+    // Step 5: built-in default
+    let (base_cli, base_model, base_flags) = base.unwrap_or_else(|| {
+        (
+            "codex".to_string(),
+            CliRegistry::default_model("codex").map(ToString::to_string),
+            Vec::new(),
+        )
+    });
+
+    // Step 1: explicit request overrides
+    let inherits_base = match requested_cli {
+        None => true,
+        Some(requested) => requested == base_cli.as_str(),
+    };
+    let cli = requested_cli
+        .map(ToString::to_string)
+        .unwrap_or(base_cli);
+    let model = requested_model.map(ToString::to_string).or_else(|| {
+        if inherits_base {
+            base_model
+        } else {
+            CliRegistry::default_model(&cli).map(ToString::to_string)
+        }
+    });
+    let flags = requested_flags
+        .map(|flags| flags.to_vec())
+        .unwrap_or_else(|| {
+            if inherits_base {
+                base_flags
+            } else {
+                Vec::new()
+            }
+        });
+
+    (cli, model, flags)
+}
+
 /// POST /api/sessions/{id}/workers - Add a new worker to a session
 pub async fn add_worker(
     State(state): State<Arc<AppState>>,
@@ -637,85 +815,54 @@ pub async fn add_worker(
 ) -> Result<(StatusCode, Json<AddWorkerResponse>), ApiError> {
     validate_session_id(&session_id)?;
 
-    let AddWorkerRequest {
-        role_type,
-        label,
-        name,
-        description,
-        cli: requested_cli,
-        model: requested_model,
-        flags: requested_flags,
-        initial_task,
-        task_id,
-        parent_id,
-    } = req;
-
-    let principal_defaults = {
+    let (principal_defaults, session, principal_slots, prefs_snapshot) = {
         let controller = state.session_controller.read();
-        controller.get_session_principal_defaults(&session_id)
-    }
-    .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
-
-    let inherits_principal_defaults = match requested_cli.as_deref() {
-        None => true,
-        Some(requested) => requested == principal_defaults.cli.as_str(),
+        let defaults = controller.get_session_principal_defaults(&session_id);
+        let session = controller.get_session(&session_id);
+        let slots = controller.get_session_principal_slots(&session_id);
+        let snapshot = controller.get_session_model_preferences_snapshot(&session_id);
+        (defaults, session, slots, snapshot)
     };
-    let requested_cli_for_conflict = requested_cli.clone();
-    let mut cli = requested_cli.unwrap_or_else(|| principal_defaults.cli.clone());
+    let principal_defaults = principal_defaults
+        .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
+    let session = session
+        .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
+    let principal_slots = principal_slots.map_err(|_| {
+        ApiError::internal("Cannot read configured principal slots for this session")
+    })?;
+    let prefs_snapshot = prefs_snapshot.map_err(|_| {
+        ApiError::internal(crate::session::SessionController::FROZEN_MODEL_PREFERENCES_UNAVAILABLE)
+    })?;
+
+    let graph = (req.task_id.is_some() || session.execution_policy.tier_policy.enabled)
+        .then(|| read_tier_graph(&state, &session_id))
+        .flatten();
+    let bound_role = binding_role_for_task(graph.as_ref(), req.task_id.as_deref());
+    let bound_slot = bound_role
+        .and_then(parse_principal_slot_index)
+        .and_then(|index| principal_slots.get(index));
+    let (mut cli, mut model, mut flags) = resolve_worker_cli_model_flags(
+        req.cli.as_deref(),
+        req.model.as_deref(),
+        req.flags.as_deref(),
+        &req.role_type,
+        bound_role,
+        bound_slot,
+        prefs_snapshot.as_ref(),
+        Some(&principal_defaults),
+    );
     validate_cli(&cli)?;
-    let session = {
-        let controller = state.session_controller.read();
-        controller.get_session(&session_id)
-    }
-    .ok_or_else(|| ApiError::not_found(format!("Session {} not found", session_id)))?;
+    let bound_selection = bound_slot
+        .and(model.as_deref())
+        .map(|model| (cli.as_str(), model, flags.as_slice()));
     let tier_execution = resolve_worker_execution_for_request(
         &state,
         &session,
-        parent_id.as_deref(),
-        task_id.as_deref(),
-        requested_model.as_deref(),
-        requested_flags.as_deref(),
-    );
-    let mut model = requested_model.clone().or_else(|| {
-        if inherits_principal_defaults {
-            principal_defaults.model.clone()
-        } else {
-            CliRegistry::default_model(&cli).map(ToString::to_string)
-        }
-    });
-    let mut flags = requested_flags.clone().unwrap_or_else(|| {
-        if inherits_principal_defaults {
-            principal_defaults.flags.clone()
-        } else {
-            Vec::new()
-        }
-    });
+        graph.as_ref(),
+        &req,
+        bound_selection,
+    )?;
     if let Some(execution) = tier_execution.as_ref() {
-        // A sub-worker inherits its parent's provider, so tier routing overrides the
-        // resolved CLI. Silently discarding an *explicitly requested* CLI would hand the
-        // caller a worker on a different harness than it asked for, so surface the
-        // conflict instead of resolving it quietly.
-        if let Some(requested) = requested_cli_for_conflict.as_deref() {
-            if requested != execution.executed_as.provider.as_str() {
-                let mut details = HashMap::new();
-                details.insert(
-                    "reason".to_string(),
-                    json!("cli_conflicts_with_inherited_provider"),
-                );
-                details.insert("requested_cli".to_string(), json!(requested));
-                details.insert(
-                    "inherited_cli".to_string(),
-                    json!(execution.executed_as.provider),
-                );
-                return Err(ApiError::conflict_with_details(
-                    format!(
-                        "Tier routing is enabled and a sub-worker inherits its parent's provider `{}`,                          but `{requested}` was requested. Omit `cli` to inherit, or disable tier routing.",
-                        execution.executed_as.provider
-                    ),
-                    details,
-                ));
-            }
-        }
         cli = execution.executed_as.provider.clone();
         model = Some(execution.executed_as.model.clone());
         flags = execution.executed_as.flags.clone();
@@ -723,6 +870,17 @@ pub async fn add_worker(
     let dispatch_tiers = tier_execution
         .as_ref()
         .map(|execution| (execution.parent_tier, execution.executed_as.tier));
+
+    let AddWorkerRequest {
+        role_type,
+        label,
+        name,
+        description,
+        initial_task,
+        task_id,
+        parent_id,
+        ..
+    } = req;
 
     // Build role
     let role_label = label.unwrap_or_else(|| {
@@ -1984,5 +2142,639 @@ mod tests {
             rejection.reason,
             AddWorkerRejectionReason::ParentCannotParent
         );
+    }
+
+    #[tokio::test]
+    async fn bespoke_2_mid_hive_preference_file_edit_does_not_move_spawn() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let project = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.email=hive@example.com",
+                "-c",
+                "user.name=Hive Test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "bespoke 2 fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(project.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+
+        let storage_root = tempfile::tempdir().unwrap();
+        let pref_dir = tempfile::tempdir().unwrap();
+        let pref_path = pref_dir.path().join("model-preferences.json");
+        let initial_prefs = r#"{
+  "schema_version": 1,
+  "updated": "2026-11-28",
+  "roles": {
+    "master_planner": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "queen": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "principal_design": { "prefer": [ { "cli": "antigravity", "model": "gemini-4-neon-high", "effort": "high" } ] },
+    "principal_mechanical_or_large": { "prefer": [ { "cli": "antigravity", "model": "gemini-pro-orchestrator", "effort": "high" } ] }
+  },
+  "never": []
+}"#;
+        std::fs::write(&pref_path, initial_prefs).unwrap();
+
+        let (app, controller, _storage) =
+            crate::http::tests::setup_test_app_with_controller_at(storage_root.path().to_path_buf())
+                .await;
+        controller
+            .read()
+            .set_model_preferences_path_override(Some(pref_path.clone()));
+
+        let create_body = serde_json::json!({
+            "project_path": project.path().to_string_lossy(),
+            "mode": "hive",
+            "objective": "Bespoke 2 snapshot immutability test",
+            "worker_count": 1,
+            "with_evaluator": false,
+            "smoke_test": true,
+        });
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_bytes = axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+
+        // Mutate the live preference file AFTER session creation.
+        let edited_prefs = r#"{
+  "schema_version": 1,
+  "updated": "2026-11-29",
+  "roles": {
+    "master_planner": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "queen": { "prefer": [ { "cli": "claude", "model": "opus", "effort": "high" } ] },
+    "principal_design": { "prefer": [ { "cli": "codex", "model": "gpt-6.2-sol", "effort": "high" } ] },
+    "principal_mechanical_or_large": { "prefer": [ { "cli": "codex", "model": "gpt-6.2-sol", "effort": "medium" } ] }
+  },
+  "never": []
+}"#;
+        std::fs::write(&pref_path, edited_prefs).unwrap();
+
+        // Confirm the live file genuinely changed so this test cannot pass vacuously.
+        let live = controller.read().resolve_live_model_preferences();
+        assert_eq!(
+            live.roles["principal_mechanical_or_large"]
+                .resolved
+                .as_ref()
+                .unwrap()
+                .cli,
+            "codex"
+        );
+
+        // Spawn a worker for principal_mechanical_or_large with no explicit cli/model.
+        let spawn_body = serde_json::json!({
+            "role_type": "principal_mechanical_or_large",
+            "initial_task": "Verify snapshot immutability",
+        });
+        let spawn_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{session_id}/workers"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(spawn_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let spawn_status = spawn_resp.status();
+        let spawn_bytes = axum::body::to_bytes(spawn_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            spawn_status,
+            StatusCode::CREATED,
+            "bespoke_2 spawn failed: {}",
+            String::from_utf8_lossy(&spawn_bytes)
+        );
+        let spawned: Value = serde_json::from_slice(&spawn_bytes).unwrap();
+        let worker_id = spawned["worker_id"].as_str().unwrap();
+
+        let session = controller.read().get_session(&session_id).unwrap();
+        let worker = session
+            .agents
+            .iter()
+            .find(|agent| agent.id == worker_id)
+            .expect("spawned worker must exist");
+        assert_eq!(
+            worker.config.cli, "antigravity",
+            "spawn must read the frozen session snapshot, never the edited live file"
+        );
+        assert_eq!(
+            worker.config.model.as_deref(),
+            Some("gemini-pro-orchestrator")
+        );
+    }
+
+    #[tokio::test]
+    async fn bespoke_3_p3_bound_spawn_without_cli_gets_slot_3_agy_neon_high() {
+        use axum::{body::Body, http::Request};
+        use crate::orchestrator::work_graph::schema::{
+            NodeContract, NodeStatus, WorkNode,
+        };
+        use tower::ServiceExt;
+
+        let project = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.email=hive@example.com",
+                "-c",
+                "user.name=Hive Test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "bespoke 3 fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(project.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+        }
+
+        let storage_root = tempfile::tempdir().unwrap();
+        let (app, controller, storage) =
+            crate::http::tests::setup_test_app_with_controller_at(storage_root.path().to_path_buf())
+                .await;
+
+        // Mixed lineup [agy/carbon-high, codex/sol, agy/neon-high].
+        let create_body = serde_json::json!({
+            "project_path": project.path().to_string_lossy(),
+            "mode": "hive",
+            "objective": "Bespoke 3 bound-slot test",
+            "workers": [
+                { "cli": "antigravity", "model": "gemini-4-carbon-high", "flags": [] },
+                { "cli": "codex", "model": "gpt-6.2-sol", "flags": [] },
+                { "cli": "antigravity", "model": "gemini-4-neon-high", "flags": [] }
+            ],
+            "with_evaluator": false,
+            "smoke_test": true,
+        });
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_bytes = axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&create_bytes).unwrap();
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+
+        // Persist a work graph with task T3 bound to BindingRef::Role("P3").
+        let graph = TaskGraph::new(
+            vec![WorkNode::new(
+                "T3",
+                NodeKind::Task,
+                "Slot 3 work",
+                NodeContract::default(),
+                BindingRef::Role("P3".to_string()),
+                NodeStatus::Pending,
+            )],
+            Vec::new(),
+        );
+        StateManager::new(storage.session_dir(&session_id))
+            .write_work_graph(&graph)
+            .unwrap();
+
+        // Spawn with task_id = T3 and NO explicit cli/model.
+        let spawn_body = serde_json::json!({
+            "role_type": "backend",
+            "task_id": "T3",
+            "initial_task": "Execute T3 on bound slot P3",
+        });
+        let spawn_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{session_id}/workers"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(spawn_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let spawn_status = spawn_resp.status();
+        let spawn_bytes = axum::body::to_bytes(spawn_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            spawn_status,
+            StatusCode::CREATED,
+            "bespoke_2 spawn failed: {}",
+            String::from_utf8_lossy(&spawn_bytes)
+        );
+        let spawned: Value = serde_json::from_slice(&spawn_bytes).unwrap();
+        let worker_id = spawned["worker_id"].as_str().unwrap();
+
+        let session = controller.read().get_session(&session_id).unwrap();
+        let worker = session
+            .agents
+            .iter()
+            .find(|agent| agent.id == worker_id)
+            .expect("spawned worker must exist");
+        assert_eq!(worker.config.cli, "antigravity");
+        assert_eq!(
+            worker.config.model.as_deref(),
+            Some("gemini-4-neon-high"),
+            "P3-bound spawn without cli must receive slot 3 (gemini-4-neon-high), not slot 1 (gemini-4-carbon-high)"
+        );
+    }
+
+    #[test]
+    fn principal_slot_index_handles_unicode_and_ascii_prefixes() {
+        assert_eq!(parse_principal_slot_index("designéquipe"), None);
+        assert_eq!(parse_principal_slot_index("WORKER-3"), Some(2));
+        assert_eq!(parse_principal_slot_index("P1"), Some(0));
+        assert_eq!(parse_principal_slot_index("p2"), Some(1));
+        for invalid in ["P0", "WORKER-0", "worker-", "P"] {
+            assert_eq!(parse_principal_slot_index(invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_routing_keeps_the_queens_bound_slot_and_queued_tuple() {
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(true);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = true;
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::None;
+        session.execution_policy.tier_policy.ladder = enabled_policy().ladder;
+        session.execution_policy.tier_policy.ladder.insert(
+            "antigravity".to_string(),
+            crate::cli::resolve_tier_ladder(directory.path(), None),
+        );
+        let queen = &mut session.agents[0];
+        queen.id = "session-queen".to_string();
+        queen.role = AgentRole::Queen;
+        queen.parent_id = None;
+        queen.config.cli = "antigravity".to_string();
+        queen.config.model = Some("gemini-4-neon-high".to_string());
+
+        let slot_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ];
+        let mut configured_flags = slot_flags.clone();
+        configured_flags.push("--model=gpt-6-luna".to_string());
+        {
+            let controller = state.session_controller.read();
+            controller.set_session_principal_slots(
+                &session.id,
+                vec![
+                    queen.config.clone(),
+                    AgentConfig {
+                        cli: "codex".to_string(),
+                        model: Some("gpt-6.2-sol".to_string()),
+                        flags: configured_flags,
+                        ..AgentConfig::default()
+                    },
+                ],
+            ).unwrap();
+            controller.insert_test_session(session);
+        }
+
+        let mut bound = node("T-bound", NodeKind::Task, TaskTier::High);
+        bound.binding = BindingRef::Role("P2".to_string());
+        let mut unavailable_slot = node("T-unbound", NodeKind::Task, TaskTier::High);
+        unavailable_slot.binding = BindingRef::Role("P3".to_string());
+        let mut child = node("T-child", NodeKind::Task, TaskTier::Low);
+        child.binding = bound.binding.clone();
+        let mut override_child = node("T-override", NodeKind::Task, TaskTier::Low);
+        override_child.binding = bound.binding.clone();
+        StateManager::new(state.storage.session_dir("session"))
+            .write_work_graph(&TaskGraph::new(
+                vec![bound, unavailable_slot, child, override_child],
+                Vec::new(),
+            ))
+            .unwrap();
+
+        let post = |body: Value| {
+            add_worker(
+                State(Arc::clone(&state)),
+                Path("session".to_string()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let (_, Json(bound)) = post(json!({ "role_type": "researcher", "task_id": "T-bound" }))
+            .await
+            .unwrap_or_else(|error| panic!("bound spawn: {}", error.message));
+        let (_, Json(unbound)) = post(json!({ "role_type": "researcher", "task_id": "T-unbound" }))
+            .await
+            .unwrap_or_else(|error| panic!("unbound spawn: {}", error.message));
+        for requested_cli in [Some("codex"), None] {
+            let conflict = post(json!({
+                "role_type": "researcher",
+                "task_id": "T-child",
+                "parent_id": unbound.worker_id,
+                "cli": requested_cli,
+            }))
+            .await
+            .expect_err("a non-Queen parent must keep its inherited provider");
+            assert_eq!(conflict.status, StatusCode::CONFLICT);
+            assert_eq!(
+                conflict.details.unwrap()["reason"],
+                "cli_conflicts_with_inherited_provider"
+            );
+        }
+
+        let (_, Json(child)) = post(json!({
+            "role_type": "researcher",
+            "task_id": "T-child",
+            "parent_id": bound.worker_id,
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("bound child spawn: {}", error.message));
+        let (_, Json(override_child)) = post(json!({
+            "role_type": "researcher",
+            "task_id": "T-override",
+            "parent_id": bound.worker_id,
+            "flags": [],
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("explicit flags spawn: {}", error.message));
+
+        let roster = state.session_controller.read().get_session("session").unwrap();
+        let queue = state.queue_manager.queue_snapshot("session").unwrap();
+        for (id, provider, model, flags, tier, source) in [
+            (
+                bound.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                slot_flags.clone(),
+                TaskTier::High,
+                TierResolutionSource::Node,
+            ),
+            (
+                unbound.worker_id,
+                "antigravity",
+                "gemini-4-neon-high",
+                Vec::new(),
+                TaskTier::High,
+                TierResolutionSource::Node,
+            ),
+            (
+                child.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                slot_flags,
+                TaskTier::Low,
+                TierResolutionSource::Node,
+            ),
+            (
+                override_child.worker_id,
+                "codex",
+                "gpt-6.2-sol",
+                Vec::new(),
+                TaskTier::Low,
+                TierResolutionSource::Override,
+            ),
+        ] {
+            let worker = roster.agents.iter().find(|agent| agent.id == id).unwrap();
+            assert_eq!(worker.config.cli, provider);
+            assert_eq!(worker.config.model.as_deref(), Some(model));
+            assert_eq!(worker.config.flags, flags);
+            let row = queue.rows.iter().find(|row| row.worker_id == id).unwrap();
+            assert_eq!(
+                row.payload["executed_as"],
+                json!(ExecutedAs {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    flags,
+                    tier,
+                    channel: ExecutionChannel::Hive,
+                    source,
+                })
+            );
+        }
+        assert_eq!(queue.rows.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn corrupt_principal_slots_fail_closed_before_worker_admission() {
+        use axum::response::IntoResponse;
+
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(false);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = true;
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::None;
+        session.default_model = Some("gpt-6-luna".into());
+        state.session_controller.read().insert_test_session(session);
+
+        let mut broken_task = node("T-broken", NodeKind::Task, TaskTier::Low);
+        broken_task.binding = BindingRef::Role("P2".into());
+        let mut legacy_task = node("T-legacy", NodeKind::Task, TaskTier::Low);
+        legacy_task.binding = broken_task.binding.clone();
+        let mut restored_task = node("T-restored", NodeKind::Task, TaskTier::Low);
+        restored_task.binding = broken_task.binding.clone();
+        let session_dir = state.storage.create_session_dir("session").unwrap();
+        StateManager::new(session_dir.clone())
+            .write_work_graph(&TaskGraph::new(
+                vec![broken_task, legacy_task, restored_task],
+                Vec::new(),
+            ))
+            .unwrap();
+
+        let post = |task_id: &str| {
+            add_worker(
+                State(Arc::clone(&state)),
+                Path("session".into()),
+                Json(serde_json::from_value(json!({
+                    "role_type": "researcher", "task_id": task_id,
+                })).unwrap()),
+            )
+        };
+        let sidecar = session_dir.join("principal-slots.json");
+        for is_directory in [false, true] {
+            if is_directory {
+                std::fs::create_dir(&sidecar).unwrap();
+            } else {
+                std::fs::write(&sidecar, b"{ invalid").unwrap();
+            }
+            let error = post("T-broken")
+                .await
+                .expect_err("unreadable configured slots must prevent admission");
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error": "Cannot read configured principal slots for this session"})
+            );
+            let session = state
+                .session_controller
+                .read()
+                .get_session("session")
+                .unwrap();
+            assert_eq!(session.agents.len(), 1);
+            assert_eq!(session.agents[0].id, "parent");
+            assert!(state
+                .queue_manager
+                .queue_snapshot("session")
+                .unwrap()
+                .rows
+                .is_empty());
+            if is_directory {
+                std::fs::remove_dir(&sidecar).unwrap();
+            } else {
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+        }
+
+        let legacy = post("T-legacy")
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(legacy.0, StatusCode::CREATED);
+        let slot_flags = ["-c", "model_reasoning_effort=\"high\""];
+        let slots: Vec<crate::storage::PersistedAgentConfig> = serde_json::from_value(json!([
+            {"cli": "codex", "flags": []},
+            {"cli": "codex", "model": "gpt-6.2-sol", "flags": slot_flags}
+        ]))
+        .unwrap();
+        state
+            .storage
+            .save_principal_slots("session", &slots)
+            .unwrap();
+        let restored = post("T-restored")
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(restored.0, StatusCode::CREATED);
+        let session = state.session_controller.read().get_session("session").unwrap();
+        for (Json(response), model, flags) in [
+            (legacy.1, "gpt-6-luna", &[][..]),
+            (restored.1, "gpt-6.2-sol", &slot_flags[..]),
+        ] {
+            let worker = session
+                .agents
+                .iter()
+                .find(|agent| agent.id == response.worker_id)
+                .unwrap();
+            assert_eq!(worker.config.cli, "codex");
+            assert_eq!(worker.config.model.as_deref(), Some(model));
+            assert_eq!(worker.config.flags, flags);
+        }
+    }
+
+    #[test]
+    fn tier_routing_for_antigravity_parent_resolves_agy_preset() {
+        use crate::orchestrator::work_graph::schema::{
+            NodeContract, NodeStatus, WorkNode,
+        };
+
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(true);
+        session.project_path = directory.path().to_path_buf();
+        session.agents[0].id = "session-queen".to_string();
+        session.agents[0].role = AgentRole::Queen;
+        session.agents[0].config.cli = "antigravity".to_string();
+        session.agents[0].config.model = Some("gemini-4-neon-high".to_string());
+        session.execution_policy.tier_policy.ladder.insert(
+            "antigravity".to_string(),
+            crate::cli::resolve_tier_ladder(directory.path(), None),
+        );
+
+        let graph = TaskGraph::new(
+            vec![
+                WorkNode::new(
+                    "T-high",
+                    NodeKind::Task,
+                    "High tier agy task",
+                    NodeContract::default(),
+                    BindingRef::Role("P1".to_string()),
+                    NodeStatus::Pending,
+                )
+                .with_tier(TaskTier::High),
+                WorkNode::new(
+                    "T-crit",
+                    NodeKind::Task,
+                    "Critical tier agy task",
+                    NodeContract::default(),
+                    BindingRef::Role("P2".to_string()),
+                    NodeStatus::Pending,
+                )
+                .with_tier(TaskTier::Critical),
+            ],
+            Vec::new(),
+        );
+        StateManager::new(state.storage.session_dir(&session.id))
+            .write_work_graph(&graph)
+            .unwrap();
+
+        let request = |task_id| {
+            serde_json::from_value(json!({
+                "role_type": "backend",
+                "parent_id": "session-queen",
+                "task_id": task_id,
+            }))
+            .unwrap()
+        };
+        let graph = read_tier_graph(&state, &session.id);
+        let high = resolve_worker_execution_for_request(
+            &state,
+            &session,
+            graph.as_ref(),
+            &request("T-high"),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message))
+        .expect("antigravity parent must resolve high tier");
+        assert_eq!(high.executed_as.provider, "antigravity");
+        assert_eq!(high.executed_as.model, "gemini-4-neon-high");
+        assert!(high.executed_as.flags.is_empty());
+
+        let critical = resolve_worker_execution_for_request(
+            &state,
+            &session,
+            graph.as_ref(),
+            &request("T-crit"),
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message))
+        .expect("antigravity parent must resolve critical tier");
+        assert_eq!(critical.executed_as.provider, "antigravity");
+        assert_eq!(critical.executed_as.model, "gemini-pro-orchestrator-neon");
+        assert!(critical.executed_as.flags.is_empty());
     }
 }

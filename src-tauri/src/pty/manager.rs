@@ -1197,10 +1197,13 @@ impl PtyManager {
         if expected.is_some_and(|expected| expected != current.id) {
             return Err(PtyError::NotFound(format!("{id} (runtime instance replaced)")));
         }
+        Ok((session, self.record_input_admission(id, current)))
+    }
+
+    fn record_input_admission(&self, id: &str, current: &mut Instance) -> InputAdmission {
         current.input_revision = current.input_revision.saturating_add(1);
         current.input_active = current.input_active.saturating_add(1);
-        let admission = InputAdmission { instances: Arc::clone(&self.instances), id: id.to_string(), instance: current.id };
-        Ok((session, admission))
+        InputAdmission { instances: Arc::clone(&self.instances), id: id.to_string(), instance: current.id }
     }
 
     pub fn write(&self, id: &str, data: &[u8]) -> Result<(), PtyError> {
@@ -1212,6 +1215,30 @@ impl PtyManager {
     pub fn write_instance(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<(), PtyError> {
         let (session, _admission) = self.admit_input_instance(id, Some(instance))?;
         session.write(data)
+    }
+
+    /// The seat writer serializes the final composer check and retry. Lifecycle
+    /// orders the claim against other admissions and retirement, then releases
+    /// before writing to the PTY.
+    pub(crate) fn retry_staged_submit(
+        &self, id: &str, fence: (uuid::Uuid, u64), staged: impl FnOnce() -> bool, claim: impl FnOnce() -> bool,
+    ) -> Result<bool, PtyError> {
+        let Some(session) = self.sessions.read().get(id).cloned() else { return Ok(false) };
+        session.retry_submit_if(|| {
+            if !staged() { return None; }
+            let _lifecycle = self.lifecycle.lock();
+            let mut instances = self.instances.write();
+            let current = instances.get_mut(id)?;
+            if fence != (current.id, current.input_revision) || current.input_active != 0 || !claim() {
+                return None;
+            }
+            Some(self.record_input_admission(id, current))
+        })
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn session_for_writer_test(&self, id: &str) -> Arc<PtySession> {
+        Arc::clone(self.sessions.read().get(id).expect("writer test PTY"))
     }
 
     pub fn submit_instance(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<PtySubmitResult, PtyError> {

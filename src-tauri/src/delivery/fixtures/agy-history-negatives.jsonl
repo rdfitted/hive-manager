@@ -1,0 +1,5 @@
+{"display":"Other workspace inject\n[hive-msg:a1b2c3d4]","timestamp":1795800005000,"workspace":"C:\\hive-test\\seat-2","conversationId":"00000000-0000-4000-8000-000000000002"}
+{"display":"Older timestamp inject\n[hive-msg:a1b2c3d4]","timestamp":1795790000000,"workspace":"C:\\hive-test\\seat-1","conversationId":"00000000-0000-4000-8000-000000000001"}
+{"display":"/status [hive-msg:a1b2c3d4]","timestamp":1795800010000,"workspace":"C:\\hive-test\\seat-1","conversationId":"00000000-0000-4000-8000-000000000001","type":"slash_command"}
+{"display":"CRLF line ending test\n[hive-msg:c41f0001]","timestamp":1795800015000,"workspace":"C:\\hive-test\\seat-1","conversationId":"00000000-0000-4000-8000-000000000001"}
+{"display":"Truncated partial write\n[hive-msg:a1b2c3d4]","workspace":"C:\\hive-test\\seat-1","timestamp":179580002

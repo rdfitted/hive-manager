@@ -753,6 +753,13 @@ impl PtySession {
     }
     // END SHARED SUBMIT KEYSTROKE PRIMITIVE
 
+    pub(super) fn retry_submit_if<T>(&self, admit: impl FnOnce() -> Option<T>) -> Result<bool, PtyError> {
+        let mut writer = self.writer.lock();
+        let Some(_admission) = admit() else { return Ok(false) };
+        Self::write_submit_keystroke_locked(&mut writer)?;
+        Ok(true)
+    }
+
     /// Deliver a payload inside a bracketed-paste envelope, then Enter as a discrete
     /// bare carriage return outside the envelope.
     ///
