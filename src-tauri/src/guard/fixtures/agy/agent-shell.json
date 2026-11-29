@@ -1,0 +1,22 @@
+{
+  "artifactDirectoryPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\16b28243-f85a-4199-96ed-e7d8ea25b052",
+  "conversationId": "16b28243-f85a-4199-96ed-e7d8ea25b052",
+  "cwd": "D:\\hive-guard-fixtures\\agy\\exp6\\6A_subagent_allow",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "",
+  "modelName": "gemini-3.8-flash-low",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "CommandLine": "cmd /c \"echo from_sub > marker_sub_6a.txt\"",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Create marker file"
+    },
+    "id": "call_5301916433359803533",
+    "name": "run_command"
+  },
+  "transcriptPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\16b28243-f85a-4199-96ed-e7d8ea25b052\\.system_generated\\logs\\transcript_full.jsonl",
+  "workspacePaths": [
+    "D:\\hive-guard-fixtures\\agy\\exp6\\6A_subagent_allow"
+  ]
+}

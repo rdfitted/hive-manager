@@ -2,6 +2,37 @@
 
 use super::{AgentLaunchSpec, AgentSignal, BootstrapContext, CliAdapter, LaunchCommand};
 
+pub(super) fn guard_args<'a>(
+    args: &[&'a str],
+    spec: &super::GuardSpawn<'_>,
+    hook: &super::GuardHook<'_>,
+) -> Result<(Vec<&'a str>, Vec<String>), String> {
+    let (args, mut settings) = super::take_settings(args, spec.cwd)?;
+    if args.iter().take_while(|arg| **arg != "--").any(|arg| {
+        matches!(arg.split('=').next(), Some("--bare" | "--safe-mode"))
+    }) || ["disableAllHooks", "allowManagedHooksOnly"].into_iter().any(|key| {
+        settings.get(key).and_then(serde_json::Value::as_bool) == Some(true)
+    }) {
+        return Err("the Claude launch options disable unmanaged hooks".into());
+    }
+    let hooks = settings.entry("hooks").or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().ok_or("caller Claude hooks must be a JSON object")?;
+    let pre_use = hooks.entry("PreToolUse").or_insert_with(|| serde_json::json!([]))
+        .as_array_mut().ok_or("caller Claude PreToolUse hooks must be a JSON array")?;
+    pre_use.push(serde_json::json!({
+        "hooks": [{
+            "type": "command",
+            "command": hook.executable,
+            "args": hook.args,
+            "timeout": 20,
+        }]
+    }));
+    let path = spec.state_dir.join(format!("guard-claude-{}.json", spec.seat));
+    super::write_settings(&path, &settings)?;
+    let path = path.to_str().ok_or("Claude guard settings path is not UTF-8")?;
+    Ok((args, vec!["--settings".into(), path.into()]))
+}
+
 /// Claude Code CLI adapter.
 ///
 /// Claude CLI-specific behavior:

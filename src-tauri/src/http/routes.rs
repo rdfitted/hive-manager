@@ -1,6 +1,6 @@
 use crate::cli::health as cli_health;
 use crate::http::handlers::{
-    actions, agents, agent_events, application_state, artifacts, cells, conversations, evaluator, events, health,
+    action_monitor, actions, agents, agent_events, application_state, artifacts, cells, conversations, evaluator, events, health,
     heartbeat_history, heartbeats, inject, knowledge, learnings, maintenance, planners, pty_buffer, queue, resolver, review,
     session_files,
     sessions, templates, work_graph, workers,
@@ -117,6 +117,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(resolver::launch_resolver),
         )
         .route("/api/sessions/{id}/stop", post(sessions::stop_session))
+        .route("/api/sessions/{id}/action-monitor", get(action_monitor::get_action_monitor))
+        .route("/api/sessions/{id}/tripwire", get(crate::http::handlers::tripwire::get_tripwire))
+        .route("/api/sessions/{id}/credential-broker/run", post(crate::cred_broker::http::run))
         .route("/api/sessions/{id}/close", post(sessions::close_session))
         .route("/api/sessions/{id}/continue", post(sessions::continue_after_planning))
         .route("/api/sessions/{id}/plan-ready", post(sessions::mark_plan_ready))

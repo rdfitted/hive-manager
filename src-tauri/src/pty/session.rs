@@ -543,7 +543,7 @@ impl PtySession {
         replay_capacity: usize,
     ) -> Result<Self, PtyError> {
         Self::new_deferred(_id, role, command, submit_policy, identity_env, args,
-            cwd, cols, rows, replay_capacity, &mut None)
+            cwd, cols, rows, replay_capacity, &mut None, &[])
     }
 
     pub(crate) fn new_deferred(
@@ -558,6 +558,7 @@ impl PtySession {
         rows: u16,
         replay_capacity: usize,
         cleanup: &mut Option<ConstructionCleanup>,
+        removed_env: &[String],
     ) -> Result<Self, PtyError> {
         use portable_pty::{CommandBuilder, PtySize};
         #[cfg(not(windows))]
@@ -645,6 +646,9 @@ impl PtySession {
             identity_env,
             &std::env::vars_os().collect::<Vec<_>>(),
         ).map_err(PtyError::SpawnError)?;
+        for name in removed_env {
+            cmd.env_remove(name);
+        }
 
         if let Some(dir) = cwd {
             cmd.cwd(dir);
@@ -2055,6 +2059,7 @@ while($true){
                 24,
                 8192,
                 &mut cleanup,
+                &[],
             )
             .expect("real new_deferred constructs the synthetic terminal"),
         );

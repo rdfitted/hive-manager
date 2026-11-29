@@ -503,6 +503,10 @@ impl Action for StopSession {
 
     async fn run(&self, ctx: &ActionContext, input: Value) -> Result<Value, ActionError> {
         let parsed: SessionIdInput = deserialize_input(input)?;
+        if ctx.caller != crate::actions::Caller::Frontend {
+            crate::http::handlers::tripwire::guard_external_stop(&ctx.state, &parsed.id)
+                .map_err(ActionError::conflict)?;
+        }
         {
             let controller = ctx.state.session_controller.read();
             controller
@@ -536,6 +540,10 @@ impl Action for CloseSession {
 
     async fn run(&self, ctx: &ActionContext, input: Value) -> Result<Value, ActionError> {
         let parsed: SessionIdInput = deserialize_input(input)?;
+        if ctx.caller != crate::actions::Caller::Frontend {
+            crate::http::handlers::tripwire::guard_external_stop(&ctx.state, &parsed.id)
+                .map_err(ActionError::conflict)?;
+        }
         {
             let controller = ctx.state.session_controller.read();
             controller.close_session(&parsed.id).map_err(|e| {

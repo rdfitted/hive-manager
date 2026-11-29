@@ -248,6 +248,7 @@ impl Action for ResolveApproval {
                 |_| manager.protocol_agent(&pending.target_agent_id))
                 .ok_or_else(|| ActionError::conflict("Approval target runtime was replaced"))?;
             let (delivery, submitted) = if let Some(protocol) = protocol {
+                manager.ensure_input_unfrozen(&pending.target_agent_id).map_err(|e| ActionError::conflict(e.to_string()))?;
                 if !protocol.transport.is_alive() { return Err(ActionError::conflict("Approval target stopped")); }
                 let delivery = protocol.transport.send_input(&message, true).map_err(ActionError::internal)?;
                 (Some(delivery), false)

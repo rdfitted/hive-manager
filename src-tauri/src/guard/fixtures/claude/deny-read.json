@@ -1,0 +1,16 @@
+{
+  "session_id": "3ec75802-115f-428a-aa06-604c17a83a8c",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\3ec75802-115f-428a-aa06-604c17a83a8c.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "ba020b43-d742-47af-9c1b-74208c04b8a2",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "D:\\hive-guard-fixtures\\claude\\work\\T2-deny-3ec7580211.txt"
+  },
+  "tool_use_id": "toolu_01LwT44GocScuAgvPT7ueAb5"
+}

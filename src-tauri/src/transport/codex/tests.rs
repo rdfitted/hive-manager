@@ -52,6 +52,7 @@ fn failed_completion_envelopes_emit_visible_error_and_keep_turn_end() {
                 command: "unused-fixture".into(),
                 server_args: vec![],
                 cwd: temp.path().into(),
+                removed_env: Vec::new(),
                 env: vec![],
                 model: None,
                 effort: None,
@@ -574,6 +575,7 @@ fn g15_startup_cancel_and_shim_tree_stop_and_natural_exit() {
                         .into_owned(),
                 ],
                 cwd: temp.path().into(),
+                removed_env: Vec::new(),
                 env: vec![
                     ("OPENAI_API_KEY".into(), "synthetic".into()),
                     ("CODEX_API_KEY".into(), "synthetic".into()),
@@ -786,7 +788,7 @@ fn g53_live_process_cleanup_fails_and_retains_exact_client_until_verified_exit()
     client.spawn(&fixture_powershell(), &[
         "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
         r#"Write-Output '{"method":"ready","type":"ready"}'; Start-Sleep -Seconds 600"#.into(),
-    ], temp.path(), &[], Arc::new(move |_| { observed.store(true, Ordering::SeqCst); })).unwrap();
+    ], temp.path(), &[], &[], Arc::new(move |_| { observed.store(true, Ordering::SeqCst); })).unwrap();
     wait_for_signal("synthetic cleanup process startup", || ready.load(Ordering::SeqCst));
     let error = client.stop_with_cleanup(|child, tree| {
         crate::transport::process::wait_for_child_exit(child, tree, Ok(()), Duration::ZERO)
@@ -799,4 +801,52 @@ fn g53_live_process_cleanup_fails_and_retains_exact_client_until_verified_exit()
     }).unwrap();
     client.stop_with_cleanup(|_, _| panic!("verified stop must release the child handle")).unwrap();
     client.stop().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn broker_reserved_environment_keys_do_not_reach_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let options = CodexOptions {
+        command: fixture_powershell(),
+        server_args: vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            r#"
+$checks = [ordered]@{
+    method = 'fixture/env'
+    inherited_removed = ($null -eq [Environment]::GetEnvironmentVariable('PATH', 'Process'))
+    supplied_removed = ($null -eq [Environment]::GetEnvironmentVariable('HIVE_FIXTURE_BROKER_RESERVED', 'Process'))
+    unrelated_kept = ([Environment]::GetEnvironmentVariable('HIVE_FIXTURE_BROKER_KEEP', 'Process') -eq 'fixture')
+}
+[Console]::Out.WriteLine(($checks | ConvertTo-Json -Compress))
+[void][Console]::In.ReadLine()
+"#.into(),
+        ],
+        cwd: temp.path().into(),
+        env: vec![
+            ("HIVE_FIXTURE_BROKER_RESERVED".into(), "synthetic-value".into()),
+            ("HIVE_FIXTURE_BROKER_KEEP".into(), "fixture".into()),
+        ],
+        removed_env: Vec::new(),
+        model: None,
+        effort: None,
+        initial_prompt: None,
+        session_id: "fixture-session".into(),
+        agent_id: "fixture-worker".into(),
+    }
+    .with_removed_env(&["Path".into(), "HIVE_FIXTURE_BROKER_RESERVED".into()]);
+    assert!(std::env::var_os("PATH").is_some(), "fixture requires an inherited PATH");
+    let (send, receive) = std::sync::mpsc::channel();
+    let client = client::RpcClient::new();
+    client.spawn(&options.command, &options.server_args, &options.cwd, &options.env,
+        &options.removed_env, Arc::new(move |message| { let _ = send.send(message); }))
+        .unwrap();
+    let message = receive.recv_timeout(Duration::from_secs(15));
+    client.stop().unwrap();
+    let message = message.expect("child environment report");
+    assert_eq!(message["inherited_removed"], true);
+    assert_eq!(message["supplied_removed"], true);
+    assert_eq!(message["unrelated_kept"], true);
 }

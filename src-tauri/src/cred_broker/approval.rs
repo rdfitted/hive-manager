@@ -1,0 +1,269 @@
+use super::context::Context;
+use super::profile::{self, Tier};
+use super::{Failure, Result};
+use chrono::{DateTime, Duration, Utc};
+use ring::rand::SystemRandom;
+use ring::signature::{self, Ed25519KeyPair, KeyPair as _};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread;
+use uuid::Uuid;
+
+const DIR: &str = "credential-approvals";
+const APPROVAL_TTL_MINUTES: i64 = 3;
+static SIGNER: OnceLock<Result<Ed25519KeyPair>> = OnceLock::new();
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pending {
+    pub(crate) version: u32,
+    pub(crate) invocation_id: Uuid,
+    pub(crate) session: String,
+    pub(crate) seat: String,
+    pub(crate) profile: String,
+    pub(crate) tier: Tier,
+    pub(crate) command_index: usize,
+    pub(crate) command_label: String,
+    pub(crate) fingerprint: String,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) status: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    pending: Pending,
+    approved: bool,
+    signature: Vec<u8>,
+}
+
+fn signer() -> Result<&'static Ed25519KeyPair> {
+    SIGNER
+        .get_or_init(|| {
+            let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+                .map_err(|_| Failure::ApprovalUnavailable)?;
+            Ed25519KeyPair::from_pkcs8(document.as_ref()).map_err(|_| Failure::ApprovalUnavailable)
+        })
+        .as_ref()
+        .map_err(|error| *error)
+}
+
+pub(super) fn public_key() -> Result<Vec<u8>> {
+    Ok(signer()?.public_key().as_ref().to_vec())
+}
+
+pub(super) fn sign_response(material: &[u8]) -> Result<Vec<u8>> {
+    Ok(signer()?.sign(material).as_ref().to_vec())
+}
+
+pub(super) fn wait(
+    context: &Context,
+    profile: &str,
+    command_index: usize,
+    fingerprint: String,
+) -> Result<()> {
+    let pending = pending_record(
+        &context.session,
+        &context.seat,
+        profile,
+        command_index,
+        fingerprint,
+    );
+    let request = record(&context.state_dir, pending.invocation_id, "json");
+    publish(&request, &pending).map_err(|_| Failure::ApprovalUnavailable)?;
+    let outcome = await_decision(context, &pending);
+    if outcome.is_err() {
+        let _ = fs::remove_file(request);
+    }
+    outcome
+}
+
+fn pending_record(
+    session: &str,
+    seat: &str,
+    profile: &str,
+    command_index: usize,
+    fingerprint: String,
+) -> Pending {
+    let created_at = Utc::now();
+    Pending {
+        version: 1,
+        invocation_id: Uuid::new_v4(),
+        session: session.to_owned(),
+        seat: seat.to_owned(),
+        profile: profile.to_owned(),
+        tier: Tier::ProdWrite,
+        command_index,
+        command_label: command_label(profile, command_index),
+        fingerprint,
+        created_at,
+        expires_at: created_at + Duration::minutes(APPROVAL_TTL_MINUTES),
+        status: "pending".into(),
+    }
+}
+
+fn await_decision(context: &Context, pending: &Pending) -> Result<()> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(60 * APPROVAL_TTL_MINUTES as u64);
+    let decision = record(&context.state_dir, pending.invocation_id, "decision.json");
+    loop {
+        super::check_ready(context)?;
+        if Utc::now() >= pending.expires_at || std::time::Instant::now() >= deadline {
+            return Err(Failure::ApprovalExpired);
+        }
+        match File::open(&decision) {
+            Ok(file) => return consume(context, pending, decode(file)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => return Err(Failure::ApprovalUnavailable),
+        }
+    }
+}
+
+fn consume(context: &Context, pending: &Pending, decision: Decision) -> Result<()> {
+    let bytes = signing_material(pending, decision.approved)?;
+    let key = signature::UnparsedPublicKey::new(&signature::ED25519, &context.approval_key);
+    if pending != &decision.pending || key.verify(&bytes, &decision.signature).is_err() {
+        return Err(Failure::ApprovalUnavailable);
+    }
+    if !decision.approved {
+        return Err(Failure::ApprovalRejected);
+    }
+    let claimed = record(&context.state_dir, pending.invocation_id, "consumed");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(claimed)
+        .and_then(|file| file.sync_data())
+        .map_err(|_| Failure::ApprovalUnavailable)
+}
+
+/// Lane D calls this after operator authentication, using the binding displayed by the card.
+pub(crate) fn decide_reviewed(
+    state_dir: &Path,
+    invocation_id: Uuid,
+    expected_review_binding: &str,
+    approved: bool,
+) -> Result<()> {
+    let file = File::open(record(state_dir, invocation_id, "json"))
+        .map_err(|_| Failure::ApprovalUnavailable)?;
+    let pending: Pending = decode(file)?;
+    if pending.invocation_id != invocation_id || !pending.valid() {
+        return Err(Failure::ApprovalUnavailable);
+    }
+    if pending.review_binding() != expected_review_binding {
+        return Err(Failure::ApprovalMismatch);
+    }
+    let signature = signer()?
+        .sign(&signing_material(&pending, approved)?)
+        .as_ref()
+        .to_vec();
+    publish(
+        &record(state_dir, invocation_id, "decision.json"),
+        &Decision {
+            pending,
+            approved,
+            signature,
+        },
+    )
+    .map_err(|_| Failure::ApprovalUnavailable)
+}
+
+/// The card reads the same schema the broker binds to its signed decision.
+pub(crate) fn list_pending(state_dir: &Path) -> Result<Vec<Pending>> {
+    let files = match fs::read_dir(state_dir.join(DIR)) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(Failure::ApprovalUnavailable),
+    };
+    let mut pending = Vec::new();
+    for file in files.take(4096) {
+        let path = file.map_err(|_| Failure::ApprovalUnavailable)?.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            continue;
+        };
+        if record(state_dir, id, "decision.json").exists() {
+            continue;
+        }
+        let data: Pending = decode(File::open(path).map_err(|_| Failure::ApprovalUnavailable)?)?;
+        if id == data.invocation_id && data.valid() {
+            pending.push(data);
+        }
+    }
+    pending.sort_by_key(|row| row.created_at);
+    Ok(pending)
+}
+
+impl Pending {
+    pub(crate) fn review_binding(&self) -> String {
+        let bytes = serde_json::to_vec(&("hive.credential-approval.review.v1", self))
+            .expect("an approval record consists of serializable fields");
+        super::context::fingerprint(&bytes)
+    }
+
+    fn valid(&self) -> bool {
+        self.version == 1
+            && self.tier == Tier::ProdWrite
+            && self.status == "pending"
+            && profile::valid_label(&self.profile)
+            && self.command_index > 0
+            && self.command_label == command_label(&self.profile, self.command_index)
+            && self.fingerprint.len() == 64
+            && self
+                .fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && self.expires_at > Utc::now()
+            && self.expires_at - self.created_at == Duration::minutes(APPROVAL_TTL_MINUTES)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_pending(state_dir: &Path, session: &str, seat: &str) -> Result<Pending> {
+    let fingerprint = super::context::fingerprint(b"synthetic prod_write repo_env_file invocation");
+    let pending = pending_record(session, seat, "fixture_repo", 1, fingerprint);
+    publish(&record(state_dir, pending.invocation_id, "json"), &pending)
+        .map_err(|_| Failure::ApprovalUnavailable)?;
+    Ok(pending)
+}
+
+fn command_label(profile: &str, index: usize) -> String {
+    format!("Command {index} of production profile {profile}")
+}
+
+fn signing_material(pending: &Pending, approved: bool) -> Result<Vec<u8>> {
+    serde_json::to_vec(&("hive.credential-approval.v1", pending, approved))
+        .map_err(|_| Failure::ApprovalUnavailable)
+}
+
+fn record(state_dir: &Path, id: Uuid, suffix: &str) -> PathBuf {
+    state_dir.join(DIR).join(format!("{id}.{suffix}"))
+}
+
+fn decode<T: DeserializeOwned>(file: File) -> Result<T> {
+    let text = profile::read_text(file).map_err(|_| Failure::ApprovalUnavailable)?;
+    serde_json::from_str(&text).map_err(|_| Failure::ApprovalUnavailable)
+}
+
+fn publish(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing approval directory"))?;
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.as_file().sync_data()?;
+    file.persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|err| err.error)
+}

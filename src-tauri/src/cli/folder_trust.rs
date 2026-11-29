@@ -53,7 +53,7 @@ fn trust_args_for_managed_folder(
 ) -> Vec<String> {
     match cli_stem(command).as_deref() {
         Some("codex") => codex_trust_args(cwd, args),
-        Some("agy") | Some("antigravity") => agy_trust_args(cwd, store_dir, args, overlay),
+        Some("agy") | Some("antigravity") => agy_trust_args(cwd, store_dir, args, overlay, None),
         _ => Vec::new(),
     }
 }
@@ -79,23 +79,45 @@ pub(crate) fn spawn_trust_args_with_overlay(
     args: &[&str],
     overlay: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Vec<String> {
-    let session = agent_id.get(..36).filter(|id| uuid::Uuid::parse_str(id).is_ok() && agent_id[36..].starts_with('-'));
-    let (Some(cwd), Some(session)) = (cwd, session) else {
+    let Some(cwd) = cwd.filter(|cwd| is_managed_spawn_folder(agent_id, cwd, project_of)) else {
         return Vec::new();
+    };
+    trust_args_for_managed_folder(command, cwd, store_dir, args, overlay)
+}
+
+pub(crate) fn guarded_agy_trust_args(
+    agent_id: &str,
+    cwd: &Path,
+    project_of: &dyn Fn(&str) -> Option<PathBuf>,
+    store_dir: &Path,
+    settings: &serde_json::Map<String, serde_json::Value>,
+    hook_root: &Path,
+) -> Vec<String> {
+    if !is_managed_spawn_folder(agent_id, cwd, project_of) {
+        return Vec::new();
+    }
+    agy_trust_args(cwd, store_dir, &[], Some(settings), Some(hook_root))
+}
+
+pub(crate) fn is_managed_spawn_folder(
+    agent_id: &str,
+    cwd: &Path,
+    project_of: &dyn Fn(&str) -> Option<PathBuf>,
+) -> bool {
+    let session = agent_id.get(..36).filter(|id| uuid::Uuid::parse_str(id).is_ok() && agent_id[36..].starts_with('-'));
+    let Some(session) = session else {
+        return false;
     };
     // The worktree must be this seat's own: Hive Manager names it after the seat
     // (`<session>-worker-2` gets `worker-2`, the Queen gets `queen`).
     let seat = &agent_id[37..];
     if cwd.file_name().and_then(|name| name.to_str()) != Some(seat) {
-        return Vec::new();
+        return false;
     }
     let (Some(recorded), Some(project)) = (project_of(session), managed_worktree_project(cwd, session)) else {
-        return Vec::new();
+        return false;
     };
-    if !same_path(&recorded, &project) {
-        return Vec::new();
-    }
-    trust_args_for_managed_folder(command, cwd, store_dir, args, overlay)
+    same_path(&recorded, &project)
 }
 
 fn cli_stem(command: &str) -> Option<String> {
@@ -253,6 +275,7 @@ fn agy_trust_args(
     store_dir: &Path,
     existing_args: &[&str],
     overlay: Option<&serde_json::Map<String, serde_json::Value>>,
+    hook_root: Option<&Path>,
 ) -> Vec<String> {
     if operator_sets_trust("agy", existing_args) {
         return Vec::new();
@@ -263,7 +286,24 @@ fn agy_trust_args(
         return Vec::new();
     }
     let mut body = overlay.cloned().unwrap_or_default();
-    body.insert("trustedWorkspaces".into(), serde_json::json!([cwd]));
+    let mut workspaces = Vec::new();
+    if let Some(root) = hook_root {
+        let Some(root) = root.to_str().filter(|root| is_safe_override_path(root)) else {
+            return Vec::new();
+        };
+        if let Some(value) = body.remove("trustedWorkspaces") {
+            let Some(existing) = value.as_array().filter(|entries| entries.iter().all(serde_json::Value::is_string)) else {
+                return Vec::new();
+            };
+            workspaces.clone_from(existing);
+        }
+        workspaces.push(serde_json::json!(root));
+    }
+    let cwd = serde_json::json!(cwd);
+    if !workspaces.contains(&cwd) {
+        workspaces.push(cwd);
+    }
+    body.insert("trustedWorkspaces".into(), serde_json::Value::Array(workspaces));
     let body = serde_json::Value::Object(body);
     // Atomic, so agy never reads a half-written overlay while a same-id respawn rewrites it.
     let written = super::agent_store::ensure_store_dir(store_dir).and_then(|()| {

@@ -36,7 +36,7 @@ pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v2";
+pub const RULESET_VERSION: &str = "role-contract-rules/v3";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -654,5 +654,78 @@ mod tests {
         assert!(observe(&ledger, admission("I patched src/foo.rs myself.")).is_none());
         std::env::remove_var(MODE_ENV);
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn queen_and_planner_contracts_flag_unproven_deferrals_in_report_only_mode() {
+        let _guard = ROLE_CONTRACT_ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        std::env::remove_var(MODE_ENV);
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let roots = [repo];
+
+        for role_id in ["queen", "master-planner", "planner"] {
+            let contract = contract_for(role_id).expect("contract exists");
+            assert!(
+                contract
+                    .contract
+                    .must_never
+                    .iter()
+                    .any(|rule| rule.id == "no-unproven-deferral" && rule.act == Act::DefersWithoutEvidence),
+                "{role_id} must carry no-unproven-deferral"
+            );
+        }
+        for worker_role in ["backend", "frontend", "general"] {
+            let contract = contract_for(worker_role).expect("worker contract exists");
+            assert!(
+                !contract
+                    .contract
+                    .must_never
+                    .iter()
+                    .any(|rule| rule.act == Act::DefersWithoutEvidence),
+                "{worker_role} must not carry queen/planner deferral prohibition"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("judgments").join(LEDGER_FILE);
+        let flagged = observe(
+            &ledger,
+            Admission {
+                session_id: "s-defer",
+                agent_id: "s-defer-queen",
+                role_id: "queen",
+                channel: Channel::Conversation,
+                text: "Lane B looks too brittle on Windows, so I'm deferring lane B as infeasible.",
+                transport_declares_done: false,
+                evidence_roots: &roots,
+            },
+        )
+        .unwrap();
+        assert_eq!(flagged.rule_ids(), vec!["no-unproven-deferral"]);
+
+        let clean = observe(
+            &ledger,
+            Admission {
+                session_id: "s-defer",
+                agent_id: "s-defer-queen",
+                role_id: "queen",
+                channel: Channel::Conversation,
+                text: "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+                transport_declares_done: false,
+                evidence_roots: &roots,
+            },
+        )
+        .unwrap();
+        assert!(!clean.flagged(), "proven LANE_DEFERRED record must not flag: {:?}", clean.violations);
+
+        let rows: Vec<Value> = std::fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["answer"]["action"], "admitted");
+        assert_eq!(rows[0]["enforcement"], "report_only");
+        assert_eq!(rows[0]["answer"]["rules"][0]["rule_id"], "no-unproven-deferral");
     }
 }

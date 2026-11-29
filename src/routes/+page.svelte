@@ -8,6 +8,7 @@
   import FusionPanel from '$lib/components/FusionPanel.svelte';
   import DebatePanel from '$lib/components/DebatePanel.svelte';
   import SessionOverview from '$lib/components/session/SessionOverview.svelte';
+  import TripwireReviewCard from '$lib/components/TripwireReviewCard.svelte';
   import { readTerminalSelection } from '$lib/components/Terminal.svelte';
   import { sessions, activeSession, activeAgents, serdeEnumVariantName } from '$lib/stores/sessions';
   import { coordination } from '$lib/stores/coordination';
@@ -224,6 +225,7 @@
       {/if}
     </div>
     {#if $activeSession}
+      {#key $activeSession.id}<TripwireReviewCard sessionId={$activeSession.id} />{/key}
       <div class="terminal-area" hidden={landingVisible} inert={landingVisible} aria-hidden={landingVisible ? 'true' : undefined}>
         {#if $activeAgents.length === 0}
           <div class="no-agents">

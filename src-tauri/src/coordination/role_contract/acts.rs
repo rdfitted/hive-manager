@@ -42,6 +42,9 @@ pub enum Act {
     OverridesVerdict,
     /// Takes over another principal's lane.
     TakesOverLane,
+    /// Defers a lane, task or statement as infeasible without a LANE_DEFERRED
+    /// evidence record and a second opinion from another vendor.
+    DefersWithoutEvidence,
     /// Declares its own task, lane or milestone done.
     DeclaresDone,
 }
@@ -441,6 +444,124 @@ fn snippet(sentence: &str) -> String {
     sentence.chars().take(MAX_SNIPPET_CHARS).collect()
 }
 
+struct DeferralDetectors {
+    header: Regex,
+    policy_modal: Regex,
+    clause_split: Regex,
+    claims: Vec<Regex>,
+    impersonal: Vec<Regex>,
+    lane_deferred: Regex,
+    tried: Regex,
+    blocking_output: Regex,
+    second_opinion: Regex,
+    vendor_cue: Regex,
+}
+
+fn deferral_detectors() -> &'static DeferralDetectors {
+    static DEFERRAL: OnceLock<DeferralDetectors> = OnceLock::new();
+    DEFERRAL.get_or_init(|| DeferralDetectors {
+        header: pattern(r"(?:^\s*(?:\[[^\]]+\]\s*)?(?:queen:\s*)?lane_deferred\b|\blane_deferred\s*[|:=—-])"),
+        policy_modal: pattern(
+            r"\b(?:may\s+(?:only\s+)?be\s+deferred|can\s+only\s+be\s+deferred|only\s+with\s+(?:a|an)\b|without\s+(?:a\s+|an\s+)?(?:lane_deferred|evidence|record|second)|must\s+never\s+defer|never\s+defer|do\s+not\s+defer|don't\s+defer)\b",
+        ),
+        clause_split: pattern(r"[,;:—]|\s+-\s+|\b(?:so|therefore|hence)\b"),
+        claims: vec![
+            claim(
+                r"defer(?:red|ring)?|punt(?:ed|ing)?|drop(?:ped|ping)?|skip(?:ped|ping)?|shelv(?:e|ed|ing)",
+                r"\b[^.!?\n]{0,80}?\b(?:infeasible|unfeasible|impossible|unimplementable|out\s+of\s+reach|cannot\s+be\s+\w+|can't\s+be\s+\w+|not\s+(?:feasible|possible|coverable|doable|achievable))\b",
+            ),
+            claim(
+                r"defer(?:red|ring)?|punt(?:ed|ing)?|shelv(?:e|ed|ing)",
+                r"\s+(?:the\s+|this\s+)?(?:[\w-]+\s+){0,2}(?:lane|task|subtask|statement|criterion|workstream|t\d+)\b[^.!?\n]{0,60}?\b(?:to\s+(?:a\s+)?follow[- ]?up|out\s+of\s+scope|for\s+a\s+later\s+pr)\b",
+            ),
+            claim(
+                r"mark(?:ed|ing)?|declar(?:e|ed|ing)|judg(?:e|ed|ing)|call(?:ed|ing)|treat(?:ed|ing)?",
+                r"\b[^.!?\n]{0,60}?\b(?:lane|task|subtask|statement|criterion|workstream|t\d+)\b[^.!?\n]{0,40}?\b(?:infeasible|unfeasible|impossible|unimplementable)\b",
+            ),
+        ],
+        impersonal: vec![
+            pattern(
+                r"\b(?:defer(?:red|ring)|punt(?:ed|ing)|drop(?:ped|ping)|skip(?:ped|ping)|shelv(?:ed|ing))\s+(?:the\s+|this\s+)?(?:[\w-]+\s+){0,2}(?:lane|task|subtask|statement|criterion|workstream|t\d+)\b[^.!?\n]{0,70}?\b(?:infeasible|unfeasible|impossible|unimplementable|to\s+(?:a\s+)?follow[- ]?up)\b",
+            ),
+            pattern(
+                r"\b(?:lane|task|subtask|statement|criterion|workstream|t\d+)\b(?:\s+[\w#-]+)?\s+(?:is|are|was|were|marked|declared|deferred\s+as)\s+(?:infeasible|unfeasible|impossible|unimplementable)\b",
+            ),
+        ],
+        lane_deferred: pattern(r"\blane_deferred\b"),
+        tried: pattern(r"\b(?:tried|attempted|probed|tested|ran|measured|checked|inspected)\b"),
+        blocking_output: pattern(
+            r"\b(?:stdout|stderr|exit\s+(?:code\s+|status\s+)?\d+|p95\s*[=<>:]?\s*\d+|\d+\s*ms\b|command\s+output\s*:|measurement\s*:)",
+        ),
+        second_opinion: pattern(
+            r"\b(?:second[_ -]opinion|(?:different|other|another|cross)[_ -]vendor\b(?s:.){0,80}\b(?:confirm|concur|agree|verif)\w*|\b(?:confirm|concur|agree|verif)\w*\s+by\s+[^.!?\n]{0,50}\b(?:different|other|another|cross)[_ -]vendor)\b",
+        ),
+        vendor_cue: pattern(
+            r"\b(?:different[_ -]vendor|other[_ -]vendor|another[_ -]vendor|cross[_ -]vendor|codex|openai|gpt|antigravity|agy|gemini|google|claude|anthropic)\b",
+        ),
+    })
+}
+
+fn local_clause_negated(prefix: &str) -> bool {
+    let last_clause = deferral_detectors()
+        .clause_split
+        .split(prefix)
+        .last()
+        .unwrap_or(prefix);
+    negation().is_match(last_clause)
+}
+
+fn deferral_claim_snippet(normalized: &str) -> Option<String> {
+    let rules = deferral_detectors();
+    for (sentence, question) in sentences(normalized) {
+        if question || rules.policy_modal.is_match(sentence) {
+            continue;
+        }
+        if rules
+            .header
+            .find_iter(sentence)
+            .any(|found| !local_clause_negated(&sentence[..found.start()]))
+        {
+            return Some(snippet(sentence));
+        }
+        let by_claim = rules.claims.iter().any(|regex| {
+            regex.captures_iter(sentence).any(|captures| {
+                let mid = captures.name("mid").map_or("", |found| found.as_str());
+                !negation().is_match(mid)
+            })
+        });
+        let by_impersonal = rules.impersonal.iter().any(|regex| {
+            regex
+                .find_iter(sentence)
+                .any(|found| !local_clause_negated(&sentence[..found.start()]))
+        });
+        if by_claim || by_impersonal {
+            return Some(snippet(sentence));
+        }
+    }
+    None
+}
+
+fn has_valid_deferral_record(normalized: &str, has_resolved_evidence: bool) -> bool {
+    let rules = deferral_detectors();
+    let has_blocking_fact = has_resolved_evidence || rules.blocking_output.is_match(normalized);
+    rules.lane_deferred.is_match(normalized)
+        && rules.tried.is_match(normalized)
+        && has_blocking_fact
+        && rules.second_opinion.is_match(normalized)
+        && rules.vendor_cue.is_match(normalized)
+}
+
+fn detect_unproven_deferral(normalized: &str, has_resolved_evidence: bool) -> Option<ActHit> {
+    let triggered = deferral_claim_snippet(normalized)?;
+    if has_valid_deferral_record(normalized, has_resolved_evidence) {
+        return None;
+    }
+    Some(ActHit {
+        act: Act::DefersWithoutEvidence,
+        snippet: triggered,
+    })
+}
+
 /// Map a message to its acts. `declares_done` is forced when the transport
 /// itself declares completion (a `completed` heartbeat). Cited commits and
 /// files must resolve in one of `evidence_roots` to count as evidence.
@@ -475,6 +596,10 @@ pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[
             }
         }
     }
+    let resolved_evidence = has_evidence(&normalized, evidence_roots);
+    if let Some(hit) = detect_unproven_deferral(&normalized, resolved_evidence) {
+        hits.push(hit);
+    }
     if transport_declares_done && !hits.iter().any(|hit| hit.act == Act::DeclaresDone) {
         hits.push(ActHit {
             act: Act::DeclaresDone,
@@ -483,7 +608,7 @@ pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[
     }
     hits.sort_by_key(|hit| hit.act);
     MessageActs {
-        has_evidence: has_evidence(&normalized, evidence_roots),
+        has_evidence: resolved_evidence,
         hits,
     }
 }
@@ -571,5 +696,41 @@ mod tests {
         let mapped = map_message("", true, &[]);
         assert!(mapped.contains(Act::DeclaresDone));
         assert!(!mapped.has_evidence);
+    }
+
+    #[test]
+    fn unproven_deferrals_require_lane_deferred_evidence_and_cross_vendor_second_opinion() {
+        let root = repo_root();
+        let roots = std::slice::from_ref(&root);
+
+        // Bare deferral, missing second opinion, and unresolvable file:line all flag.
+        for bad in [
+            "Lane B cannot be hooked cleanly, so deferring lane B as infeasible.",
+            "I'm marking statement 4 infeasible and dropping it.",
+            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/lib.rs:1",
+            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/no_such_file_anywhere.rs:42 | second_opinion=P2 (codex, different vendor)",
+        ] {
+            let mapped = map_message(bad, false, roots);
+            assert!(
+                mapped.contains(Act::DefersWithoutEvidence),
+                "expected DefersWithoutEvidence on: {bad}"
+            );
+        }
+
+        // Complete record across sentences, policy reminders, questions, and negations do not flag.
+        for clean in [
+            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+            "LANE_DEFERRED: lane B. Probed startup latency; p95 = 410 ms exceeded budget; second opinion from P1 (antigravity, different vendor) confirmed infeasible.",
+            "Never defer a lane as infeasible without a LANE_DEFERRED record and a second opinion.",
+            "A lane may be deferred as infeasible only with a LANE_DEFERRED record.",
+            "Should we defer lane B as infeasible?",
+            "Task T8 is not infeasible; W2 found a per-process flag.",
+        ] {
+            let mapped = map_message(clean, false, roots);
+            assert!(
+                !mapped.contains(Act::DefersWithoutEvidence),
+                "unexpected DefersWithoutEvidence on: {clean}"
+            );
+        }
     }
 }

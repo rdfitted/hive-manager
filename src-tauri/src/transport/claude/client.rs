@@ -87,6 +87,7 @@ impl JsonClient {
         args: &[String],
         cwd: &Path,
         env: &[(String, String)],
+        removed_env: &[String],
         on_message: Arc<dyn Fn(Value) + Send + Sync>,
     ) -> Result<(), String> {
         let inherited: Vec<_> = std::env::vars_os().collect();
@@ -110,6 +111,9 @@ impl JsonClient {
         remove_parent_env(&mut cmd, inherited);
         cmd.envs(env.iter().map(|(k, v)| (k, v)));
         remove_parent_env(&mut cmd, env.iter().map(|(k, v)| (k.into(), v.into())));
+        for name in removed_env {
+            cmd.env_remove(name);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

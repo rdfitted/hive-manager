@@ -1,0 +1,19 @@
+{
+  "session_id": "9d638983-5560-4df6-9a24-2111c8419a91",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\9d638983-5560-4df6-9a24-2111c8419a91.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "19b1fb94-2634-4079-b62a-4b85697bdc2b",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Agent",
+  "tool_input": {
+    "description": "Read single-line file",
+    "prompt": "Use only the Read tool (no other tools) to read the file \"D:\\hive-guard-fixtures\\claude\\work\\T2-subagent-9d63898355.txt\". It contains a single line. Return that line verbatim as your entire response, with no extra commentary, quoting, or formatting. If the file can't be read, say exactly what error you got.",
+    "subagent_type": "general-purpose",
+    "run_in_background": false
+  },
+  "tool_use_id": "toolu_01V7vpZNmgkZNiHwTQB2yLKg"
+}

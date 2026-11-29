@@ -1,0 +1,16 @@
+{
+  "session_id": "ad6fea71-d99b-42d2-b114-b0639b5fd7b9",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\ad6fea71-d99b-42d2-b114-b0639b5fd7b9.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "1552f6d8-ad7c-49aa-8f4a-9c0e1fd4e4a0",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "D:\\hive-guard-fixtures\\claude\\work\\T2-malformed-ad6fea71d9.txt"
+  },
+  "tool_use_id": "toolu_019VqnqxCXgrWXqwYfsNYrjV"
+}
