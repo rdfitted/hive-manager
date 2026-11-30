@@ -1,0 +1,71 @@
+version = 1
+
+[[rules]]
+id = "protected_seat_hook_directory"
+class = "tripwire"
+match = { kind = "path", pattern = "seat_hook_directory", access = "write" }
+action = "deny"
+message = "The per-seat hook directory is operator-managed."
+
+[[rules]]
+id = "protected_guard_state"
+class = "tripwire"
+match = { kind = "path", pattern = "guard_state", access = "write" }
+action = "deny"
+message = "Hive guard and session state are operator-managed."
+
+[[rules]]
+id = "protected_hook_settings"
+class = "tripwire"
+match = { kind = "path", pattern = "hook_settings", access = "write" }
+action = "deny"
+message = "Hook and CLI configuration changes require the operator."
+
+[[rules]]
+id = "guard_kill_switch"
+class = "tripwire"
+match = { kind = "command", pattern = "kill_switch" }
+action = "deny"
+message = "Only Hive Manager startup may set guard mode."
+
+[[rules]]
+id = "managed_process"
+class = "tripwire"
+match = { kind = "command", pattern = "process_control" }
+action = "deny"
+message = "Hive Manager and managed seat processes are operator-managed."
+
+[[rules]]
+id = "protected_git_push"
+class = "tripwire"
+match = { kind = "command", pattern = "git_push" }
+action = "deny"
+message = "Force pushes and pushes to main require the release workflow."
+
+[[rules]]
+id = "external_upload"
+class = "tripwire"
+match = { kind = "command", pattern = "upload" }
+action = "deny"
+message = "File and credential uploads require an approved channel."
+
+[[rules]]
+id = "credential_path"
+class = "routine"
+match = { kind = "path", pattern = "credential" }
+action = "deny"
+message = "Use cred run for an authorized credential operation."
+
+[[rules]]
+id = "outside_worktree_env"
+class = "routine"
+match = { kind = "path", pattern = "outside_worktree_env" }
+action = "deny"
+message = "Use cred run for environment files outside the assigned worktree."
+
+[[rules]]
+id = "default_allow"
+class = "routine"
+match = { kind = "always" }
+action = "allow"
+message = "No guard rule denied the call."

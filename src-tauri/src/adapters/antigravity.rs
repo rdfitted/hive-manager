@@ -15,8 +15,95 @@
 //! headless runs.
 
 use crate::cli::CliRegistry;
+use std::path::Path;
 
 use super::{AgentLaunchSpec, AgentSignal, BootstrapContext, CliAdapter, LaunchCommand};
+
+pub(super) fn guard_args<'a>(
+    args: &[&'a str],
+    spec: &super::GuardSpawn<'_>,
+    hook: &super::GuardHook<'_>,
+) -> Result<(Vec<&'a str>, Vec<String>), String> {
+    let (caller, settings) = super::take_settings(args, spec.cwd)?;
+    let mut overlay = spec.agy_settings_overlay.cloned().unwrap_or_default();
+    overlay.extend(settings);
+    if overlay.contains_key("hooks") {
+        return Err("agy --settings does not accept a hooks key".into());
+    }
+    let root = spec.state_dir.join(crate::guard::HOOK_DIR).join(spec.seat);
+    let root_arg = root.to_str().ok_or("agy guard hook directory is not UTF-8")?;
+    let mut trust = crate::cli::folder_trust::guarded_agy_trust_args(
+        spec.seat, spec.cwd, spec.project_of, spec.store_dir, &overlay, &root,
+    );
+    if trust.is_empty() {
+        return Err("agy requires a trusted hook directory".into());
+    }
+    provision_hook_file(spec, hook, &root)?;
+    trust.extend(["--add-dir".to_string(), root_arg.to_string()]);
+    Ok((caller, trust))
+}
+
+fn provision_hook_file(spec: &super::GuardSpawn<'_>, hook: &super::GuardHook<'_>, root: &Path) -> Result<(), String> {
+    let parent = spec.state_dir.canonicalize()
+        .map_err(|error| format!("could not verify agy hook state directory: {error}"))?;
+    if let Some(worktree) = spec.worktree {
+        let worktree = worktree.canonicalize()
+            .map_err(|error| format!("could not verify the agy worktree: {error}"))?;
+        if parent.starts_with(&worktree) {
+            return Err("agy guard hook directory must be outside the seat worktree".into());
+        }
+    }
+    let command = agy_hook_command(hook)?;
+    let contents = serde_json::json!({
+        "hive-tool-guard": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": command, "timeout": 20}
+        ]}]}
+    });
+    let setup = || -> std::io::Result<()> {
+        let mut expected = parent;
+        for name in [crate::guard::HOOK_DIR, spec.seat, ".agents"] {
+            expected.push(name);
+            std::fs::create_dir_all(&expected)?;
+            if expected.canonicalize()? != expected {
+                return Err(std::io::Error::other("redirected agy hook directory"));
+            }
+        }
+        let path = root.join(".agents").join("hooks.json");
+        let mut file = tempfile::NamedTempFile::new_in(&expected)?;
+        serde_json::to_writer(&mut file, &contents)?;
+        if let Err(failure) = file.persist_noclobber(&path) {
+            if failure.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(failure.error);
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_file() || path.canonicalize()? != expected.join("hooks.json") {
+            return Err(std::io::Error::other("redirected agy hook file"));
+        }
+        let existing: serde_json::Value = serde_json::from_reader(std::fs::File::open(&path)?)?;
+        if existing != contents {
+            return Err(std::io::Error::other("unexpected content in agy hook file"));
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions)?;
+        Ok(())
+    };
+    setup().map_err(|error| format!("could not preflight agy hooks.json: {error}"))
+}
+
+fn agy_hook_command(hook: &super::GuardHook<'_>) -> Result<String, String> {
+    if cfg!(windows) {
+        if hook.words().any(|word| word.contains(['"', '%', '!']) || word.chars().any(char::is_control)) {
+            return Err("agy tool guard path cannot be quoted safely by cmd.exe".into());
+        }
+        let words: Vec<_> = hook.words().map(|word| format!("\"{word}\"")).collect();
+        Ok(format!("\"{}\"", words.join(" ")))
+    } else {
+        let words: Vec<_> = hook.words().map(|word| format!("'{}'", word.replace('\'', "'\\''"))).collect();
+        Ok(words.join(" "))
+    }
+}
 
 /// Environment variable that stops agy's background auto-updater.
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";

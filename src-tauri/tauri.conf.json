@@ -4,7 +4,7 @@
   "version": "0.75.0",
   "identifier": "com.rduff.hive-manager",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "cargo build --locked --manifest-path src-tauri/Cargo.toml --bin hive-guard && npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../build"

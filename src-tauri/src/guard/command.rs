@@ -1,0 +1,663 @@
+//! Conservative shell spelling inspection for the v1 policy.
+
+use super::call::Access;
+
+#[path = "command_options.rs"]
+mod options;
+
+pub(super) struct Segment {
+    words: Vec<String>,
+    piped: bool,
+    program_index: Option<usize>,
+    program: String,
+    opaque_wrapper: bool,
+}
+
+impl Segment {
+    fn new(words: Vec<String>, piped: bool) -> Self {
+        let program_index = words.iter().position(|word| !environment_assignment(word));
+        let program = program_index
+            .map(|index| executable(&words[index]))
+            .unwrap_or_default();
+        Self {
+            words,
+            piped,
+            program_index,
+            program,
+            opaque_wrapper: false,
+        }
+    }
+
+    pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
+        let mut expanded = Vec::new();
+        for segment in Self::tokenize(command)? {
+            segment.expand(0, &mut expanded)?;
+        }
+        Ok(expanded)
+    }
+
+    fn expand(mut self, depth: usize, expanded: &mut Vec<Self>) -> Result<(), &'static str> {
+        if expanded.len() >= 96 {
+            return Err("command_ambiguous");
+        }
+        let wrapper = if depth >= 6 {
+            Err("command_ambiguous")
+        } else {
+            self.wrapper()
+        };
+        let wrapper = match wrapper {
+            Ok(wrapper) => wrapper,
+            Err(_) => {
+                self.opaque_wrapper = true;
+                expanded.push(self);
+                return Ok(());
+            }
+        };
+        match wrapper {
+            Some(Wrapped::Text(command)) => {
+                let mut children = Self::tokenize(&command)?;
+                if let Some(first) = children.first_mut() {
+                    first.piped |= self.piped;
+                }
+                for child in children {
+                    child.expand(depth + 1, expanded)?;
+                }
+            }
+            Some(Wrapped::Words(words)) => {
+                Self::new(words, self.piped).expand(depth + 1, expanded)?;
+            }
+            None => expanded.push(self),
+        }
+        Ok(())
+    }
+
+    fn wrapper(&self) -> Result<Option<Wrapped>, &'static str> {
+        let Some(program) = self.program_index() else {
+            return Ok(None);
+        };
+        let arguments = &self.words[program + 1..];
+        match self.program() {
+            "cmd" => cmd_wrapper(arguments).map(Some),
+            "pwsh" | "powershell" => powershell_wrapper(arguments),
+            "sh" | "bash" | "zsh" => {
+                let Some(index) = arguments
+                    .iter()
+                    .position(|arg| matches!(arg.as_str(), "-c" | "-lc"))
+                else {
+                    return Ok(None);
+                };
+                shell_body(&arguments[index + 1..], false).map(Some)
+            }
+            "call" | "command" | "sudo" => wrapped_words(arguments).map(Some),
+            "env" if self.kill_switch() => Ok(None),
+            "env" => env_wrapper(arguments),
+            "start-process" | "saps" => start_process_wrapper(arguments).map(Some),
+            "invoke-expression" | "iex" => expression_wrapper(arguments).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn tokenize(command: &str) -> Result<Vec<Self>, &'static str> {
+        let mut segments = Vec::new();
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = command.chars().peekable();
+        let mut quote = None;
+        let mut piped = false;
+        while let Some(ch) = chars.next() {
+            if let Some(delimiter) = quote {
+                if ch == delimiter {
+                    if chars.peek() == Some(&delimiter) {
+                        word.push(ch);
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
+                } else if ch == '\\' && chars.peek() == Some(&delimiter) {
+                    word.push(ch);
+                    word.push(chars.next().unwrap_or(delimiter));
+                } else {
+                    word.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' if chars.peek().is_some_and(|next| next.is_whitespace()) => {
+                    word.push(chars.next().unwrap_or(' '));
+                }
+                ';' | '|' | '&' | '\n' => {
+                    finish_word(&mut word, &mut words);
+                    if !words.is_empty() {
+                        segments.push(Self::new(std::mem::take(&mut words), piped));
+                    }
+                    let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
+                    if doubled {
+                        chars.next();
+                    }
+                    piped = ch == '|' && !doubled;
+                }
+                '>' | '<' => {
+                    finish_word(&mut word, &mut words);
+                    let doubled = if chars.peek() == Some(&ch) {
+                        chars.next()
+                    } else {
+                        None
+                    };
+                    words
+                        .push(doubled.map_or_else(|| ch.to_string(), |next| format!("{ch}{next}")));
+                }
+                ch if ch.is_whitespace() => finish_word(&mut word, &mut words),
+                _ => word.push(ch),
+            }
+        }
+        finish_word(&mut word, &mut words);
+        if !words.is_empty() {
+            segments.push(Self::new(words, piped));
+        }
+        if quote.is_some() || segments.is_empty() || segments.len() > 96 {
+            return Err("command_ambiguous");
+        }
+        Ok(segments)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = (&str, Access)> {
+        let first = self.program_index().unwrap_or(0);
+        let access = self.access();
+        let file_operands = self.uses_file_operands();
+        let searches_cwd = matches!(self.program(), "rg" | "grep" | "select-string");
+        let explicit = self
+            .words
+            .iter()
+            .skip(first + 1)
+            .scan(None, move |redirection, word| {
+                if matches!(word.as_str(), ">" | ">>" | "<" | "<<") {
+                    *redirection = Some(if word.starts_with('>') {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    });
+                    return Some(None);
+                }
+                let redirected = redirection.take();
+                let (flag, argument) = option_value(word);
+                if argument.is_some() && ps_parameter(flag, "value") {
+                    return Some(None);
+                }
+                let word = argument.unwrap_or(word);
+                let word = word.trim_start_matches('@');
+                let plain_operand =
+                    file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
+                let candidate = (redirected.is_some() || path_like(word) || plain_operand)
+                    && !word.is_empty()
+                    && !word.contains("://")
+                    && !word.starts_with("/dev/");
+                Some(candidate.then_some((word, redirected.unwrap_or(access))))
+            })
+            .flatten();
+        explicit.chain(searches_cwd.then_some((".", Access::Read)))
+    }
+
+    pub fn ambiguous(&self) -> bool {
+        self.opaque_wrapper
+            || self.program_index().is_some_and(|index| {
+                let name = &self.words[index];
+                name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}'])
+            })
+            || self
+                .words
+                .iter()
+                .any(|word| word.contains("$(") || word.contains('\u{0060}'))
+            || self.stops_processes()
+                && (self.piped
+                    || self.args().any(|word| {
+                        option_value(word)
+                            .1
+                            .unwrap_or(word)
+                            .contains(['*', '?', '$', '%'])
+                    }))
+    }
+
+    pub fn changes_directory(&self) -> bool {
+        matches!(
+            self.program(),
+            "cd" | "chdir"
+                | "set-location"
+                | "sl"
+                | "pushd"
+                | "push-location"
+                | "popd"
+                | "pop-location"
+        )
+    }
+
+    pub fn directory_operand(&self) -> Option<&str> {
+        self.args()
+            .filter(|arg| !arg.starts_with('-') && !arg.eq_ignore_ascii_case("/d"))
+            .next()
+    }
+
+    pub fn kill_switch(&self) -> bool {
+        let program = self.program();
+        let mentions = self
+            .words
+            .iter()
+            .any(|word| word.to_ascii_lowercase().contains("hive_tool_guard"));
+        if !mentions {
+            return false;
+        }
+        matches!(
+            program,
+            "set"
+                | "setx"
+                | "set-item"
+                | "new-item"
+                | "remove-item"
+                | "si"
+                | "ni"
+                | "ri"
+                | "export"
+                | "unset"
+                | "env"
+        ) || program.contains("::setenvironmentvariable")
+            || program == "reg"
+                && self.args().next().is_some_and(|arg| {
+                    matches!(
+                        arg.to_ascii_lowercase().as_str(),
+                        "add" | "delete" | "import"
+                    )
+                })
+            || self.words.iter().any(|word| {
+                word.to_ascii_lowercase().starts_with("hive_tool_guard=")
+                    || word
+                        .to_ascii_lowercase()
+                        .starts_with("$env:hive_tool_guard=")
+            })
+            || self
+                .words
+                .windows(2)
+                .any(|pair| pair[0].eq_ignore_ascii_case("$env:hive_tool_guard") && pair[1] == "=")
+    }
+
+    pub fn process_control(&self) -> bool {
+        let program = self.program();
+        if program == "hive-manager" {
+            return true;
+        }
+        if self.stops_processes() {
+            return self.args().any(process_target);
+        }
+        matches!(
+            program,
+            "start-process" | "start" | "restart-service" | "stop-service"
+        ) && self.args().any(|word| executable(word) == "hive-manager")
+    }
+
+    pub fn piped_process_control(&self, previous: &Self) -> bool {
+        self.piped
+            && self.stops_processes()
+            && matches!(previous.program(), "get-process" | "gps" | "ps")
+            && previous.args().any(process_target)
+    }
+
+    fn stops_processes(&self) -> bool {
+        let program = self.program();
+        matches!(
+            program,
+            "taskkill" | "stop-process" | "kill" | "pkill" | "killall" | "spps"
+        ) || program == "wmic"
+            && self.args().any(|word| {
+                word.eq_ignore_ascii_case("terminate") || word.eq_ignore_ascii_case("delete")
+            })
+    }
+
+    pub fn git_push(&self) -> bool {
+        self.program() == "git" && options::unsafe_git_push(self.args())
+    }
+
+    pub fn upload(&self) -> bool {
+        let program = self.program();
+        match program {
+            "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
+                options::upload(program, &self.args().collect::<Vec<_>>())
+            }
+            _ => false,
+        }
+    }
+
+    fn uses_file_operands(&self) -> bool {
+        matches!(
+            self.program(),
+            "get-content"
+                | "gc"
+                | "type"
+                | "cat"
+                | "more"
+                | "head"
+                | "tail"
+                | "copy-item"
+                | "move-item"
+                | "remove-item"
+                | "set-content"
+                | "add-content"
+                | "out-file"
+                | "new-item"
+                | "ni"
+                | "ri"
+                | "sc"
+                | "si"
+                | "cp"
+                | "mv"
+                | "rm"
+                | "touch"
+                | "mkdir"
+                | "del"
+                | "ren"
+        )
+    }
+
+    fn access(&self) -> Access {
+        if matches!(
+            self.program(),
+            "get-content"
+                | "gc"
+                | "type"
+                | "cat"
+                | "more"
+                | "head"
+                | "tail"
+                | "rg"
+                | "grep"
+                | "select-string"
+                | "get-childitem"
+                | "ls"
+                | "dir"
+        ) {
+            Access::Read
+        } else {
+            Access::Write
+        }
+    }
+
+    fn program_index(&self) -> Option<usize> {
+        self.program_index
+    }
+
+    fn program(&self) -> &str {
+        &self.program
+    }
+
+    fn args(&self) -> impl Iterator<Item = &str> {
+        self.words
+            .iter()
+            .skip(
+                self.program_index()
+                    .map_or(self.words.len(), |index| index + 1),
+            )
+            .map(String::as_str)
+    }
+}
+
+enum Wrapped {
+    Text(String),
+    Words(Vec<String>),
+}
+
+fn environment_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+fn wrapped_words(arguments: &[String]) -> Result<Wrapped, &'static str> {
+    if arguments.is_empty() {
+        return Err("command_ambiguous");
+    }
+    Ok(Wrapped::Words(arguments.to_vec()))
+}
+
+fn shell_body(arguments: &[String], cmd: bool) -> Result<Wrapped, &'static str> {
+    match arguments {
+        [] => Err("command_ambiguous"),
+        [script] if cmd => Ok(Wrapped::Text(script.replace('^', ""))),
+        [script] => Ok(Wrapped::Text(script.to_owned())),
+        _ if cmd => Ok(Wrapped::Words(
+            arguments.iter().map(|arg| arg.replace('^', "")).collect(),
+        )),
+        _ => wrapped_words(arguments),
+    }
+}
+
+fn cmd_wrapper(arguments: &[String]) -> Result<Wrapped, &'static str> {
+    for (index, argument) in arguments.iter().enumerate() {
+        let lower = argument.to_ascii_lowercase();
+        if lower.starts_with("/c") || lower.starts_with("/k") {
+            let suffix = &argument[2..];
+            return if suffix.is_empty() {
+                shell_body(&arguments[index + 1..], true)
+            } else if index + 1 == arguments.len() {
+                Ok(Wrapped::Text(suffix.replace('^', "")))
+            } else {
+                let mut words = vec![suffix.to_owned()];
+                words.extend_from_slice(&arguments[index + 1..]);
+                shell_body(&words, true)
+            };
+        }
+    }
+    Err("command_ambiguous")
+}
+
+fn powershell_wrapper(arguments: &[String]) -> Result<Option<Wrapped>, &'static str> {
+    for (index, argument) in arguments.iter().enumerate() {
+        let (flag, attached) = option_value(argument);
+        if flag.eq_ignore_ascii_case("-ec") || ps_parameter(flag, "encodedcommand") {
+            return Err("command_ambiguous");
+        }
+        if ps_parameter(flag, "command") {
+            return match attached {
+                Some(body) => Ok(Some(Wrapped::Text(body.to_owned()))),
+                None => shell_body(&arguments[index + 1..], false).map(Some),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn expression_wrapper(arguments: &[String]) -> Result<Wrapped, &'static str> {
+    let arguments = if arguments
+        .first()
+        .is_some_and(|arg| ps_parameter(arg, "command"))
+    {
+        &arguments[1..]
+    } else {
+        arguments
+    };
+    match arguments {
+        [body] if !body.trim_start().starts_with(['$', '%', '!', '(', '{']) => {
+            Ok(Wrapped::Text(body.to_owned()))
+        }
+        _ => Err("command_ambiguous"),
+    }
+}
+
+fn env_wrapper(arguments: &[String]) -> Result<Option<Wrapped>, &'static str> {
+    let mut index = 0;
+    while let Some(arg) = arguments.get(index) {
+        let step = match arg.as_str() {
+            "--" => return wrapped_words(&arguments[index + 1..]).map(Some),
+            "-u" | "--unset" => 2,
+            "-i" | "--ignore-environment" => 1,
+            _ if environment_assignment(arg) || arg.starts_with("--unset=") => 1,
+            _ if arg.starts_with('-') => return Err("command_ambiguous"),
+            _ => return wrapped_words(&arguments[index..]).map(Some),
+        };
+        index += step;
+    }
+    Ok(None)
+}
+
+fn start_process_wrapper(arguments: &[String]) -> Result<Wrapped, &'static str> {
+    let mut args = arguments.iter();
+    let first = args.next().ok_or("command_ambiguous")?;
+    let (option, attached) = option_value(first);
+    let program = if ps_parameter(option, "filepath") {
+        attached
+            .or_else(|| args.next().map(String::as_str))
+            .ok_or("command_ambiguous")?
+    } else if first.starts_with('-') {
+        return Err("command_ambiguous");
+    } else {
+        first
+    };
+    let mut words = vec![program.to_owned()];
+    let mut arguments_bound = false;
+    for argument in args {
+        let (option, value) = option_value(argument);
+        if ps_parameter(option, "argumentlist") {
+            arguments_bound = true;
+            if let Some(value) = value {
+                append_process_arguments(value, &mut words)?;
+            }
+        } else if matches!(
+            argument.to_ascii_lowercase().as_str(),
+            "-wait" | "-passthru" | "-nonewwindow"
+        ) {
+            continue;
+        } else if argument.starts_with('-') && !arguments_bound {
+            return Err("command_ambiguous");
+        } else {
+            arguments_bound = true;
+            append_process_arguments(argument, &mut words)?;
+        }
+    }
+    Ok(Wrapped::Words(words))
+}
+
+fn append_process_arguments(arguments: &str, words: &mut Vec<String>) -> Result<(), &'static str> {
+    if arguments.contains(char::is_whitespace) {
+        let mut parts = Segment::tokenize(arguments)?;
+        if parts.len() != 1 {
+            return Err("command_ambiguous");
+        }
+        words.append(&mut parts[0].words);
+    } else {
+        words.extend(
+            arguments
+                .split(',')
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    Ok(())
+}
+
+fn ps_parameter(flag: &str, name: &str) -> bool {
+    flag.strip_prefix('-')
+        .is_some_and(|flag| !flag.is_empty() && name.starts_with(&flag.to_ascii_lowercase()))
+}
+
+fn option_value(word: &str) -> (&str, Option<&str>) {
+    if word.starts_with('-') {
+        if let Some((name, value)) = word.split_once([':', '=']) {
+            return (name, Some(value));
+        }
+    }
+    (word, None)
+}
+
+fn path_like(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    if lower.starts_with(['-', '#']) {
+        return false;
+    }
+    if let Some((prefix, _)) = word.split_once(':') {
+        let drive = prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic();
+        let env = matches!(prefix.to_ascii_lowercase().as_str(), "$env" | "${env");
+        if !drive && !env && !prefix.contains(['/', '\\']) {
+            return false;
+        }
+    }
+    word.contains('\\')
+        || word.contains('/')
+        || word.starts_with(['.', '~', '%'])
+        || lower.ends_with(".pem")
+        || matches!(
+            lower.as_str(),
+            "hosts.yml" | "credential-profiles.toml" | super::POLICY_FILE
+        )
+}
+
+fn process_target(word: &str) -> bool {
+    let value = option_value(word).1.unwrap_or(word).to_ascii_lowercase();
+    let target = value
+        .split_once('=')
+        .map_or(value.as_str(), |(_, target)| target)
+        .trim_matches(['\'', '"']);
+    let target = target.rsplit(['\\', '/']).next().unwrap_or(target);
+    if target.parse::<u32>().is_ok() {
+        return true;
+    }
+    const PROTECTED: &[&str] = &[
+        "hive-manager",
+        "hive-guard",
+        "codex",
+        "claude",
+        "antigravity",
+        "agy",
+    ];
+    PROTECTED.iter().any(|name| {
+        target == *name
+            || target.strip_suffix(".exe") == Some(*name)
+            || target.contains(['*', '?']) && {
+                let exe = format!("{name}.exe");
+                process_glob(target.as_bytes(), name.as_bytes())
+                    || process_glob(target.as_bytes(), exe.as_bytes())
+            }
+    })
+}
+
+fn process_glob(mut pattern: &[u8], mut name: &[u8]) -> bool {
+    let mut star_suffix = None;
+    while let Some((&first, remaining)) = name.split_first() {
+        match pattern.split_first() {
+            Some((&b'*', suffix)) => {
+                star_suffix = Some((suffix, name));
+                pattern = suffix;
+            }
+            Some((&byte, suffix)) if byte == b'?' || byte == first => {
+                pattern = suffix;
+                name = remaining;
+            }
+            _ => {
+                let Some((suffix, retry)) = star_suffix else {
+                    return false;
+                };
+                let Some((_, remaining)) = retry.split_first() else {
+                    return false;
+                };
+                name = remaining;
+                pattern = suffix;
+                star_suffix = Some((suffix, remaining));
+            }
+        }
+    }
+    pattern.iter().all(|&byte| byte == b'*')
+}
+
+fn executable(word: &str) -> String {
+    let lower = word
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn finish_word(word: &mut String, words: &mut Vec<String>) {
+    if !word.is_empty() {
+        words.push(std::mem::take(word));
+    }
+}

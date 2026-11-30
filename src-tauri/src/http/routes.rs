@@ -117,6 +117,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(resolver::launch_resolver),
         )
         .route("/api/sessions/{id}/stop", post(sessions::stop_session))
+        .route("/api/sessions/{id}/tripwire", get(crate::http::handlers::tripwire::get_tripwire))
+        .route("/api/sessions/{id}/credential-broker/run", post(crate::cred_broker::http::run))
         .route("/api/sessions/{id}/close", post(sessions::close_session))
         .route("/api/sessions/{id}/continue", post(sessions::continue_after_planning))
         .route("/api/sessions/{id}/plan-ready", post(sessions::mark_plan_ready))

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use base64::Engine;
@@ -12,26 +12,18 @@ use super::output_ring::{clamp_replay_capacity, OutputSnapshot, DEFAULT_REPLAY_C
 use super::session::{AgentRole, AgentStatus, PtyError, PtySession, read_from_reader};
 use crate::adapters::{pty_submit_policy, PtySubmitResult};
 use crate::cli::agent_store;
+use crate::session::tripwire::{self, managed_session_id, ManagedSeatLaunch};
 use crate::tauri_shim::{AppHandle, Emitter};
+use std::path::{Path, PathBuf};
 
 /// Environment exported to managed agent processes.
 ///
 /// Agent ids are namespaced by their session UUID. Scratch PTYs and malformed ids
 /// deliberately receive no partial or guessed identity.
 fn agent_identity_env(id: &str, role: &AgentRole) -> Vec<(String, String)> {
-    if id.starts_with("scratch:") {
-        return Vec::new();
-    }
-
-    let Some(session_id) = id.get(..36) else {
+    let Some(session_id) = managed_session_id(id) else {
         return Vec::new();
     };
-    if id.as_bytes().get(36) != Some(&b'-')
-        || id.get(37..).is_none_or(str::is_empty)
-        || uuid::Uuid::parse_str(session_id).is_err()
-    {
-        return Vec::new();
-    }
 
     let role = match role {
         AgentRole::MasterPlanner => "master-planner",
@@ -445,12 +437,15 @@ pub struct PtyManager {
     spawn_cwds: RwLock<HashMap<String, String>>,
     pty_sizes: RwLock<HashMap<String, (u16, u16)>>, // #466: screen models match the PTY
     session_projects: RwLock<Option<super::manager_trust::SessionProjects>>, // #466: pre-trust check
+    guarded_projects: OnceLock<super::manager_trust::SessionProjects>,
     transports: RwLock<Option<Arc<crate::transport::TransportRegistry>>>,
     agent_transports: RwLock<HashMap<String, crate::domain::agent_transport::AgentTransports>>,
     starting_transports: RwLock<HashMap<String, Arc<dyn crate::transport::AgentTransport>>>,
     transport_shutdown: AtomicBool,
     heartbeat_credentials: RwLock<HashMap<String, HeartbeatCredential>>,
     heartbeat_verify_when_present: RwLock<HashMap<String, bool>>,
+    broker_api_port: AtomicU16,
+    broker_contexts: Mutex<HashSet<String>>,
     /// Serialize create/kill so a same-id kill cannot pass between process spawn and
     /// insertion, and a duplicate create cannot replace a still-live process handle.
     lifecycle: Mutex<()>,
@@ -484,12 +479,15 @@ impl PtyManager {
             spawn_cwds: RwLock::new(HashMap::new()),
             pty_sizes: RwLock::new(HashMap::new()),
             session_projects: RwLock::new(None),
+            guarded_projects: OnceLock::new(),
             transports: RwLock::new(None),
             agent_transports: RwLock::new(HashMap::new()),
             starting_transports: RwLock::new(HashMap::new()),
             transport_shutdown: AtomicBool::new(false),
             heartbeat_credentials: RwLock::new(HashMap::new()),
             heartbeat_verify_when_present: RwLock::new(HashMap::new()),
+            broker_api_port: AtomicU16::new(0),
+            broker_contexts: Mutex::new(HashSet::new()),
             lifecycle: Mutex::new(()),
             #[cfg(test)]
             before_protocol_publish: Mutex::new(None),
@@ -507,6 +505,17 @@ impl PtyManager {
     pub fn attach_transports(&self, registry: Arc<crate::transport::TransportRegistry>) {
         let mut attached = self.transports.write();
         if attached.is_none() { *attached = Some(registry); }
+    }
+
+    pub(crate) fn set_broker_api_port(&self, port: u16) {
+        self.broker_api_port.store(port, Ordering::Release);
+    }
+
+    /// The app opts in once its controller has attached the session project lookup.
+    pub(crate) fn attach_managed_guard(&self) {
+        let projects = self.session_projects.read().clone()
+            .expect("managed guard requires the session project resolver");
+        let _ = self.guarded_projects.set(projects);
     }
 
     pub fn transport_registry(&self) -> Option<Arc<crate::transport::TransportRegistry>> {
@@ -606,16 +615,20 @@ impl PtyManager {
         id: &str,
         transport: Arc<dyn crate::transport::AgentTransport>,
     ) -> Result<(), String> {
-        transport.stop_sync()?;
+        let stopped = transport.stop_sync();
         let _lifecycle = self.lifecycle.lock();
-        if registry.get_agent(id).is_some_and(|(_, entry)| Arc::ptr_eq(&entry.transport, &transport)) {
-            registry.stop_agent_sync(session_id, id)?;
-            self.heartbeat_credentials.write().remove(id);
+        let registered = registry.get_agent(id).is_some_and(|(_, entry)| Arc::ptr_eq(&entry.transport, &transport));
+        let reserved = self.starting_transports.read().get(id)
+            .is_some_and(|held| Arc::ptr_eq(held, &transport));
+        if registered || reserved {
+            self.revoke_seat_credentials(id);
         }
-        let mut starting = self.starting_transports.write();
-        if starting.get(id).is_some_and(|held| Arc::ptr_eq(held, &transport)) {
-            starting.remove(id);
-            self.heartbeat_credentials.write().remove(id);
+        stopped?;
+        if registered {
+            registry.stop_agent_sync(session_id, id)?;
+        }
+        if reserved {
+            self.starting_transports.write().remove(id);
             self.instances.write().remove(id);
         }
         Ok(())
@@ -653,7 +666,7 @@ impl PtyManager {
             errors.extend(registry.stop_all_sync());
             for id in protocol_ids {
                 if registry.get_agent(&id).is_none() {
-                    self.heartbeat_credentials.write().remove(&id);
+                    self.revoke_seat_credentials(&id);
                     self.instances.write().remove(&id);
                 }
             }
@@ -665,7 +678,7 @@ impl PtyManager {
                 .is_some_and(|held| Arc::ptr_eq(held, &transport))
             {
                 pending.remove(&id);
-                self.heartbeat_credentials.write().remove(&id);
+                self.revoke_seat_credentials(&id);
                 self.instances.write().remove(&id);
             }
         }
@@ -678,6 +691,7 @@ impl PtyManager {
         role: AgentRole,
         command: &str,
         args: &[&str],
+        launch: Option<&ManagedSeatLaunch<'_>>,
         cwd: Option<&str>,
     ) -> Result<String, PtyError> {
         use crate::transport::AgentTransport;
@@ -698,12 +712,16 @@ impl PtyManager {
             session_id.clone(),
             id.clone(),
         )
-        .map_err(PtyError::CreateError)?;
+        .and_then(|options| options.with_guard(launch.and_then(|launch| launch.attachment.trusted.as_ref())))
+        .map_err(PtyError::CreateError)?
+        .with_removed_env(launch.map_or(&[][..], |launch| launch.removed_env.as_slice()));
         let transport = crate::transport::codex::CodexTransport::new(options, &registry);
         self.begin_transport_start(&id, transport.clone(), &registry)
             .map_err(PtyError::CreateError)?;
         let result = (|| {
             // Protocol initialize and initial input never hold the global PTY guard.
+            self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
+            self.provision_protocol_context(&id, command, launch, &token, transport.clone())?;
             transport.start_blocking()?;
             {
                 let _lifecycle = self.lifecycle.lock();
@@ -721,6 +739,7 @@ impl PtyManager {
                 // Keep binding ordered with kill: no late bind may recreate a token.
                 self.bind_heartbeat_token(&id, &session_id, false, &token);
             }
+            self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
             if let Some(prompt) = transport.initial_prompt() {
                 transport.send_input(&prompt, true)?;
             }
@@ -747,6 +766,7 @@ impl PtyManager {
         role: AgentRole,
         command: &str,
         args: &[&str],
+        launch: Option<&ManagedSeatLaunch<'_>>,
         cwd: Option<&str>,
     ) -> Result<String, PtyError> {
         use crate::transport::AgentTransport;
@@ -767,12 +787,16 @@ impl PtyManager {
             session_id.clone(),
             id.clone(),
         )
-        .map_err(PtyError::CreateError)?;
+        .and_then(|options| options.with_guard(launch.and_then(|launch| launch.attachment.trusted.as_ref())))
+        .map_err(PtyError::CreateError)?
+        .with_removed_env(launch.map_or(&[][..], |launch| launch.removed_env.as_slice()));
         let transport = crate::transport::claude::ClaudeTransport::new(options, &registry);
         self.begin_transport_start(&id, transport.clone(), &registry)
             .map_err(PtyError::CreateError)?;
         let result = (|| {
             // Protocol initialize and initial input never hold the global PTY guard.
+            self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
+            self.provision_protocol_context(&id, command, launch, &token, transport.clone())?;
             transport.start_blocking()?;
             {
                 let _lifecycle = self.lifecycle.lock();
@@ -790,6 +814,7 @@ impl PtyManager {
                 // Keep binding ordered with kill: no late bind may recreate a token.
                 self.bind_heartbeat_token(&id, &session_id, false, &token);
             }
+            self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
             if let Some(prompt) = transport.initial_prompt() {
                 transport.send_input(&prompt, true)?;
             }
@@ -913,6 +938,100 @@ impl PtyManager {
         }
     }
 
+    fn guard_launch_attachment<'a>(
+        &self,
+        id: &str,
+        command: &str,
+        args: &[&'a str],
+        cwd: Option<&str>,
+    ) -> Result<Option<ManagedSeatLaunch<'a>>, PtyError> {
+        self.guarded_projects.get().map_or(Ok(None), |project_of| {
+            ManagedSeatLaunch::prepare(&**project_of, id, command, args, cwd)
+        }).map_err(PtyError::CreateError)
+    }
+
+    // Called under lifecycle after this seat has reserved its generation, but
+    // before the child can use the new heartbeat credential.
+    fn provision_seat_context(
+        &self,
+        id: &str,
+        command: &str,
+        launch: Option<&ManagedSeatLaunch<'_>>,
+        token: &str,
+    ) -> Result<(), PtyError> {
+        let Some(launch) = launch.filter(|launch| launch.attachment.trusted.is_some()) else {
+            return Ok(());
+        };
+        launch.provision_context(id, command, token, self.broker_api_port.load(Ordering::Acquire))
+            .map_err(PtyError::CreateError)?;
+        self.broker_contexts.lock().insert(id.to_owned());
+        Ok(())
+    }
+
+    fn provision_protocol_context(
+        &self,
+        id: &str,
+        command: &str,
+        launch: Option<&ManagedSeatLaunch<'_>>,
+        token: &str,
+        transport: Arc<dyn crate::transport::AgentTransport>,
+    ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
+        if !self.starting_transports.read().get(id).is_some_and(|held| Arc::ptr_eq(held, &transport)) {
+            return Err("Transport startup cancelled".into());
+        }
+        self.provision_seat_context(id, command, launch, token)
+            .map_err(|error| error.to_string())
+    }
+
+    fn revoke_seat_credentials(&self, id: &str) {
+        self.heartbeat_credentials.write().remove(id);
+        let mut contexts = self.broker_contexts.lock();
+        if let Some(session) = managed_session_id(id).filter(|_| contexts.contains(id)) {
+            match crate::cred_broker::context::revoke(session, id) {
+                Ok(()) => { contexts.remove(id); }
+                Err(error) => tracing::warn!(seat = id, %error, "Could not revoke broker seat context"),
+            }
+        }
+    }
+
+    fn input_state_dir(&self, id: &str) -> Result<Option<PathBuf>, PtyError> {
+        self.guarded_projects.get().map_or(Ok(None), |project_of| {
+            tripwire::input_state_dir(id, &**project_of)
+        }).map_err(PtyError::CreateError)
+    }
+
+    fn check_input_state(dir: Option<&Path>) -> Result<(), PtyError> {
+        dir.map_or(Ok(()), tripwire::ensure_unfrozen).map_err(PtyError::CreateError)
+    }
+
+    pub(crate) fn ensure_input_unfrozen(&self, id: &str) -> Result<(), PtyError> {
+        Self::check_input_state(self.input_state_dir(id)?.as_deref())
+    }
+
+    fn launch_protocol(
+        &self,
+        id: &str,
+        role: &AgentRole,
+        command: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+        launch: Option<&ManagedSeatLaunch<'_>>,
+    ) -> Option<Result<String, PtyError>> {
+        use crate::domain::agent_transport::{selected_transport, AgentTransportKind};
+        let session_id = managed_session_id(id)?;
+        let enabled = self.agent_transports.read().get(session_id).cloned().unwrap_or_default();
+        let args = launch.map_or(args, |launch| launch.attachment.caller_args.as_slice());
+        Some(match selected_transport(&enabled, command, role)? {
+            AgentTransportKind::CodexAppServer => {
+                self.create_codex_session(id.to_owned(), role.clone(), command, args, launch, cwd)
+            }
+            AgentTransportKind::ClaudeStreamJson => {
+                self.create_claude_session(id.to_owned(), role.clone(), command, args, launch, cwd)
+            }
+        })
+    }
+
     pub fn create_session(
         &self,
         id: String,
@@ -924,14 +1043,14 @@ impl PtyManager {
         rows: u16,
     ) -> Result<String, PtyError> {
         crate::instance::refuse("agent spawn").map_err(PtyError::CreateError)?;
-        if let Some((_,session_id))=agent_identity_env(&id,&role).first() {
-            let enabled=self.agent_transports.read().get(session_id).cloned().unwrap_or_default();
-            match crate::domain::agent_transport::selected_transport(&enabled,command,&role) {
-                Some(crate::domain::agent_transport::AgentTransportKind::CodexAppServer)=>return self.create_codex_session(id,role,command,args,cwd),
-                Some(crate::domain::agent_transport::AgentTransportKind::ClaudeStreamJson)=>return self.create_claude_session(id,role,command,args,cwd),
-                None=>{},
-            }
+        let state_dir = self.input_state_dir(&id)?;
+        Self::check_input_state(state_dir.as_deref())?;
+        let attachment = self.guard_launch_attachment(&id, command, args, cwd)?;
+        if let Some(result) = self.launch_protocol(&id, &role, command, args, cwd, attachment.as_ref()) {
+            return result;
         }
+        let guard_pty_args = attachment.as_ref().map(|launch| launch.attachment.pty_args());
+        let args = guard_pty_args.as_deref().unwrap_or(args);
         #[cfg(not(windows))]
         if std::path::Path::new(command)
             .file_name()
@@ -981,7 +1100,7 @@ impl PtyManager {
                 let mut sessions = self.sessions.write();
                 if sessions.get(&id).is_some_and(|current| Arc::ptr_eq(current, &existing)) {
                     sessions.remove(&id);
-                    self.heartbeat_credentials.write().remove(&id);
+                    self.revoke_seat_credentials(&id);
                     self.instances.write().remove(&id);
                 }
             }
@@ -1043,25 +1162,30 @@ impl PtyManager {
         if args.contains(&"--stub-create-fails") {
             return Err(PtyError::CreateError("injected PTY constructor failure".to_string()));
         }
+        Self::check_input_state(state_dir.as_deref())?;
+        if let Some((_, _, token)) = credential.as_ref() {
+            self.provision_seat_context(&id, command, attachment.as_ref(), token)?;
+        }
         let instance = Instance::new();
-        let constructed = PtySession::new_deferred(
-            id.clone(),
-            role,
-            command,
-            pty_submit_policy(command),
-            &identity_env,
-            &effective_args,
-            cwd,
-            cols,
-            rows,
-            self.replay_capacity,
-            &mut construction_cleanup,
-        );
+        let removed_env = attachment.as_ref().map_or(&[][..], |launch| launch.removed_env.as_slice());
+        let constructed = Self::check_input_state(state_dir.as_deref()).and_then(|()| {
+            PtySession::new_deferred(
+                id.clone(), role, command, pty_submit_policy(command), &identity_env,
+                &effective_args, cwd, cols, rows, self.replay_capacity,
+                &mut construction_cleanup, removed_env,
+            )
+        });
         #[cfg(test)]
         if let Some(cleanup) = &mut construction_cleanup {
             cleanup.before_release = self.before_master_release.lock().take();
         }
-        let session = Arc::new(constructed?);
+        let session = match constructed {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                self.revoke_seat_credentials(&id);
+                return Err(error);
+            }
+        };
 
         // Install only after spawn succeeds. A duplicate live spawn must not rotate its token.
         if let Some((session_id, queen, token)) = credential {
@@ -1186,7 +1310,9 @@ impl PtyManager {
     }
 
     fn admit_input_instance(&self, id: &str, expected: Option<uuid::Uuid>) -> Result<(Arc<PtySession>, InputAdmission), PtyError> {
+        let state_dir = self.input_state_dir(id)?;
         let _lifecycle = self.lifecycle.lock();
+        Self::check_input_state(state_dir.as_deref())?;
         if self.protocol_agent(id).is_some() {
             return Err(PtyError::CreateError("Agent has no terminal; use the inject route".into()));
         }
@@ -1223,17 +1349,25 @@ impl PtyManager {
     pub(crate) fn retry_staged_submit(
         &self, id: &str, fence: (uuid::Uuid, u64), staged: impl FnOnce() -> bool, claim: impl FnOnce() -> bool,
     ) -> Result<bool, PtyError> {
+        let state_dir = self.input_state_dir(id)?;
+        Self::check_input_state(state_dir.as_deref())?;
         let Some(session) = self.sessions.read().get(id).cloned() else { return Ok(false) };
-        session.retry_submit_if(|| {
+        let mut freeze_error = None;
+        let retried = session.retry_submit_if(|| {
             if !staged() { return None; }
             let _lifecycle = self.lifecycle.lock();
+            if let Err(error) = Self::check_input_state(state_dir.as_deref()) {
+                freeze_error = Some(error);
+                return None;
+            }
             let mut instances = self.instances.write();
             let current = instances.get_mut(id)?;
             if fence != (current.id, current.input_revision) || current.input_active != 0 || !claim() {
                 return None;
             }
             Some(self.record_input_admission(id, current))
-        })
+        });
+        freeze_error.map_or(retried, Err)
     }
 
     #[cfg(all(test, windows))]
@@ -1357,7 +1491,7 @@ impl PtyManager {
         if let Some(registry)=self.transport_registry() {
             if let Some((session_id,_))=registry.get_agent(id) {
                 registry.stop_agent_sync(&session_id,id).map_err(PtyError::CreateError)?;
-                self.heartbeat_credentials.write().remove(id);
+                self.revoke_seat_credentials(id);
             }
         }
         let session = self.sessions.read().get(id).cloned();
@@ -1377,11 +1511,11 @@ impl PtyManager {
                 .is_some_and(|current| Arc::ptr_eq(current, session))
             {
                 sessions.remove(id);
-                self.heartbeat_credentials.write().remove(id);
+                self.revoke_seat_credentials(id);
                 self.pty_sizes.write().remove(id);
             }
         }
-        self.heartbeat_credentials.write().remove(id);
+        self.revoke_seat_credentials(id);
         if !retain_output { self.retired_output.write().remove(id); }
         // A successful cancellation releases only the reservation it stopped.
         // The old startup's final decision and cleanup both check this identity.

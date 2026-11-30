@@ -26,12 +26,28 @@ pub struct ClaudeOptions {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    removed_env: Vec<String>,
     pub transcript_id: String,
     pub initial_prompt: Option<String>,
     pub session_id: String,
     pub agent_id: String,
 }
 impl ClaudeOptions {
+    pub(crate) fn with_removed_env(mut self, names: &[String]) -> Self {
+        self.removed_env = names.to_vec();
+        self
+    }
+
+    pub(crate) fn with_guard(
+        mut self,
+        guard: Option<&crate::adapters::TrustedGuardArgs>,
+    ) -> Result<Self, String> {
+        if let Some(guard) = guard {
+            self.args.extend_from_slice(guard.for_transport(crate::adapters::GuardVendor::Claude)?);
+        }
+        Ok(self)
+    }
+
     pub fn from_pty(
         command: &str,
         args: &[&str],
@@ -111,6 +127,7 @@ impl ClaudeOptions {
             args: output,
             cwd,
             env,
+            removed_env: Vec::new(),
             transcript_id,
             initial_prompt,
             session_id,
@@ -228,6 +245,7 @@ impl ClaudeTransport {
                 &self.core.options.args,
                 &self.core.options.cwd,
                 &self.core.options.env,
+                &self.core.options.removed_env,
                 handler,
             )?;
             let response = self

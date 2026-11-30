@@ -55,6 +55,7 @@ fn failed_completion_envelopes_emit_visible_error_and_keep_turn_end() {
                 command: "unused-fixture".into(),
                 args: vec![],
                 cwd: temp.path().into(),
+                removed_env: Vec::new(),
                 env: vec![],
                 transcript_id: "held".into(),
                 initial_prompt: None,
@@ -201,6 +202,7 @@ fn injected_billing_selector_is_rejected_before_process_spawn() {
             &[],
             temp.path(),
             &[("Anthropic_Api_Key".into(), "synthetic-secret".into())],
+            &[],
             Arc::new(|_| {}),
         )
         .unwrap_err();
@@ -713,6 +715,7 @@ fn g15_claude_direct_writer_failure_cleans_owned_tree() {
                 .into_owned(),
         ],
         cwd: temp.path().into(),
+        removed_env: Vec::new(),
         env: vec![
             ("CLAUDECODE".into(), "synthetic".into()),
             ("HIVE_AGENT_ID".into(), agent.clone()),
@@ -771,6 +774,7 @@ fn g15_claude_drop_unregistered_runtime_and_bounded_control_failure() {
                     &transport.core.options.args,
                     temp.path(),
                     &[],
+                    &[],
                     Arc::new(move |v| {
                         if let Some(core) = weak.upgrade() {
                             core.notification(v);
@@ -808,7 +812,7 @@ fn g53_live_process_cleanup_fails_and_retains_exact_client_until_verified_exit()
     client.spawn(&fixture_powershell(), &[
         "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
         r#"Write-Output '{"method":"ready","type":"ready"}'; Start-Sleep -Seconds 600"#.into(),
-    ], temp.path(), &[], Arc::new(move |_| { observed.store(true, Ordering::SeqCst); })).unwrap();
+    ], temp.path(), &[], &[], Arc::new(move |_| { observed.store(true, Ordering::SeqCst); })).unwrap();
     wait_for_signal("synthetic cleanup process startup", || ready.load(Ordering::SeqCst));
     let error = client.stop_with_cleanup(|child, tree| {
         crate::transport::process::wait_for_child_exit(child, tree, Ok(()), Duration::ZERO)
@@ -838,4 +842,51 @@ fn g63_transport_fixtures_reject_bare_shell_launches() {
     assert!(bare.is_match(&format!("Start-Process {}.exe -NoNewWindow", "powershell")));
     assert!(bare.is_match(&format!("Start-Process -FilePath '{}.exe' -NoNewWindow", "powershell")));
     assert!(bare.is_match(&format!(r#"Start-Process \"{}.exe\" -NoNewWindow"#, "powershell")));
+}
+
+#[cfg(windows)]
+#[test]
+fn broker_reserved_environment_keys_do_not_reach_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let options = ClaudeOptions {
+        command: fixture_powershell(),
+        args: vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            r#"
+$checks = [ordered]@{
+    method = 'fixture/env'
+    inherited_removed = ($null -eq [Environment]::GetEnvironmentVariable('PATH', 'Process'))
+    supplied_removed = ($null -eq [Environment]::GetEnvironmentVariable('HIVE_FIXTURE_BROKER_RESERVED', 'Process'))
+    unrelated_kept = ([Environment]::GetEnvironmentVariable('HIVE_FIXTURE_BROKER_KEEP', 'Process') -eq 'fixture')
+}
+[Console]::Out.WriteLine(($checks | ConvertTo-Json -Compress))
+[void][Console]::In.ReadLine()
+"#.into(),
+        ],
+        cwd: temp.path().into(),
+        env: vec![
+            ("HIVE_FIXTURE_BROKER_RESERVED".into(), "synthetic-value".into()),
+            ("HIVE_FIXTURE_BROKER_KEEP".into(), "fixture".into()),
+        ],
+        removed_env: Vec::new(),
+        transcript_id: "fixture-transcript".into(),
+        initial_prompt: None,
+        session_id: "fixture-session".into(),
+        agent_id: "fixture-worker".into(),
+    }
+    .with_removed_env(&["Path".into(), "HIVE_FIXTURE_BROKER_RESERVED".into()]);
+    assert!(std::env::var_os("PATH").is_some(), "fixture requires an inherited PATH");
+    let (send, receive) = std::sync::mpsc::channel();
+    let client = client::JsonClient::new();
+    client.spawn(&options.command, &options.args, &options.cwd, &options.env,
+        &options.removed_env, Arc::new(move |message| { let _ = send.send(message); }))
+        .unwrap();
+    let message = receive.recv_timeout(Duration::from_secs(15));
+    client.stop().unwrap();
+    let message = message.expect("child environment report");
+    assert_eq!(message["inherited_removed"], true);
+    assert_eq!(message["supplied_removed"], true);
+    assert_eq!(message["unrelated_kept"], true);
 }

@@ -4,6 +4,73 @@ use super::{AgentLaunchSpec, AgentSignal, BootstrapContext, CliAdapter, LaunchCo
 use crate::cli::CliRegistry;
 use std::time::Duration;
 
+pub(super) fn guard_args<'a>(
+    args: &[&'a str],
+    hook: &super::GuardHook<'_>,
+) -> Result<(Vec<&'a str>, Vec<String>), String> {
+    const TRUST: &str = "--dangerously-bypass-hook-trust";
+    let mut before_delimiter = true;
+    let mut caller = Vec::with_capacity(args.len());
+    let mut iter = args.iter().copied().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            before_delimiter = false;
+        }
+        if before_delimiter {
+            let value = iter.peek().copied().unwrap_or_default();
+            if overrides_guard(arg, value) {
+                return Err("caller Codex options override the tool guard's hook configuration".into());
+            }
+            if arg == TRUST {
+                continue;
+            }
+        }
+        caller.push(arg);
+    }
+    // PTY launches put this override inside one cmd.exe batch argument. TOML
+    // literal strings keep the whole override free of embedded double quotes.
+    if hook.words().any(|word| {
+        word.contains(['"', '%', '!']) || word.contains("'''")
+            || word.chars().any(char::is_control)
+    }) {
+        return Err("Codex tool guard arguments cannot be quoted safely".into());
+    }
+    let command = if cfg!(windows) {
+        let words: Vec<_> = hook.words()
+            .map(|word| format!("'{}'", word.replace('\'', "''")))
+            .collect();
+        format!("& {}", words.join(" "))
+    } else {
+        let words: Vec<_> = hook.words()
+            .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
+            .collect();
+        words.join(" ")
+    };
+    if command.contains("'''") {
+        return Err("Codex tool guard arguments cannot be quoted safely".into());
+    }
+    let config = format!(
+        "hooks.PreToolUse=[{{ matcher = '*', hooks = [{{ type = 'command', command = '''{command}''', timeout = 20 }}] }}]"
+    );
+    Ok((caller, vec![TRUST.into(), "-c".into(), config, "-c".into(), "features.hooks=true".into()]))
+}
+
+fn overrides_guard(arg: &str, following: &str) -> bool {
+    if let Some(feature) = (arg == "--disable").then_some(following)
+        .or_else(|| arg.strip_prefix("--disable="))
+    {
+        return matches!(feature, "hooks" | "codex_hooks");
+    }
+    let value = matches!(arg, "-c" | "--config").then_some(following)
+        .or_else(|| arg.strip_prefix("--config="))
+        .or_else(|| arg.strip_prefix("-c=").or_else(|| arg.strip_prefix("-c")));
+    value.and_then(|value| value.split_once('=')).is_some_and(|(key, _)| {
+        let key = key.replace(['\'', '"', ' ', '\t'], "");
+        key == "hooks" || key.starts_with("hooks.")
+            || matches!(key.as_str(), "features" | "features.hooks" | "features.codex_hooks")
+    })
+}
+
 /// Add Codex's payload-size allowance without overflowing on large inputs.
 pub fn codex_scaled_submit_gap(base: Duration, payload_len: usize) -> Duration {
     base.saturating_add(Duration::from_millis((payload_len / 200) as u64))

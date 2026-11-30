@@ -1,0 +1,403 @@
+//! Dedicated hook process supervisor and vendor response transport.
+
+use super::call::{normalize, Call, Vendor};
+use super::frozen::{self, FreezeRecord};
+use super::ledger::{self, Receipt, SURFACE};
+use super::policy::Policy;
+use super::{
+    read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, DecisionScope, GuardDecision,
+};
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+pub const INTERNAL_DEADLINE: Duration = Duration::from_secs(1);
+const INPUT_LIMIT: u64 = 256 * 1024;
+
+#[derive(Clone)]
+struct Args {
+    vendor: Vendor,
+    session: String,
+    seat: String,
+    state_dir: PathBuf,
+}
+
+#[derive(Debug)]
+struct Verdict {
+    decision: GuardDecision,
+    code: &'static str,
+    rule: String,
+    class: DecisionClass,
+    scope: Option<DecisionScope>,
+    message: String,
+}
+
+impl Verdict {
+    fn failure(code: &'static str) -> Self {
+        let message = match code {
+            "hive_frozen" => "Hive frozen. Wait for an operator to resume it.",
+            "policy_missing" | "policy_invalid" => "Hive guard could not load its policy.",
+            "ledger_unavailable" => "Hive guard could not record the decision.",
+            "guard_deadline" => "Hive guard reached its internal deadline.",
+            "guard_panic" => "Hive guard encountered an internal error.",
+            "freeze_unavailable" => {
+                "Hive guard could not persist the freeze. Contact the operator."
+            }
+            "path_unresolved" => "Hive guard could not resolve a tool target.",
+            "command_ambiguous" => "Hive guard could not classify the shell operation.",
+            _ => "Hive guard could not validate the tool call.",
+        };
+        Self {
+            decision: GuardDecision::Deny,
+            code,
+            rule: code.into(),
+            class: DecisionClass::Routine,
+            scope: None,
+            message: message.into(),
+        }
+    }
+}
+
+impl Args {
+    fn parse(args: &[OsString]) -> Option<Self> {
+        let mut result = Self {
+            vendor: vendor_from_args(args)?,
+            session: String::new(),
+            seat: String::new(),
+            state_dir: PathBuf::new(),
+        };
+        let mut seen = [false; 4];
+        if args.len() != 8 {
+            return None;
+        }
+        for pair in args.chunks_exact(2) {
+            let index = match pair[0].to_str()? {
+                "--vendor" => 0,
+                "--session" => {
+                    result.session = pair[1].to_str()?.to_owned();
+                    validate_id(&result.session).ok()?;
+                    1
+                }
+                "--seat" => {
+                    result.seat = pair[1].to_str()?.to_owned();
+                    validate_id(&result.seat).ok()?;
+                    2
+                }
+                "--state-dir" => {
+                    result.state_dir = PathBuf::from(&pair[1]);
+                    if !result.state_dir.is_absolute() {
+                        return None;
+                    }
+                    3
+                }
+                _ => return None,
+            };
+            if std::mem::replace(&mut seen[index], true) {
+                return None;
+            }
+        }
+        Some(result)
+    }
+}
+
+fn vendor_from_args(args: &[OsString]) -> Option<Vendor> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--vendor")
+        .and_then(|pair| pair[1].to_str())
+        .and_then(Vendor::parse)
+}
+
+pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let start = Instant::now();
+    let all: Vec<_> = args.into_iter().collect();
+    let Some((command, args)) = all.split_first() else {
+        return 2;
+    };
+    if command == "self-test" && args.is_empty() {
+        return i32::from(!self_test());
+    }
+    if command == "cred" {
+        return crate::cred_broker::run_cli(args.iter().cloned());
+    }
+    if command != "hook" {
+        return 2;
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let vendor = vendor_from_args(args);
+    let deadline = INTERNAL_DEADLINE.saturating_sub(start.elapsed());
+    let verdict = catch_unwind(AssertUnwindSafe(|| {
+        Args::parse(args).map_or_else(
+            || Verdict::failure("payload_invalid"),
+            |args| {
+                let timeout_args = args.clone();
+                let receipt = Receipt::new(&args.state_dir);
+                let timeout_receipt = receipt.clone();
+                supervise(
+                    deadline,
+                    move |cancelled| process(&args, io::stdin(), cancelled, &receipt),
+                    move |verdict| {
+                        let row = row(&timeout_args, None, verdict);
+                        if ledger::append(&timeout_args.state_dir, &row).is_ok() {
+                            let _ = timeout_receipt.finish();
+                        }
+                    },
+                )
+            },
+        )
+    }))
+    .unwrap_or_else(|_| Verdict::failure("guard_panic"));
+    emit(vendor, &verdict, io::stdout().lock(), io::stderr().lock())
+}
+
+fn self_test() -> bool {
+    if Policy::parse(super::DEFAULT_POLICY.as_bytes()).is_err() {
+        return false;
+    }
+    let deny = Verdict::failure("payload_invalid");
+    [Vendor::Claude, Vendor::Codex, Vendor::Agy]
+        .into_iter()
+        .all(|vendor| {
+            let mut stdout = Vec::new();
+            let status = emit(Some(vendor), &deny, &mut stdout, io::sink());
+            let (expected_status, pointer) = match vendor {
+                Vendor::Claude => (2, "/hookSpecificOutput/permissionDecision"),
+                Vendor::Codex => (0, "/hookSpecificOutput/permissionDecision"),
+                Vendor::Agy => (2, "/decision"),
+            };
+            status == expected_status
+                && serde_json::from_slice::<serde_json::Value>(&stdout).is_ok_and(|value| {
+                    value.pointer(pointer).and_then(serde_json::Value::as_str) == Some("deny")
+                })
+        })
+}
+
+fn supervise(
+    deadline: Duration,
+    operation: impl FnOnce(&AtomicBool) -> Verdict + Send + 'static,
+    audit_timeout: impl FnOnce(&Verdict) + Send + 'static,
+) -> Verdict {
+    let (send, receive) = mpsc::sync_channel(1);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
+    let worker = std::thread::Builder::new()
+        .name("guard-evaluate".into())
+        .spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| operation(&worker_cancelled)))
+                .unwrap_or_else(|_| Verdict::failure("guard_panic"));
+            let _ = send.send(result);
+        });
+    if worker.is_err() {
+        return Verdict::failure("guard_panic");
+    }
+    match receive.recv_timeout(deadline) {
+        Ok(verdict) => verdict,
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+            let verdict = Verdict::failure("guard_deadline");
+            let (done, finished) = mpsc::sync_channel(1);
+            let _ = std::thread::Builder::new()
+                .name("guard-audit".into())
+                .spawn(move || {
+                    audit_timeout(&Verdict::failure("guard_deadline"));
+                    let _ = done.send(());
+                });
+            let _ = finished.recv_timeout(Duration::from_millis(20));
+            verdict
+        }
+    }
+}
+
+fn process(args: &Args, stdin: impl Read, cancelled: &AtomicBool, receipt: &Receipt) -> Verdict {
+    if receipt.start(&args.seat).is_err() {
+        return Verdict::failure("ledger_unavailable");
+    }
+    let mut call = None;
+    let result = catch_unwind(AssertUnwindSafe(|| evaluate(args, stdin, &mut call)));
+    let verdict = match result {
+        Ok(Ok(verdict)) => verdict,
+        Ok(Err(code)) => Verdict::failure(code),
+        Err(_) => Verdict::failure("guard_panic"),
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Verdict::failure("guard_deadline");
+    }
+    let mut entry = row(args, call.as_ref(), &verdict);
+    let mut verdict = verdict;
+    if verdict.class == DecisionClass::Tripwire {
+        let record = FreezeRecord {
+            ts: entry.ts.clone(),
+            seat: entry.seat.clone(),
+            vendor: entry.vendor.clone(),
+            tool: entry.tool.clone(),
+            reason_code: entry.reason_code.clone(),
+            rule_id: entry.rule_id.clone(),
+            input_summary: entry.input_summary.clone(),
+        };
+        if frozen::freeze(&args.state_dir, &record).is_err() {
+            verdict = Verdict::failure("freeze_unavailable");
+            verdict.class = DecisionClass::Tripwire;
+            entry.reason_code = verdict.code.into();
+        }
+    }
+    if entry.decision == GuardDecision::Allow {
+        match frozen::is_frozen(&args.state_dir) {
+            Ok(false) => (),
+            Ok(true) => {
+                verdict = Verdict::failure("hive_frozen");
+                entry = row(args, call.as_ref(), &verdict);
+            }
+            Err(_) => {
+                verdict = Verdict::failure("freeze_unavailable");
+                entry = row(args, call.as_ref(), &verdict);
+            }
+        }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Verdict::failure("guard_deadline");
+    }
+    if ledger::append(&args.state_dir, &entry).is_err() {
+        return if verdict.decision == GuardDecision::Allow {
+            Verdict::failure("ledger_unavailable")
+        } else {
+            verdict
+        };
+    }
+    let _ = receipt.finish();
+    verdict
+}
+
+#[cfg(test)]
+pub(crate) fn run_fixture(
+    vendor: &str,
+    state_dir: &std::path::Path,
+    session: &str,
+    seat: &str,
+    input: &[u8],
+) -> GuardDecision {
+    let args = Args {
+        vendor: Vendor::parse(vendor).expect("fixture vendor"),
+        state_dir: state_dir.to_owned(),
+        session: session.to_owned(),
+        seat: seat.to_owned(),
+    };
+    process(
+        &args,
+        input,
+        &AtomicBool::new(false),
+        &Receipt::new(state_dir),
+    )
+    .decision
+}
+
+fn evaluate(
+    args: &Args,
+    stdin: impl Read,
+    call: &mut Option<Call>,
+) -> Result<Verdict, &'static str> {
+    let mut bytes = Vec::new();
+    stdin
+        .take(INPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "payload_invalid")?;
+    if bytes.len() as u64 > INPUT_LIMIT {
+        return Err("payload_invalid");
+    }
+    *call = Some(normalize(args.vendor, &bytes)?);
+    let call = call.as_mut().ok_or("payload_invalid")?;
+    if let Some(conversation) = call.conversation_id.as_deref() {
+        call.subagent_id = super::agy_child_id(&args.state_dir, &args.seat, conversation)
+            .map_err(|_| "seat_state_invalid")?;
+    }
+    if frozen::is_frozen(&args.state_dir).map_err(|_| "freeze_unavailable")? {
+        return Err("hive_frozen");
+    }
+    let bytes = read_bounded(&args.state_dir.join(super::POLICY_FILE)).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            "policy_missing"
+        } else {
+            "policy_invalid"
+        }
+    })?;
+    let policy = Policy::parse(&bytes).map_err(|_| "policy_invalid")?;
+    let state = seat_state(&args.state_dir, &args.seat).map_err(|_| "seat_state_invalid")?;
+    let (rule, scope) = policy.decide_with_scope(call, &state, &args.state_dir)?;
+    Ok(Verdict {
+        decision: rule.action,
+        code: if rule.action == GuardDecision::Allow {
+            "allowed"
+        } else {
+            "policy_denied"
+        },
+        rule: rule.id.clone(),
+        class: rule.class,
+        scope,
+        message: rule.message.clone(),
+    })
+}
+
+fn row(args: &Args, call: Option<&Call>, verdict: &Verdict) -> DecisionRow {
+    DecisionRow {
+        surface: SURFACE.into(),
+        ts: ledger::timestamp(),
+        session: args.session.clone(),
+        seat: args.seat.clone(),
+        vendor: args.vendor.as_str().into(),
+        tool: call.map_or("unknown", |call| call.tool.as_str()).into(),
+        input_summary: call
+            .map_or_else(|| "hook call without validated input".into(), Call::summary),
+        decision: verdict.decision,
+        reason_code: verdict.code.into(),
+        rule_id: verdict.rule.clone(),
+        class: verdict.class,
+        call_id: call.and_then(|call| call.call_id.clone()),
+        scope: verdict.scope,
+        subagent_id: call.and_then(|call| call.subagent_id.clone()),
+        conversation_id: call.and_then(|call| call.conversation_id.clone()),
+        profile: None,
+        tier: None,
+    }
+}
+
+fn emit(
+    vendor: Option<Vendor>,
+    verdict: &Verdict,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> i32 {
+    if verdict.decision == GuardDecision::Allow {
+        if matches!(vendor, Some(Vendor::Agy)) {
+            let _ = writeln!(stdout, "{{\"decision\":\"allow\"}}");
+            let _ = stdout.flush();
+        }
+        return 0;
+    }
+    let reason = format!("{} ({})", verdict.message, verdict.code);
+    let reply = if matches!(vendor, Some(Vendor::Agy)) {
+        serde_json::json!({ "decision": "deny", "reason": reason })
+    } else {
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        })
+    };
+    let _ = writeln!(stdout, "{reply}");
+    let _ = stdout.flush();
+    let _ = writeln!(stderr, "{reason}");
+    let _ = stderr.flush();
+    if matches!(vendor, Some(Vendor::Codex)) {
+        0
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

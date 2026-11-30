@@ -265,6 +265,8 @@ pub async fn stop_cell(
 ) -> Result<StatusCode, ApiError> {
     validate_session_id(&session_id)?;
     validate_cell_id(&cell_id)?;
+    crate::http::handlers::tripwire::guard_external_stop(&state, &session_id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
     {
         let controller = state.session_controller.read();

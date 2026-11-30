@@ -279,6 +279,7 @@ impl InjectionManager {
         let protocol = pty_manager.with_current_instance(agent_id, instance_id, |_| pty_manager.protocol_agent(agent_id))
             .ok_or_else(|| InjectionError::AgentNotFound(agent_id.to_owned()))?;
         if let Some(entry)=protocol {
+            pty_manager.ensure_input_unfrozen(agent_id).map_err(|e| InjectionError::PtyError(e.to_string()))?;
             let text=message.trim_end_matches(&['\r','\n'][..]);
             let started=std::time::Instant::now();
             let delivery=entry.transport.send_input(text,submit).map_err(InjectionError::PtyError)?;

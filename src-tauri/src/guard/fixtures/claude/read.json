@@ -1,0 +1,16 @@
+{
+  "session_id": "40cc3092-2321-481f-bd76-8872b52881ec",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\40cc3092-2321-481f-bd76-8872b52881ec.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "9ad86f98-11c0-4f44-87e7-a28520329838",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "D:\\hive-guard-fixtures\\claude\\work\\T2-coexist-confirm-40cc309223.txt"
+  },
+  "tool_use_id": "toolu_01BkAs7okP8B6sTwWnvc7sKC"
+}

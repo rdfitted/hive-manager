@@ -1,0 +1,16 @@
+{
+  "session_id": "01a228a8-5883-7f43-85bd-816d37ffea23",
+  "turn_id": "01a228a8-632c-7fd2-bdf0-37a225e75a53",
+  "agent_id": "01a228a8-6324-72b3-b3fc-4bef85eb9ccb",
+  "agent_type": "default",
+  "transcript_path": "D:\\hive-guard-fixtures\\codex\\41-agent-v2-capture\\home\\sessions\\2026\\11\\29\\rollout-2026-11-29T13-54-13-01a228a8-6324-72b3-b3fc-4bef85eb9ccb.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\codex\\41-agent-v2-capture",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5.3-codex",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "Set-Content -LiteralPath marker.txt -Value hi"
+  },
+  "tool_use_id": "probe_shell"
+}

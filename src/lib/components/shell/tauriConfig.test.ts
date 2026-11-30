@@ -22,7 +22,17 @@ describe('G7: platform window configuration preserves the locked preview', () =>
 
   it.each(['windows', 'macos'])('%s override repeats both complete windows and changes only allowed main fields', (platform) => {
     const override = readJson(`tauri.${platform}.conf.json`);
-    expect(Object.keys(override)).toEqual(['app']);
+    // #484: the macOS override may also carry exactly one bundle hook, which
+    // assembles the universal hive-guard sidecar; window fields stay locked.
+    if (platform === 'macos') {
+      expect(Object.keys(override).sort()).toEqual(['app', 'build']);
+      expect(Object.keys(override.build)).toEqual(['beforeBundleCommand']);
+      expect(override.build.beforeBundleCommand).toContain('universal-apple-darwin');
+      expect(override.build.beforeBundleCommand).toContain('lipo -create');
+      expect(override.build.beforeBundleCommand).toContain('hive-guard');
+    } else {
+      expect(Object.keys(override)).toEqual(['app']);
+    }
     expect(Object.keys(override.app)).toEqual(['windows']);
     expect(override).not.toHaveProperty('version');
     expect(override.app.windows.map((w: { label: string }) => w.label)).toEqual(base.app.windows.map((w: { label: string }) => w.label));

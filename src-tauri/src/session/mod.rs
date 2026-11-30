@@ -8,6 +8,7 @@ pub mod maintain_enforce;
 pub mod maintain_gate;
 pub mod slop_gate;
 pub mod transitions;
+pub(crate) mod tripwire;
 pub mod work_state;
 
 #[allow(unused_imports)]
