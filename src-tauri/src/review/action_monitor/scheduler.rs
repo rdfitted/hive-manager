@@ -13,24 +13,19 @@
 //! - Honors `HIVE_ACTION_MONITOR=off` latched once at app launch (ledgered),
 //!   marking unfinished post-run reviews `Skipped` until the monitor is enabled.
 
-use super::reviewers::{eligible_reviewers, review_partitions};
-use super::spawner::{
-    run_monitor_command, MonitorLaunchCommand, MonitorRunOutput, DEFAULT_MONITOR_TIMEOUT,
-};
+use super::reviewers::review_partitions;
+use super::spawner::{run_monitor_command, MonitorLaunchCommand, MonitorRunOutput};
 use super::storage::{
     build_finding, persist_and_notify, FindingCategory, FindingSeverity, MonitorCadence,
     OperatorNotifier, PostRunReviewState, PromotionBlockFlag, UNASSIGNED_REVIEWER,
 };
 use super::vendor::{assign_available_partitions, MonitorPartition, Vendor};
 use super::{
-    classify_post_run_state, collect_reconcile_only, is_in_run_sweep_due, launch_mode,
-    wait_for_pending_receipts_async, MonitorMode, ReconcileReport, SweepOptions,
-    IN_RUN_SWEEP_INTERVAL, MONITOR_MODE_ENV,
+    classify_post_run_state, collect_reconcile_only, is_in_run_sweep_due,
+    wait_for_pending_receipts_async, MonitorMode, ReconcileReport, SweepOptions, MONITOR_MODE_ENV,
 };
 use super::{completion, review_session::ReviewSession};
-use crate::cli::health::CliHealthRegistry;
 use crate::http::state::AppState;
-use crate::session::SessionType;
 use crate::transport::feed::safe_component;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -46,7 +41,6 @@ use tempfile::NamedTempFile;
 
 pub const STATE_FILE: &str = "action-monitor-state.json";
 const MAX_POST_RUN_ATTEMPTS: u8 = 3;
-const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Action monitor sources changed while the post-run review was in progress")]
@@ -119,41 +113,7 @@ pub struct ExecutedSweep {
     retry_reason: Option<String>,
 }
 
-/// Long-running background task spawned from `lib.rs` next to `session::tripwire::watch`.
-pub(crate) async fn watch(state: Arc<AppState>) {
-    let runner = ProcessReviewerRunner;
-    let mut interval = tokio::time::interval(WATCH_POLL_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut reviewer_pool = Vec::new();
-    let mut pending = recover_incomplete_sessions(&state);
-    let mut last_health_check: Option<tokio::time::Instant> = None;
-    loop {
-        interval.tick().await;
-        if launch_mode() == MonitorMode::Enabled
-            && last_health_check.is_none_or(|last| last.elapsed() >= Duration::from_secs(5 * 60))
-        {
-            let api_port = state.config.read().await.api.port;
-            let health = CliHealthRegistry::check_all(api_port).await;
-            reviewer_pool = eligible_reviewers(&health.clis);
-            last_health_check = Some(tokio::time::Instant::now());
-        }
-        let _ = tick_sessions(
-            &state,
-            &runner,
-            &mut pending,
-            &TickConfig {
-                mode: launch_mode(),
-                now: Utc::now(),
-                in_run_interval: IN_RUN_SWEEP_INTERVAL,
-                reviewer_timeout: DEFAULT_MONITOR_TIMEOUT,
-                reviewers: &reviewer_pool,
-                claude_root: default_transcript_root(".claude/projects").as_deref(),
-                codex_root: default_transcript_root(".codex/sessions").as_deref(),
-            },
-        )
-        .await;
-    }
-}
+pub(crate) use super::watcher::watch;
 
 /// Single deterministic scheduler tick. Production `watch()` calls this on its
 /// timer; tests drive this same lifecycle entry point with a fake `ReviewerRunner`.
@@ -182,6 +142,7 @@ pub async fn tick_once(
 
 /// Extended deterministic tick allowing tests to supply isolated reviewer pools
 /// and fixture `claude_projects_root` paths without touching user home directories (H2).
+#[cfg(test)]
 pub async fn tick_once_with_config(
     state: &AppState,
     runner: &dyn ReviewerRunner,
@@ -211,75 +172,90 @@ pub async fn tick_once_with_config(
     .await
 }
 
-struct TickConfig<'a> {
-    mode: MonitorMode,
-    now: DateTime<Utc>,
-    in_run_interval: Duration,
-    reviewer_timeout: Duration,
-    reviewers: &'a [Vendor],
-    claude_root: Option<&'a Path>,
-    codex_root: Option<&'a Path>,
+pub(super) struct TickConfig<'a> {
+    pub mode: MonitorMode,
+    pub now: DateTime<Utc>,
+    pub in_run_interval: Duration,
+    pub reviewer_timeout: Duration,
+    pub reviewers: &'a [Vendor],
+    pub claude_root: Option<&'a Path>,
+    pub codex_root: Option<&'a Path>,
 }
 
+#[cfg(test)]
 async fn tick_sessions(
     state: &AppState,
     runner: &dyn ReviewerRunner,
     pending: &mut HashSet<String>,
     config: &TickConfig<'_>,
 ) -> Vec<ExecutedSweep> {
-    pending.extend(completion::take_queued(&state.storage.sessions_dir()));
-    let live: HashSet<_> = state
-        .session_controller
-        .read()
-        .list_sessions()
-        .into_iter()
-        .filter(|session| matches!(session.session_type, SessionType::Hive { .. }))
-        .map(|session| session.id)
-        .collect();
-    let candidates: Vec<_> = live.union(pending).cloned().collect();
+    use futures::StreamExt;
+    let candidates = super::watcher::candidate_sessions(
+        state,
+        pending,
+        config.mode,
+        config.now,
+        config.in_run_interval,
+    );
+    let results = futures::stream::iter(candidates)
+        .map(|id| async move {
+            let (sweep, keep) = process_candidate(state, runner, &id, config).await;
+            (id, sweep, keep)
+        })
+        .buffer_unordered(super::watcher::MAX_ACTIVE_SWEEPS)
+        .collect::<Vec<_>>()
+        .await;
     let mut executed = Vec::new();
-    for id in candidates {
-        let authority = state.storage.session_dir(&id);
-        if super::alerts::has_pending(&authority) {
-            super::alerts::retry_operator_alerts(state, &authority, &id).await;
-        }
-        let session = match ReviewSession::load(state, &id) {
-            Ok(session) => session,
-            Err(crate::storage::StorageError::SessionNotFound(_)) => {
-                if !super::alerts::has_pending(&authority) {
-                    pending.remove(&id);
-                }
-                continue;
-            }
-            Err(_) => continue,
-        };
-        if !session.is_hive() || (session.epoch.is_none() && !live.contains(&id)) {
-            if !super::alerts::has_pending(&authority) {
-                pending.remove(&id);
-            }
-            continue;
-        }
-        if config.mode == MonitorMode::Disabled {
-            record_disabled_once(&authority, &id, session.epoch);
-        } else if let Some(sweep) = process_session(state, &session, runner, config).await {
-            executed.push(sweep);
-        }
-        if session.epoch.is_some()
-            && !super::alerts::has_pending(&authority)
-            && load_session_state(&authority, &id).is_ok_and(|bookmark| {
-                bookmark.completion_epoch == session.epoch
-                    && (bookmark.post_run_state.is_final()
-                        || bookmark.post_run_state == PostRunReviewState::Skipped)
-            })
-        {
+    for (id, sweep, keep) in results {
+        if keep {
+            pending.insert(id);
+        } else {
             pending.remove(&id);
         }
+        executed.extend(sweep);
     }
     executed
 }
 
+pub(super) async fn process_candidate(
+    state: &AppState,
+    runner: &dyn ReviewerRunner,
+    id: &str,
+    config: &TickConfig<'_>,
+) -> (Option<ExecutedSweep>, bool) {
+    let authority = state.storage.session_dir(id);
+    if super::alerts::has_pending(&authority) {
+        super::alerts::retry_operator_alerts(state, &authority, id).await;
+    }
+    let session = match ReviewSession::load(state, id) {
+        Ok(session) => session,
+        Err(crate::storage::StorageError::SessionNotFound(_)) => {
+            return (None, super::alerts::has_pending(&authority))
+        }
+        Err(_) => return (None, true),
+    };
+    if !session.is_hive() {
+        return (None, super::alerts::has_pending(&authority));
+    }
+
+    let sweep = if config.mode == MonitorMode::Disabled {
+        record_disabled_once(&authority, id, session.epoch);
+        None
+    } else {
+        process_session(state, &session, runner, config).await
+    };
+    let keep = super::alerts::has_pending(&authority)
+        || session.epoch.is_some()
+            && !load_session_state(&authority, id).is_ok_and(|bookmark| {
+                bookmark.completion_epoch == session.epoch
+                    && (bookmark.post_run_state.is_final()
+                        || bookmark.post_run_state == PostRunReviewState::Skipped)
+            });
+    (sweep, keep)
+}
+
 /// One app-start recovery scan. Session saves enqueue newly completed hives.
-fn recover_incomplete_sessions(state: &AppState) -> HashSet<String> {
+pub(super) fn recover_incomplete_sessions(state: &AppState) -> HashSet<String> {
     let Ok(entries) = fs::read_dir(state.storage.sessions_dir()) else {
         return HashSet::new();
     };
@@ -295,8 +271,10 @@ fn recover_incomplete_sessions(state: &AppState) -> HashSet<String> {
             }
             let epoch = completion::read_epoch(&entry.path()).ok()??;
             let bookmark = load_session_state(&entry.path(), &id).ok()?;
-            (bookmark.completion_epoch != Some(epoch) || !bookmark.post_run_state.is_final())
-                .then_some(id)
+            (bookmark.completion_epoch != Some(epoch)
+                || !bookmark.post_run_state.is_final()
+                || legacy_agy_needs_refresh(&entry.path(), &bookmark, Some(epoch)))
+            .then_some(id)
         })
         .collect()
 }
@@ -314,6 +292,10 @@ async fn process_session(
     let epoch = session.epoch;
     let post_run = epoch.is_some();
     let mut changed = reset_outdated_review(&mut bookmark, epoch);
+    if legacy_agy_needs_refresh(&authority, &bookmark, epoch) {
+        reset_review(&mut bookmark);
+        changed = true;
+    }
     if post_run
         && bookmark.post_run_state == PostRunReviewState::Passed
         && !verified_pass_is_current(
@@ -502,6 +484,16 @@ fn begin_post_run_attempt(
     }
     save_session_state(authority, bookmark)?;
     Ok(true)
+}
+
+fn legacy_agy_needs_refresh(
+    authority: &Path,
+    bookmark: &MonitorSessionState,
+    epoch: Option<DateTime<Utc>>,
+) -> bool {
+    bookmark.post_run_state == PostRunReviewState::Unreviewable
+        && bookmark.completion_epoch == epoch
+        && super::agy_coverage::legacy_review_needs_refresh(authority, &bookmark.session_id, epoch)
 }
 
 fn reset_outdated_review(bookmark: &mut MonitorSessionState, epoch: Option<DateTime<Utc>>) -> bool {
@@ -775,6 +767,14 @@ pub(crate) fn default_transcript_root(_relative: &str) -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
+        if _relative == ".codex/sessions" {
+            if let Some(home) = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            {
+                return Some(home.join("sessions"));
+            }
+        }
         std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(|home| PathBuf::from(home).join(_relative))

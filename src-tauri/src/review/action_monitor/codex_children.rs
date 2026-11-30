@@ -17,6 +17,7 @@ const MAX_CHILDREN: usize = 128;
 pub(super) struct ChildEvidence {
     pub actions: Vec<ObservedAction>,
     pub incomplete: bool,
+    pub completed_calls: BTreeSet<String>,
 }
 
 pub(super) fn from_verified_rollout(
@@ -26,14 +27,11 @@ pub(super) fn from_verified_rollout(
     seat: &str,
     spawned_at: DateTime<Utc>,
 ) -> Result<ChildEvidence, String> {
-    let evidence = scan(root, path, thread, None, seat)?;
-    if evidence.children.is_empty() {
-        return Ok(ChildEvidence {
-            actions: evidence.actions,
-            incomplete: evidence.incomplete,
-        });
+    let evidence = scan(root, path, thread, None, seat, false)?;
+    if evidence.receipts.values().all(Option::is_none) {
+        return Ok(evidence.into_evidence(false));
     }
-    let index = rollout_index(root, first_day(spawned_at))?;
+    let index = rollout_index(root, first_day(evidence.created_at.unwrap_or(spawned_at)))?;
     Ok(walk_children(
         root,
         &index,
@@ -41,6 +39,7 @@ pub(super) fn from_verified_rollout(
         seat,
         evidence,
         &BTreeSet::new(),
+        false,
     ))
 }
 
@@ -50,13 +49,13 @@ pub(super) fn from_protocol_journal(
     seat: &str,
     spawned_at: DateTime<Utc>,
     observed_children: &BTreeSet<String>,
+    delegated: bool,
 ) -> Result<ChildEvidence, String> {
-    let index = rollout_index(root, first_day(spawned_at))?;
-    let path = find_rollout(&index, thread)?;
-    let parent = scan(root, path, thread, None, seat)?;
-    if parent.children.is_empty() {
-        return Err("Codex journal delegation has no verified child rollout identity".into());
-    }
+    // A resume timestamp belongs to the latest runtime, not the conversation.
+    let all = rollout_index(root, NaiveDate::MIN)?;
+    let mut parent = scan_all(root, &all, thread, None, seat)?;
+    parent.incomplete |= delegated && parent.receipts.values().all(Option::is_none);
+    let index = rollout_index(root, first_day(parent.created_at.unwrap_or(spawned_at)))?;
     Ok(walk_children(
         root,
         &index,
@@ -64,14 +63,67 @@ pub(super) fn from_protocol_journal(
         seat,
         parent,
         observed_children,
+        true,
     ))
 }
 
 #[derive(Default)]
 struct Rollout {
     actions: Vec<ObservedAction>,
-    children: BTreeSet<String>,
+    requested: BTreeSet<String>,
+    receipts: BTreeMap<String, Option<String>>,
+    inline: BTreeSet<String>,
+    completed: BTreeSet<String>,
+    created_at: Option<DateTime<Utc>>,
     incomplete: bool,
+}
+
+impl Rollout {
+    fn children(&self) -> BTreeSet<String> {
+        self.receipts.values().flatten().cloned().collect()
+    }
+
+    fn into_evidence(self, require_completed_tools: bool) -> ChildEvidence {
+        let missing_receipts = self
+            .requested
+            .iter()
+            .any(|call| !self.receipts.contains_key(call));
+        let incomplete_tools = require_completed_tools
+            && self.actions.iter().any(|action| {
+                action
+                    .call_id
+                    .as_ref()
+                    .is_none_or(|id| !self.completed.contains(id))
+            });
+        ChildEvidence {
+            incomplete: self.incomplete
+                || missing_receipts
+                || incomplete_tools
+                || !self.inline.is_subset(&self.children()),
+            actions: self.actions,
+            completed_calls: self.completed,
+        }
+    }
+
+    fn merge(&mut self, next: Self) {
+        self.actions.extend(next.actions);
+        self.requested.extend(next.requested);
+        self.inline.extend(next.inline);
+        self.completed.extend(next.completed);
+        self.created_at = self.created_at.into_iter().chain(next.created_at).min();
+        self.incomplete |= next.incomplete;
+        for (call, child) in next.receipts {
+            if self
+                .receipts
+                .get(&call)
+                .is_some_and(|existing| existing != &child)
+            {
+                self.incomplete = true;
+            } else {
+                self.receipts.insert(call, child);
+            }
+        }
+    }
 }
 
 fn walk_children(
@@ -81,40 +133,60 @@ fn walk_children(
     seat: &str,
     entry: Rollout,
     observed_children: &BTreeSet<String>,
+    require_child_completions: bool,
 ) -> ChildEvidence {
-    let mut result = ChildEvidence {
-        actions: entry.actions,
-        incomplete: entry.incomplete,
-    };
     let mut pending: VecDeque<_> = entry
-        .children
+        .children()
         .into_iter()
         .map(|child| (parent.to_owned(), child))
         .collect();
+    let mut result = entry.into_evidence(false);
     let mut visited = BTreeSet::from([parent.to_owned()]);
     while let Some((parent, child)) = pending.pop_front() {
-        if visited.len() > MAX_CHILDREN || visited.contains(&child) {
+        if visited.len() > MAX_CHILDREN || !visited.insert(child.clone()) {
             result.incomplete = true;
             continue;
         }
-        let verified = find_rollout(index, &child)
-            .and_then(|path| scan(root, path, &child, Some(&parent), seat));
-        let Ok(verified) = verified else {
+        let Ok(verified) = scan_all(root, index, &child, Some(&parent), seat) else {
+            visited.remove(&child);
             result.incomplete = true;
             continue;
         };
-        visited.insert(child.clone());
-        result.actions.extend(verified.actions);
-        result.incomplete |= verified.incomplete;
         pending.extend(
             verified
-                .children
+                .children()
                 .into_iter()
                 .map(|nested| (child.clone(), nested)),
         );
+        let evidence = verified.into_evidence(require_child_completions);
+        result.actions.extend(evidence.actions);
+        result.completed_calls.extend(evidence.completed_calls);
+        result.incomplete |= evidence.incomplete;
     }
     result.incomplete |= !observed_children.is_subset(&visited);
     result
+}
+
+fn scan_all(
+    root: &Path,
+    index: &RolloutIndex,
+    thread: &str,
+    parent: Option<&str>,
+    seat: &str,
+) -> Result<Rollout, String> {
+    let paths = index.get(thread).ok_or("Codex rollout is missing")?;
+    let mut combined = Rollout::default();
+    for path in paths {
+        combined.merge(scan(root, path, thread, parent, seat, true)?);
+    }
+    let mut ids = BTreeSet::new();
+    combined.actions.retain(|action| {
+        action
+            .call_id
+            .as_ref()
+            .is_none_or(|call| ids.insert((action.conversation_id.clone(), call.clone())))
+    });
+    Ok(combined)
 }
 
 fn scan(
@@ -123,6 +195,7 @@ fn scan(
     thread: &str,
     parent: Option<&str>,
     seat: &str,
+    include_root_tools: bool,
 ) -> Result<Rollout, String> {
     contained_file(root, path)?;
     let file = File::open(path).map_err(io_error)?;
@@ -141,10 +214,12 @@ fn scan(
     }
 
     let own_history = metadata["subagent_history_start_ordinal"].as_u64();
-    let mut evidence = Rollout::default();
-    let mut calls = BTreeSet::new();
-    let mut receipts = BTreeMap::new();
-    let mut inline = BTreeSet::new();
+    let mut evidence = Rollout {
+        created_at: metadata["timestamp"]
+            .as_str()
+            .and_then(|value| value.parse::<DateTime<Utc>>().ok()),
+        ..Default::default()
+    };
     let mut line_no = 1;
     loop {
         line.clear();
@@ -166,14 +241,26 @@ fn scan(
                 continue;
             }
         }
-        note_delegation(&record, thread, &mut calls, &mut receipts)?;
-        if let Some(action) = child_action(&record, line_no, thread, parent, seat, &mut inline)? {
+        note_delegation(
+            &record,
+            thread,
+            &mut evidence.requested,
+            &mut evidence.receipts,
+        )?;
+        if let Some(call) = completed_call(&record) {
+            evidence.completed.insert(call.to_owned());
+        }
+        if let Some(action) = child_action(
+            &record,
+            line_no,
+            thread,
+            parent.is_some() || include_root_tools,
+            seat,
+            &mut evidence.inline,
+        )? {
             evidence.actions.push(action);
         }
     }
-    evidence.incomplete = calls.iter().any(|call| !receipts.contains_key(call));
-    evidence.children.extend(receipts.into_values().flatten());
-    evidence.incomplete |= !inline.is_subset(&evidence.children);
     Ok(evidence)
 }
 
@@ -213,11 +300,23 @@ fn note_delegation(
     Ok(())
 }
 
+fn completed_call(record: &Value) -> Option<&str> {
+    let payload = &record["payload"];
+    match (record["type"].as_str()?, payload["type"].as_str()?) {
+        ("response_item", "function_call_output" | "custom_tool_call_output")
+        | (
+            "event_msg",
+            "exec_command_end" | "mcp_tool_call_end" | "patch_apply_end" | "collab_agent_spawn_end",
+        ) => payload["call_id"].as_str(),
+        _ => None,
+    }
+}
+
 fn child_action(
     record: &Value,
     line_no: usize,
     thread: &str,
-    parent: Option<&str>,
+    include_thread_tools: bool,
     seat: &str,
     inline: &mut BTreeSet<String>,
 ) -> Result<Option<ObservedAction>, String> {
@@ -233,7 +332,7 @@ fn child_action(
             inline.insert(id.clone());
             id
         }
-        _ if parent.is_some() => thread.to_owned(),
+        _ if include_thread_tools => thread.to_owned(),
         _ => return Ok(None),
     };
     action.conversation_id = Some(child.clone());
@@ -294,6 +393,9 @@ fn rollout_index(root: &Path, since: NaiveDate) -> Result<RolloutIndex, String> 
             }
         }
     }
+    for paths in index.values_mut() {
+        paths.sort_unstable();
+    }
     Ok(index)
 }
 
@@ -318,13 +420,6 @@ fn date_folders(root: &Path, length: usize) -> Result<Vec<PathBuf>, String> {
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|dirs| dirs.into_iter().flatten().collect())
-}
-
-fn find_rollout<'a>(index: &'a RolloutIndex, id: &str) -> Result<&'a Path, String> {
-    match index.get(id).map(Vec::as_slice) {
-        Some([path]) => Ok(path),
-        _ => Err("Codex child rollout is missing or ambiguous".into()),
-    }
 }
 
 fn io_error(error: io::Error) -> String {

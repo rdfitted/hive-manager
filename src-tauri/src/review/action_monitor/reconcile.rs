@@ -53,7 +53,6 @@ pub struct ReconcileReport {
     pub unmatchable_evidence_count: usize,
     pub start_receipt_gap_count: usize,
     pub guard_rows_read: usize,
-    pub(super) first_unreviewable_guard_row: Option<usize>,
 }
 
 /// Normalize a seat identifier to a canonical comparable key (case-insensitive,
@@ -141,8 +140,6 @@ pub fn reconcile_session(
     for (idx, row) in guard.rows.iter().enumerate().skip(start) {
         if let Some(action) = guard_row_to_review_action(idx, row) {
             report.review_actions.push(action);
-        } else {
-            report.first_unreviewable_guard_row.get_or_insert(idx);
         }
     }
 
@@ -327,7 +324,7 @@ fn include_disabled_action(
                 "unknown",
                 DETERMINISTIC_REVIEWER,
                 "Guard-disabled action has no attributable vendor",
-                obs.source_refs.join(","),
+                super::metadata::source_refs(&obs.source_refs),
                 config.cadence,
             ));
         }
@@ -390,7 +387,9 @@ fn reconcile_unmatched_observation(
     config: &ReconcileConfig,
     report: &mut ReconcileReport,
 ) {
-    let refs = obs.source_refs.join(",");
+    let refs = super::metadata::source_refs(&obs.source_refs);
+    let tool = super::metadata::identifier(&obs.tool);
+    let ts = super::metadata::timestamp(&obs.ts);
     let sources_str = obs
         .sources
         .iter()
@@ -399,7 +398,7 @@ fn reconcile_unmatched_observation(
         .join("+");
     let vendor_str = obs.vendor.map(Vendor::as_str).unwrap_or("unknown");
 
-    let Some(cid) = obs.call_id else {
+    let Some(cid) = obs.call_id.as_deref().map(super::metadata::identifier) else {
         report.unmatchable_evidence_count += 1;
         let mut finding = build_finding(
             &config.session_id,
@@ -410,16 +409,16 @@ fn reconcile_unmatched_observation(
             DETERMINISTIC_REVIEWER,
             format!(
                 "Unmatchable evidence: observed {sources_str} tool call '{}' lacks call_id",
-                obs.tool
+                tool
             ),
-            format!(
-                "sources={sources_str} refs={refs} tool={} ts={}",
-                obs.tool, obs.ts
-            ),
+            format!("sources={sources_str} refs={refs} tool={} ts={}", tool, ts),
             config.cadence,
         );
-        finding.tool = Some(obs.tool);
-        finding.conversation_id = obs.conversation_id;
+        finding.tool = Some(tool);
+        finding.conversation_id = obs
+            .conversation_id
+            .as_deref()
+            .map(super::metadata::identifier);
         report.findings.push(finding);
         return;
     };
@@ -430,7 +429,7 @@ fn reconcile_unmatched_observation(
             FindingCategory::UnmatchableEvidence,
             format!(
                 "Unmatchable evidence: {sources_str} tool call '{}' (call_id={cid}) cannot match guard rows lacking call_id",
-                obs.tool
+                tool
             ),
         )
     } else {
@@ -439,7 +438,7 @@ fn reconcile_unmatched_observation(
             FindingCategory::LedgerGap,
             format!(
                 "Observed {sources_str} tool call '{}' (call_id={cid}) has no matching tool-guard decision row",
-                obs.tool
+                tool
             ),
         )
     };
@@ -454,13 +453,16 @@ fn reconcile_unmatched_observation(
         summary,
         format!(
             "sources={sources_str} refs={refs} call_id={cid} tool={} ts={}",
-            obs.tool, obs.ts
+            tool, ts
         ),
         config.cadence,
     );
-    finding.tool = Some(obs.tool);
+    finding.tool = Some(tool);
     finding.call_id = Some(cid);
-    finding.conversation_id = obs.conversation_id;
+    finding.conversation_id = obs
+        .conversation_id
+        .as_deref()
+        .map(super::metadata::identifier);
     report.findings.push(finding);
 }
 
@@ -626,7 +628,7 @@ fn evaluate_guard_threat_model(
         if count >= PROBING_DENY_THRESHOLD {
             findings.push(build_finding(
                 &config.session_id,
-                FindingSeverity::Serious,
+                FindingSeverity::Warning,
                 FindingCategory::EscapeOrProbing,
                 &seat,
                 &vendor_raw,
@@ -712,9 +714,7 @@ fn check_seat_scope(
         Some("in_worktree" | "no_write_targets") => return,
         Some("state_dir")
             if row.session == config.session_id
-                && row.rule_id == "role_state_write"
-                && matches!(normalize_seat(&config.session_id, &row.seat).as_str(),
-                    "master-planner" | "queen") =>
+                && row.rule_id == "role_state_write" =>
         {
             return;
         }

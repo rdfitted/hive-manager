@@ -188,7 +188,6 @@ pub(super) fn record_in_run_outcome(
         .iter()
         .filter(|action| !outcome.reviewed_actions.contains(&action.action_id))
         .filter_map(|action| action.action_id.strip_prefix("guard:")?.parse().ok())
-        .chain(outcome.reconcile.first_unreviewable_guard_row)
         .min()
         .unwrap_or(outcome.reconcile.guard_rows_read);
     bookmark.reviewed_disabled_actions.extend(

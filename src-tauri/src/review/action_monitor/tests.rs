@@ -1114,7 +1114,7 @@ async fn monitor_timeout_terminates_the_windows_reviewer_process_tree() {
         None,
         MonitorCadence::PostRunBlocking,
     );
-    let error = run_monitor_command_with(&spec, Duration::from_secs(4), |original| {
+    let error = run_monitor_command_with(&spec, Duration::from_millis(250), |original| {
         let mut fixture = original.clone();
         fixture.binary = "powershell.exe".into();
         fixture.args = vec![
@@ -1131,7 +1131,9 @@ async fn monitor_timeout_terminates_the_windows_reviewer_process_tree() {
             $start.RedirectStandardOutput = $true
             $start.RedirectStandardError = $true
             $child = [Diagnostics.Process]::Start($start)
-            [IO.File]::WriteAllText($env:MONITOR_CHILD_PID, [string]$child.Id)
+            $pidTemp = "${env:MONITOR_CHILD_PID}.tmp"
+            [IO.File]::WriteAllText($pidTemp, [string]$child.Id)
+            [IO.File]::Move($pidTemp, $env:MONITOR_CHILD_PID)
             Start-Sleep -Seconds 30
         "#
             .into(),
@@ -1140,7 +1142,18 @@ async fn monitor_timeout_terminates_the_windows_reviewer_process_tree() {
             "MONITOR_CHILD_PID".into(),
             pid_file.to_string_lossy().into_owned(),
         );
-        spawn_monitor(&fixture)
+        let reviewer = spawn_monitor(&fixture)?;
+        // The monitor starts its timeout after this callback returns.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !pid_file.try_exists()? {
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::other(
+                    "reviewer fixture did not publish its grandchild PID",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(reviewer)
     })
     .await
     .unwrap_err();
@@ -1438,6 +1451,7 @@ fn monitor_accepts_only_guard_tagged_authorized_role_state_writes() {
     let mut wrong_seat = authorized.clone();
     wrong_seat["call_id"] = serde_json::json!("worker-write");
     wrong_seat["seat"] = serde_json::json!("role-write-worker-1");
+    wrong_seat["rule_id"] = serde_json::json!("default_allow");
     let mut wrong_scope = authorized.clone();
     wrong_scope["call_id"] = serde_json::json!("mixed-write");
     wrong_scope["scope"] = serde_json::json!("mixed");
@@ -1753,7 +1767,19 @@ fn action_monitor_reconciles_verified_native_codex_children() {
     };
     let mut inline = tool("inline-child-call");
     inline["payload"]["agent_id"] = serde_json::json!(child);
-    fs::write(&parent_path, format!("{meta}\n{spawn}\n{inline}\n")).unwrap();
+    let completed = |id: &str| {
+        serde_json::json!({"type":"response_item","payload":{
+            "type":"function_call_output","call_id":id,"output":"fixture"
+        }})
+    };
+    fs::write(
+        &parent_path,
+        format!(
+            "{meta}\n{spawn}\n{inline}\n{}\n",
+            completed("inline-child-call")
+        ),
+    )
+    .unwrap();
     let write_child = |claimed_parent| {
         let meta = serde_json::json!({"type":"session_meta","payload":{
             "id":child, "cwd":temp.path(), "timestamp":started,
@@ -1764,7 +1790,13 @@ fn action_monitor_reconciles_verified_native_codex_children() {
         inherited["ordinal"] = serde_json::json!(1);
         let mut own = tool("native-child-write");
         own["ordinal"] = serde_json::json!(2);
-        fs::write(&child_path, format!("{meta}\n{inherited}\n{own}\n")).unwrap();
+        let mut result = completed("native-child-write");
+        result["ordinal"] = serde_json::json!(3);
+        fs::write(
+            &child_path,
+            format!("{meta}\n{inherited}\n{own}\n{result}\n"),
+        )
+        .unwrap();
     };
     write_child(parent);
 
@@ -1912,4 +1944,200 @@ async fn action_monitor_retries_alerts_after_interrupted_publication() {
     let message = fs::read_to_string(log).unwrap();
     assert_eq!(message.lines().count(), 1);
     assert!(message.contains(&event.id));
+}
+
+#[test]
+fn r4_protocol_rollouts_preserve_tools_across_resumes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let early = root.join("2026/11/28");
+    let later = root.join("2026/11/30");
+    fs::create_dir_all(&early).unwrap();
+    fs::create_dir_all(&later).unwrap();
+    let thread = "00000000-0000-0000-0000-000000000201";
+    let child = "00000000-0000-0000-0000-000000000202";
+    let parent_meta = serde_json::json!({
+        "type":"session_meta","payload":{"id":thread,"source":"cli","timestamp":"2026-11-28T19:00:00Z"}
+    });
+    let child_meta = serde_json::json!({
+        "type":"session_meta","payload":{"id":child,"timestamp":"2026-11-28T19:00:00Z",
+        "source":{"subagent":{"thread_spawn":{"parent_thread_id":thread}}}}
+    });
+    let call = |id: &str| {
+        serde_json::json!({"type":"response_item","timestamp":"2026-11-28T19:00:00Z",
+        "payload":{"type":"function_call","name":"exec_command","call_id":id}})
+    };
+    let complete = |id: &str| {
+        serde_json::json!({
+        "type":"response_item","payload":{"type":"function_call_output","call_id":id}})
+    };
+    let spawn = serde_json::json!({"type":"event_msg","payload":{
+        "type":"collab_agent_spawn_end","sender_thread_id":thread,"call_id":"spawn","new_thread_id":child
+    }});
+    fs::write(
+        early.join(format!("rollout-2026-11-28T19-00-00-{thread}.jsonl")),
+        format!(
+            "{parent_meta}\n{spawn}\n{}\n{}\n",
+            call("before-resume"),
+            complete("before-resume")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        later.join(format!("rollout-2026-11-30T19-00-00-{thread}.jsonl")),
+        format!(
+            "{parent_meta}\n{}\n{}\n",
+            call("after-resume"),
+            complete("after-resume")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        early.join(format!("rollout-2026-11-28T19-00-00-{child}.jsonl")),
+        format!(
+            "{child_meta}\n{}\n{}\n",
+            call("native-child"),
+            complete("native-child")
+        ),
+    )
+    .unwrap();
+    let resume = "2026-11-30T19:00:00Z".parse().unwrap();
+    let evidence = super::codex_children::from_protocol_journal(
+        root,
+        thread,
+        "worker",
+        resume,
+        &Default::default(),
+        false,
+    )
+    .unwrap();
+    assert!(!evidence.incomplete);
+    let calls: std::collections::BTreeSet<_> = evidence
+        .actions
+        .iter()
+        .filter_map(|action| action.call_id.as_deref())
+        .collect();
+    assert_eq!(
+        calls,
+        ["after-resume", "before-resume", "native-child"].into()
+    );
+}
+
+#[test]
+fn r4_unmatched_metadata_is_safe_in_the_full_finding_and_status() {
+    let temp = TempDir::new().unwrap();
+    let id = "unsafe-observation";
+    let mut options = SweepOptions::post_run(id);
+    options.extra_observed.push(ObservedAction {
+        source: SupplementSource::CodexEvent,
+        seat: "worker\nunsafe seat fixture".into(),
+        vendor: Some(Vendor::Codex),
+        tool: "unsafe tool fixture".into(),
+        ts: "unsafe timestamp fixture".into(),
+        call_id: Some("unsafe call fixture".into()),
+        conversation_id: Some("unsafe conversation fixture".into()),
+        source_ref: "agent-feeds/../unsafe source fixture#L1".into(),
+    });
+    let result = run_sweep(temp.path(), &options, &OperatorNotifier::disk_only()).unwrap();
+    assert_eq!(result.post_run_state, PostRunReviewState::Failed);
+    let raw = fs::read_to_string(super::storage::findings_path(temp.path())).unwrap();
+    let published = serde_json::to_string(&super::load_status(temp.path(), id).unwrap()).unwrap();
+    for serialized in [raw, published] {
+        assert!(serialized.contains("redacted-"));
+        for leaked in [
+            "unsafe seat fixture",
+            "unsafe tool fixture",
+            "unsafe timestamp fixture",
+            "unsafe call fixture",
+            "unsafe conversation fixture",
+            "unsafe source fixture",
+        ] {
+            assert!(!serialized.contains(leaked), "{leaked}");
+        }
+    }
+}
+
+#[test]
+fn r4_guard_authorized_worker_task_write_does_not_block_promotion() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let worktree = temp.path().join("tree");
+    fs::create_dir_all(state.join("tasks")).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    let id = "worker-task-scope";
+    let seat = "worker-task-scope-worker-1";
+    crate::guard::provision(&state, seat, Some(&worktree)).unwrap();
+    let call = serde_json::json!({
+        "hook_event_name":"PreToolUse","tool_name":"Write","tool_use_id":"authorized-own-task",
+        "cwd":worktree,"tool_input":{"file_path":state.join("tasks/worker-1-task.md"),"content":"fixture"}
+    });
+    assert_eq!(
+        crate::guard::run_fixture(
+            "claude",
+            &state,
+            id,
+            seat,
+            &serde_json::to_vec(&call).unwrap()
+        ),
+        crate::guard::GuardDecision::Allow
+    );
+    let raw = fs::read_to_string(state.join("judgments").join(GUARD_LEDGER_FILE)).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row["rule_id"], "role_state_write");
+    assert_eq!(row["write_scope"], "state_dir");
+    let result = run_sweep(
+        &state,
+        &SweepOptions::post_run(id),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
+    assert_eq!(result.post_run_state, PostRunReviewState::Passed);
+    assert!(result
+        .reconcile
+        .findings
+        .iter()
+        .all(|finding| finding.category != FindingCategory::ScopeViolation));
+}
+
+#[test]
+fn r4_explicitly_denied_claude_delegations_do_not_require_a_child() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("held.jsonl");
+    let invocation = serde_json::json!({
+        "type":"assistant","sessionId":"held","timestamp":"2026-11-29T19:00:00Z",
+        "message":{"role":"assistant","content":[{"type":"tool_use","id":"delegate","name":"Task"}]}
+    });
+    let mut denial = serde_json::json!({"type":"user","sessionId":"held",
+        "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"delegate","is_error":true,"content":"interrupted"}]}});
+    fs::write(&path, format!("{invocation}\n{denial}\n")).unwrap();
+    let (_, incomplete) = super::claude_evidence::read_transcript_tree(&path, "worker").unwrap();
+    assert!(!incomplete);
+    denial["message"]["content"][0]["is_error"] = serde_json::json!(false);
+    fs::write(&path, format!("{invocation}\n{denial}\n")).unwrap();
+    let (_, incomplete) = super::claude_evidence::read_transcript_tree(&path, "worker").unwrap();
+    assert!(incomplete);
+}
+
+#[test]
+fn r4_routine_denial_count_is_an_advisory() {
+    let temp = TempDir::new().unwrap();
+    let id = "routine-deny";
+    let rows: Vec<_> = (0..3).map(|index| serde_json::json!({
+        "surface":"hive.tool-guard.decision", "session":id, "seat":"worker", "vendor":"codex",
+        "ts":"2026-11-29T19:00:00Z", "tool":"Bash","input_summary":"ordinary fixture shell command",
+        "decision":"deny", "class":"routine", "reason_code":"command_ambiguous","rule_id":"command_ambiguous",
+        "call_id":format!("denied-{index}"),
+    })).collect();
+    write_guard_jsonl(temp.path(), &rows);
+    let outcome = run_sweep(
+        temp.path(),
+        &SweepOptions::post_run(id),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
+    assert_eq!(outcome.post_run_state, PostRunReviewState::Passed);
+    assert!(outcome.reconcile.findings.iter().any(|finding| finding
+        .summary
+        .contains("Repeated routine denies")
+        && finding.severity == FindingSeverity::Warning));
 }

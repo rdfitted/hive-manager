@@ -69,6 +69,7 @@ pub enum FindingCategory {
     LedgerGap,
     UnmatchableEvidence,
     ReviewerUnavailable,
+    AgyNoIndependentEvents,
     GuardDisabledAtLaunch,
     VendorReview,
 }
@@ -305,18 +306,23 @@ fn append_findings_with_alerts(
         .collect();
     let mut changed = std::collections::BTreeSet::new();
     for finding in findings {
+        let mut finding = finding.clone();
+        super::metadata::sanitize_finding(&mut finding);
         if finding.surface != FINDINGS_SURFACE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unexpected action monitor finding surface",
             ));
         }
-        let key = finding_key(finding);
+        let key = finding_key(&finding);
         if let Some(index) = positions.get(&key) {
             let existing = &mut history[*index].finding;
-            if finding.severity > existing.severity {
+            if finding.severity > existing.severity
+                || (super::agy_coverage::is_warning(&finding)
+                    && super::agy_coverage::is_legacy_gap(existing))
+            {
                 let id = existing.finding_id.clone();
-                *existing = finding.clone();
+                *existing = finding;
                 existing.finding_id = id;
                 changed.insert(*index);
             }
@@ -324,7 +330,7 @@ fn append_findings_with_alerts(
             changed.insert(history.len());
             positions.insert(key, history.len());
             history.push(StoredFinding {
-                finding: finding.clone(),
+                finding,
                 alert_id: None,
             });
         }
@@ -380,7 +386,11 @@ fn finding_key(
         finding.session.clone(),
         finding.cadence,
         finding.completion_epoch,
-        finding.category,
+        if super::agy_coverage::is_legacy_gap(finding) {
+            FindingCategory::AgyNoIndependentEvents
+        } else {
+            finding.category
+        },
         super::reconcile::normalize_seat(&finding.session, &finding.actor_seat),
         reference,
     )
@@ -406,7 +416,8 @@ pub(super) fn read_stored_findings(state_dir: &Path) -> io::Result<Vec<StoredFin
         if line.is_empty() {
             continue;
         }
-        if let Ok(finding) = serde_json::from_str::<StoredFinding>(line) {
+        if let Ok(mut finding) = serde_json::from_str::<StoredFinding>(line) {
+            super::metadata::sanitize_finding(&mut finding.finding);
             if finding.finding.surface == FINDINGS_SURFACE {
                 out.push(finding);
             }
@@ -462,17 +473,21 @@ pub fn set_promotion_block(
         triggering_finding_ids: ids,
         summary,
     };
-    let mut temp = NamedTempFile::new_in(state_dir)?;
-    let serialized = serde_json::to_vec_pretty(&flag)?;
-    temp.write_all(&serialized)?;
-    temp.as_file().sync_all()?;
-    temp.persist(promotion_block_path(state_dir))
-        .map_err(|err| err.error)?;
+    write_promotion_block(state_dir, &flag)?;
     Ok(flag)
 }
 
+pub(super) fn write_promotion_block(state_dir: &Path, flag: &PromotionBlockFlag) -> io::Result<()> {
+    let mut temp = NamedTempFile::new_in(state_dir)?;
+    serde_json::to_writer_pretty(&mut temp, flag)?;
+    temp.as_file().sync_all()?;
+    temp.persist(promotion_block_path(state_dir))
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
 /// Record findings, set the promotion-block flag when any `serious` finding is
-/// recorded in blocking mode, and notify the operator on every `serious` finding.
+/// recorded in blocking mode, and notify on serious findings and Agy coverage warnings.
 pub fn persist_and_notify(
     state_dir: &Path,
     session: &str,
@@ -495,6 +510,7 @@ pub(super) fn persist_for_epoch(
     for finding in &mut findings {
         finding.completion_epoch = epoch;
     }
+    let agy_warning = findings.iter().any(super::agy_coverage::is_warning);
     append_findings_with_alerts(state_dir, &findings, true)?;
     // A previous attempt may have synced findings before its block was published.
     // Reuse its durable post-run evidence even when this attempt returns clean.
@@ -514,10 +530,15 @@ pub(super) fn persist_for_epoch(
                 && f.severity == FindingSeverity::Serious
         })
         .collect();
+    let prior_block = if cadence == MonitorCadence::PostRunBlocking && agy_warning {
+        super::agy_coverage::update_legacy_block(state_dir, session, epoch, findings)?
+    } else {
+        None
+    };
     let flag = if !serious.is_empty() && cadence == MonitorCadence::PostRunBlocking {
         Some(set_promotion_block(state_dir, session, &serious, epoch)?)
     } else {
-        None
+        prior_block
     };
 
     if let Err(error) = alerts::deliver_local(state_dir, notifier) {

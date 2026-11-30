@@ -11,10 +11,13 @@
 //! passed | failed | unreviewable`) over HTTP where promotion is allowed ONLY
 //! on `passed`.
 
+mod agy_coverage;
 mod alerts;
 mod claude_evidence;
 mod codex_children;
 pub(crate) mod completion;
+pub(crate) mod completion_intent;
+mod metadata;
 mod protocol_evidence;
 pub mod reconcile;
 pub(crate) mod review_session;
@@ -25,6 +28,7 @@ pub mod schema;
 pub mod spawner;
 pub mod storage;
 pub mod vendor;
+mod watcher;
 
 #[cfg(test)]
 mod scheduler_tests;
@@ -201,7 +205,7 @@ pub fn is_in_run_sweep_due(
 /// Load the current monitor status snapshot from `<state-dir>`.
 ///
 /// Promotion is allowed ONLY when `post_run_state == PostRunReviewState::Passed`
-/// (completed post-run review with zero serious findings and full coverage).
+/// (completed post-run review with no blocking findings or coverage gaps).
 #[cfg(test)]
 pub fn load_status(state_dir: &Path, session_id: &str) -> io::Result<ActionMonitorStatus> {
     let bookmark = scheduler::load_session_state(state_dir, session_id)?;
@@ -407,6 +411,7 @@ pub(crate) fn collect_reconcile_only(
         reviewed_disabled_actions: options.reviewed_disabled_actions.clone(),
     };
     let mut report = reconcile_session(&guard, &receipt_gaps, &observed, &config);
+    record_unsupported_vendor_coverage(options, &guard, &mut report);
     if options.cadence == MonitorCadence::PostRunBlocking {
         failures.sort_unstable();
         report.evidence_digest = evidence_digest(
@@ -447,8 +452,7 @@ fn record_post_run_coverage(
     incomplete_children: Vec<(String, Vendor)>,
     report: &mut ReconcileReport,
 ) {
-    record_incomplete_antigravity_coverage(options, config, report);
-    record_unsupported_vendor_coverage(options, guard, report);
+    agy_coverage::record_gaps(options, config, guard, report);
     if options.prior_completion_unreadable {
         report.findings.push(build_finding(
             &options.session_id,
@@ -470,30 +474,8 @@ fn record_post_run_coverage(
             seat.1.as_str(),
             match seat.1 {
                 Vendor::Claude => "Claude subagent tool-event coverage",
-                _ => "Codex subagent tool-event coverage",
+                _ => "Codex protocol or subagent tool-event coverage",
             },
-        ));
-    }
-}
-
-fn record_incomplete_antigravity_coverage(
-    options: &SweepOptions,
-    config: &ReconcileConfig,
-    report: &mut ReconcileReport,
-) {
-    let mut agy_seats: Vec<_> = config
-        .known_seat_vendors
-        .iter()
-        .filter_map(|(seat, vendor)| (*vendor == Vendor::Agy).then_some(seat))
-        .collect();
-    agy_seats.sort_unstable();
-    for seat in agy_seats {
-        report.coverage_incomplete = true;
-        report.findings.push(unavailable_evidence(
-            options,
-            seat,
-            Vendor::Agy.as_str(),
-            "no independent Antigravity tool-event source",
         ));
     }
 }
@@ -513,14 +495,14 @@ fn record_unsupported_vendor_coverage(
         }))
         .map(|seat| reconcile::normalize_seat(&options.session_id, seat))
         .collect::<std::collections::BTreeSet<_>>();
+    let blocking = options.cadence == MonitorCadence::PostRunBlocking;
+    report.coverage_incomplete |= blocking && !unsupported.is_empty();
     for seat in unsupported {
-        report.coverage_incomplete = true;
-        report.findings.push(unavailable_evidence(
-            options,
-            &seat,
-            "unknown",
-            "unsupported vendor",
-        ));
+        let mut finding = unavailable_evidence(options, &seat, "unknown", "unsupported vendor");
+        if !blocking {
+            finding.severity = FindingSeverity::Warning;
+        }
+        report.findings.push(finding);
     }
 }
 

@@ -513,8 +513,8 @@ fn read_bound_codex_rollout(
         identity.spawned_at,
     )
     .unwrap_or_else(|_| super::codex_children::ChildEvidence {
-        actions: Vec::new(),
         incomplete: true,
+        ..Default::default()
     });
     let child_calls: HashSet<_> = children
         .actions

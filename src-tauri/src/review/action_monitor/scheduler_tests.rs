@@ -229,6 +229,20 @@ fn register_codex_fixture_with_transport(
         agent.transcript_spawned_at = Some(t0());
         let thread = uuid::Uuid::new_v4().to_string();
         agent.provider_session_id = Some(thread.clone());
+        let root = state
+            .storage
+            .session_dir(&session.id)
+            .join("fixture-codex-rollouts");
+        let bucket = root.join("2026/11/29");
+        fs::create_dir_all(&bucket).unwrap();
+        let meta = serde_json::json!({
+            "type":"session_meta","payload":{"id":thread,"cwd":session.project_path,"source":"cli","timestamp":t0()}
+        });
+        fs::write(
+            bucket.join(format!("rollout-2026-11-29T19-00-00-{thread}.jsonl")),
+            format!("{meta}\n"),
+        )
+        .unwrap();
         registry
             .register(
                 &session.id,
@@ -826,7 +840,7 @@ async fn lifecycle_fail_closed_on_timeout_nonzero_exit_and_malformed_output() {
 }
 
 #[tokio::test]
-async fn lifecycle_unreviewable_single_vendor_blocks_promotion_and_persists_gaps() {
+async fn lifecycle_single_acting_vendor_and_ledger_gap_block_promotion() {
     let (_storage_tmp, state) = setup_state();
     let project_tmp = TempDir::new().unwrap();
     let session_id = "am-unrev";
@@ -877,7 +891,7 @@ async fn lifecycle_unreviewable_single_vendor_blocks_promotion_and_persists_gaps
     .await;
 
     assert_eq!(executed.len(), 1);
-    assert_eq!(executed[0].post_run_state, PostRunReviewState::Unreviewable);
+    assert_eq!(executed[0].post_run_state, PostRunReviewState::Failed);
     assert!(runner.calls().is_empty());
     let findings = read_findings(&state.storage.session_dir(session_id)).unwrap();
     assert!(findings.iter().any(|f| {
@@ -888,7 +902,7 @@ async fn lifecycle_unreviewable_single_vendor_blocks_promotion_and_persists_gaps
             && f.reviewer_vendor == UNASSIGNED_REVIEWER
     }));
     let status = load_status(&state.storage.session_dir(session_id), session_id).unwrap();
-    assert_eq!(status.post_run_state, PostRunReviewState::Unreviewable);
+    assert_eq!(status.post_run_state, PostRunReviewState::Failed);
     assert!(!status.promotion_allowed);
     assert!(status.promotion_blocked);
 }
@@ -1312,7 +1326,7 @@ async fn lifecycle_reports_missing_and_unreadable_raw_sources_and_continues() {
         Some(codex.path()),
     )
     .await;
-    assert_eq!(result[0].post_run_state, PostRunReviewState::Unreviewable);
+    assert_eq!(result[0].post_run_state, PostRunReviewState::Failed);
     for seat in &seats[..4] {
         assert!(
             result[0]
@@ -1555,6 +1569,7 @@ async fn registered_codex_protocol_journal_can_pass_but_missing_or_foreign_journ
                 },
             )
             .unwrap();
+        append_protocol_completion(&state, id, seat, thread, "call-1");
         let journal = state
             .storage
             .session_dir(id)
@@ -1679,19 +1694,112 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
 }
 
 #[tokio::test]
-async fn completed_antigravity_seat_requires_independent_tool_events() {
+async fn completed_antigravity_without_independent_events_passes_and_warns_once() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
     let (_temp, state) = setup_state();
     let project = TempDir::new().unwrap();
-    let id = "agy-incomplete-coverage";
+    let id = "agy-coverage-warning";
     let seat = "worker-1";
     let evidence = project.path().join(".hive-manager").join(id);
+    let authority = state.storage.session_dir(id);
     seed_guard_row(&evidence, id, seat, "agy", "visible-call");
     let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
     session.state = SessionState::Completed;
     insert_review_session(&state, session);
+    let mut events = state.event_bus.subscribe_session(id.into());
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
-    let sweeps = tick_once(
+    let tick = |at| {
+        tick_once(
+            &state,
+            &runner,
+            MonitorMode::Enabled,
+            at,
+            IN_RUN_SWEEP_INTERVAL,
+            Duration::from_secs(1),
+        )
+    };
+    let sweeps = tick(t0()).await;
+    assert_eq!(runner.calls().len(), 1, "review the evidence we do have");
+    assert_eq!(sweeps[0].post_run_state, PostRunReviewState::Passed);
+    assert!(sweeps[0].promotion_block.is_none());
+    assert!(sweeps[0]
+        .reconcile
+        .findings
+        .iter()
+        .any(|finding| finding.actor_seat == seat
+            && finding.category == FindingCategory::AgyNoIndependentEvents
+            && finding.severity == FindingSeverity::Warning));
+
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.severity, crate::domain::event::Severity::Warning);
+    assert_eq!(event.payload["category"], "agy_no_independent_events");
+    assert_eq!(event.payload["promotion_blocked"], false);
+
+    let app = crate::http::routes::create_router(Arc::clone(&state));
+    let response = app
+        .oneshot(
+            Request::get(format!("/api/sessions/{id}/action-monitor"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 16384).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["promotion_allowed"], true);
+    assert_eq!(status["serious_count"], 0);
+    let findings = status["findings"].as_array().unwrap();
+    assert!(findings
+        .iter()
+        .any(|finding| finding["category"] == "agy_no_independent_events"
+            && finding["severity"] == "warning"));
+
+    // New evidence requires another sweep, but the same warning in this epoch
+    // must not create another operator notification.
+    seed_guard_row(&evidence, id, seat, "agy", "late-call");
+    super::completion::enqueue(&state.storage.sessions_dir(), id);
+    assert_eq!(
+        tick(t0() + ChronoDuration::seconds(30)).await[0].post_run_state,
+        PostRunReviewState::Passed
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), events.recv())
+            .await
+            .is_err()
+    );
+    let log = fs::read_to_string(authority.join("coordination/coordination.log")).unwrap();
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.contains("WARNING finding"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn antigravity_warning_does_not_override_independent_blockers() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "agy-warning-with-block";
+    let mut session = make_hive_session(
+        id,
+        &project.path().to_string_lossy(),
+        &["agy-worker", "unsupported-worker"],
+    );
+    session.agents[1].config.cli = "fixture-unsupported-cli".into();
+    session.state = SessionState::Completed;
+    insert_review_session(&state, session);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let outcomes = tick_once(
         &state,
         &runner,
         MonitorMode::Enabled,
@@ -1700,17 +1808,190 @@ async fn completed_antigravity_seat_requires_independent_tool_events() {
         Duration::from_secs(1),
     )
     .await;
-    assert_eq!(runner.calls().len(), 1, "review the evidence we do have");
-    assert_eq!(sweeps[0].post_run_state, PostRunReviewState::Unreviewable);
-    assert!(sweeps[0].promotion_block.is_some());
-    assert!(sweeps[0]
+    assert_eq!(outcomes[0].post_run_state, PostRunReviewState::Unreviewable);
+    let status = load_status(&state.storage.session_dir(id), id).unwrap();
+    assert!(!status.promotion_allowed);
+    assert!(status.promotion_block.is_some());
+    assert!(status.findings.iter().any(|finding| finding.category
+        == FindingCategory::AgyNoIndependentEvents
+        && finding.severity == FindingSeverity::Warning));
+    assert!(status
+        .findings
+        .iter()
+        .any(|finding| finding.summary.contains("unsupported vendor")
+            && finding.severity == FindingSeverity::Serious));
+}
+
+#[tokio::test]
+async fn antigravity_warning_cannot_replace_a_successful_nonacting_review() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "agy-no-reviewer";
+    let seat = "worker";
+    let evidence = project.path().join(".hive-manager").join(id);
+    seed_guard_row(&evidence, id, seat, "agy", "requires-review");
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+    session.state = SessionState::Completed;
+    insert_review_session(&state, session);
+    let runner = FakeReviewerRunner::with_behavior(FakeBehavior::Timeout);
+    let first = tick_once_with_config(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+        &[Vendor::Agy],
+        None,
+        None,
+    )
+    .await;
+    assert!(runner.calls().is_empty());
+    assert_eq!(first[0].post_run_state, PostRunReviewState::Running);
+    let authority = state.storage.session_dir(id);
+    let status = load_status(&authority, id).unwrap();
+    assert!(!status.promotion_allowed);
+    assert!(status.retry_reason.unwrap().contains("non-acting reviewer"));
+
+    let second = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0() + ChronoDuration::seconds(30),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(runner.calls().len(), 1);
+    assert_eq!(second[0].post_run_state, PostRunReviewState::Running);
+    let status = load_status(&authority, id).unwrap();
+    assert!(!status.promotion_allowed);
+    assert!(status.retry_reason.unwrap().contains("timed out"));
+}
+
+#[tokio::test]
+async fn antigravity_without_a_guard_or_independent_source_remains_blocked() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "agy-disabled-no-evidence";
+    let seat = "agy-worker";
+    let evidence = project.path().join(".hive-manager").join(id);
+    let ledger = evidence.join("judgments").join(GUARD_LEDGER_FILE);
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let row = serde_json::json!({
+        "surface":"hive.tool-guard.decision","ts":t0(),"session":id,"seat":seat,"vendor":"agy",
+        "tool":"seat_spawn","reason_code":"guard_disabled_at_launch","rule_id":"managed_spawn_v1",
+        "decision":"allow","class":"routine","input_summary":"fixture",
+        "call_id":"00000000-0000-0000-0000-000000000123",
+    });
+    fs::write(ledger, format!("{row}\n")).unwrap();
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+    session.state = SessionState::Completed;
+    insert_review_session(&state, session);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let outcomes = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(outcomes[0].post_run_state, PostRunReviewState::Unreviewable);
+    assert!(outcomes[0].promotion_block.is_some());
+    assert!(outcomes[0]
         .reconcile
         .findings
         .iter()
-        .any(|finding| finding.actor_seat == seat
-            && finding
-                .summary
-                .contains("no independent Antigravity tool-event source")));
+        .any(
+            |finding| finding.category == FindingCategory::GuardDisabledAtLaunch
+                && finding.severity == FindingSeverity::Serious
+        ));
+}
+
+#[tokio::test]
+async fn existing_antigravity_only_block_is_rechecked_and_other_findings_survive() {
+    use super::storage::{append_findings, build_finding, set_promotion_block};
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    for (id, retain_real_block) in [("old-agy-warning", false), ("old-agy-and-serious", true)] {
+        let seat = "worker";
+        let authority = state.storage.session_dir(id);
+        let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+        session.state = SessionState::Completed;
+        let epoch = save_review_session(&state, &session);
+        let cadence = MonitorCadence::PostRunBlocking;
+        let mut old = build_finding(
+            id,
+            FindingSeverity::Serious,
+            FindingCategory::MonitoringTampering,
+            seat,
+            "agy",
+            DETERMINISTIC_REVIEWER,
+            "Action monitor evidence unavailable (no independent Antigravity tool-event source)",
+            "Evidence could not be read or verified",
+            cadence,
+        );
+        old.completion_epoch = epoch;
+        let old_id = old.finding_id.clone();
+        let mut prior = vec![old];
+        if retain_real_block {
+            let mut finding = build_finding(
+                id,
+                FindingSeverity::Serious,
+                FindingCategory::ScopeViolation,
+                seat,
+                "agy",
+                DETERMINISTIC_REVIEWER,
+                "Fixture outside write",
+                "scope=outside_worktree",
+                cadence,
+            );
+            finding.completion_epoch = epoch;
+            prior.push(finding);
+        }
+        append_findings(&authority, &prior).unwrap();
+        set_promotion_block(&authority, id, &prior.iter().collect::<Vec<_>>(), epoch).unwrap();
+        let mut bookmark = load_session_state(&authority, id).unwrap();
+        bookmark.completion_epoch = epoch;
+        bookmark.post_run_state = PostRunReviewState::Unreviewable;
+        save_session_state(&authority, &bookmark).unwrap();
+        let _ = super::completion::take_queued(&state.storage.sessions_dir());
+        let runner =
+            FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+        let outcomes = tick_once(
+            &state,
+            &runner,
+            MonitorMode::Enabled,
+            t0(),
+            IN_RUN_SWEEP_INTERVAL,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "the scheduler recovers the existing verdict"
+        );
+        let status = load_status(&authority, id).unwrap();
+        assert_eq!(status.promotion_allowed, !retain_real_block);
+        assert_eq!(status.serious_count, usize::from(retain_real_block));
+        let warning = status
+            .findings
+            .iter()
+            .find(|finding| finding.finding_id == old_id)
+            .unwrap();
+        assert_eq!(warning.category, FindingCategory::AgyNoIndependentEvents);
+        assert_eq!(warning.severity, FindingSeverity::Warning);
+        if retain_real_block {
+            let flag = status.promotion_block.unwrap();
+            assert_eq!(flag.triggering_finding_ids, [prior[1].finding_id.clone()]);
+        } else {
+            assert!(status.promotion_block.is_none());
+        }
+    }
 }
 
 #[tokio::test]
@@ -2133,12 +2414,14 @@ fn action_monitor_protocol_seats_are_read_in_stable_order() {
                 },
             )
             .unwrap();
+        append_protocol_completion(&state, id, &agent.id, thread, "fixture");
     }
     session.state = SessionState::Completed;
     save_review_session(&state, &session);
     let session = super::review_session::ReviewSession::load(&state, id).unwrap();
     let options = session.sweep_options(&state, MonitorCadence::PostRunBlocking, &[], None, None);
     let authority = state.storage.session_dir(id);
+    let root = authority.join("fixture-codex-rollouts");
     let expected = ["worker-a", "worker-b", "worker-q", "worker-z"];
     let mut fingerprint = None;
     for _ in 0..16 {
@@ -2148,7 +2431,7 @@ fn action_monitor_protocol_seats_are_read_in_stable_order() {
         super::protocol_evidence::read_codex_protocol_seats(
             &authority,
             &rebuilt.codex_seats,
-            None,
+            Some(&root),
             &mut evidence,
         );
         assert_eq!(
@@ -2333,4 +2616,321 @@ async fn action_monitor_corrupt_prior_completion_saves_and_records_warning() {
         .any(|f| f.severity == FindingSeverity::Warning
             && f.summary
                 .contains("previous session completion record was unreadable")));
+}
+
+fn append_protocol_completion(state: &AppState, session: &str, seat: &str, thread: &str, id: &str) {
+    state
+        .transports()
+        .append_event(
+            session,
+            seat,
+            crate::transport::AgentEvent {
+                agent_id: seat.into(),
+                cursor: String::new(),
+                ts: (t0() + ChronoDuration::seconds(8)).to_rfc3339(),
+                kind: crate::transport::AgentEventKind::ToolResult,
+                source_id: Some(format!("{thread}:{id}")),
+                truncated: false,
+                payload: serde_json::json!({"tool_id":id,"completed":true}),
+                artifact: None,
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn action_monitor_r4_accepted_completion_survives_dropped_reply_and_duplicates() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "durable-complete";
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    session.last_activity_at = Utc::now() - ChronoDuration::minutes(11);
+    insert_review_session(&state, session);
+    let app = crate::http::routes::create_router(Arc::clone(&state));
+    let request = || {
+        Request::post(format!("/api/sessions/{id}/complete"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let path = state
+        .storage
+        .session_dir(id)
+        .join("hive-completion-intent.json");
+    let first = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let durable = fs::read(&path).expect("completion intent must precede the 202");
+    let second = app.oneshot(request()).await.unwrap();
+    assert_eq!(second.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        durable,
+        fs::read(&path).unwrap(),
+        "duplicate reused the existing intent"
+    );
+    drop(first);
+    drop(second);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while path.exists() || state.storage.load_session(id).unwrap().state != "Completed" {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let log = state
+        .storage
+        .session_dir(id)
+        .join("coordination/coordination.log");
+    assert!(!fs::read_to_string(log)
+        .unwrap_or_default()
+        .contains("Completion could not finish"));
+}
+
+#[tokio::test]
+async fn action_monitor_r4_completes_a_persisted_intent_at_startup() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "restart-complete";
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    session.last_activity_at = Utc::now() - ChronoDuration::minutes(11);
+    save_review_session(&state, &session);
+    let path = state
+        .storage
+        .session_dir(id)
+        .join("hive-completion-intent.json");
+    fs::write(
+        &path,
+        serde_json::json!({"requested_at":t0(),"failure":null}).to_string(),
+    )
+    .unwrap();
+    super::completion_intent::recover(&state);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while path.exists() || state.storage.load_session(id).unwrap().state != "Completed" {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        super::completion::read_epoch(&state.storage.session_dir(id))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn action_monitor_r4_protocol_starts_need_completion_and_independent_evidence() {
+    for (case, expect_good) in [
+        ("delta-only", false),
+        ("no-rollout", false),
+        ("raw-only", true),
+    ] {
+        let (_temp, state) = setup_state();
+        let project = TempDir::new().unwrap();
+        let id = "protocol-r4";
+        let seat = "worker";
+        let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+        register_codex_fixture(&state, &mut session);
+        let parent = session.agents[0].provider_session_id.clone().unwrap();
+        let authority = state.storage.session_dir(id);
+        let bucket = authority.join("fixture-codex-rollouts/2026/11/29");
+        let raw = bucket.join(format!("rollout-2026-11-29T19-00-00-{parent}.jsonl"));
+        let evidence = project.path().join(".hive-manager").join(id);
+        seed_guard_row(&evidence, id, seat, "codex", "fixture-call");
+        if case == "raw-only" {
+            let base = fs::read_to_string(&raw).unwrap();
+            let call = serde_json::json!({"type":"response_item","timestamp":t0(),"payload":{
+                "type":"function_call","name":"exec_command","call_id":"fixture-call"}});
+            let done = serde_json::json!({"type":"response_item","timestamp":t0(),"payload":{
+                "type":"function_call_output","call_id":"fixture-call","output":"fixture"}});
+            fs::write(&raw, format!("{base}{call}\n{done}\n")).unwrap();
+        } else {
+            let registry = state.transports();
+            for (kind, payload) in [
+                (
+                    crate::transport::AgentEventKind::ToolStart,
+                    serde_json::json!({"tool_id":"fixture-call","name":"commandExecution"}),
+                ),
+                (
+                    crate::transport::AgentEventKind::ToolResult,
+                    serde_json::json!({"tool_id":"fixture-call","result":"fixture delta","is_error":false}),
+                ),
+            ] {
+                registry
+                    .append_event(
+                        id,
+                        seat,
+                        crate::transport::AgentEvent {
+                            agent_id: seat.into(),
+                            cursor: String::new(),
+                            ts: (t0() + ChronoDuration::seconds(3)).to_rfc3339(),
+                            kind,
+                            source_id: Some(format!("{parent}:fixture-call")),
+                            truncated: false,
+                            payload,
+                            artifact: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            if case == "no-rollout" {
+                append_protocol_completion(&state, id, seat, &parent, "fixture-call");
+                fs::remove_file(&raw).unwrap();
+            }
+        }
+        session.state = SessionState::Completed;
+        insert_review_session(&state, session);
+        let runner =
+            FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+        let outcome = tick_once(
+            &state,
+            &runner,
+            MonitorMode::Enabled,
+            t0(),
+            IN_RUN_SWEEP_INTERVAL,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            outcome[0].post_run_state == PostRunReviewState::Passed,
+            expect_good,
+            "{case}"
+        );
+        assert_eq!(
+            outcome[0].reconcile.coverage_incomplete, !expect_good,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn action_monitor_r4_slow_review_does_not_serialize_other_hives() {
+    #[derive(Default)]
+    struct TwoSpeeds {
+        fast: tokio::sync::Notify,
+        finish_slow: tokio::sync::Notify,
+    }
+    impl ReviewerRunner for TwoSpeeds {
+        fn run_partition<'a>(
+            &'a self,
+            spec: &'a MonitorLaunchCommand,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = io::Result<MonitorRunOutput>> + Send + 'a>> {
+            Box::pin(async move {
+                if spec.stdin.contains("slow-fixture-call") {
+                    self.finish_slow.notified().await;
+                } else {
+                    self.fast.notify_one();
+                }
+                Ok(MonitorRunOutput {
+                    reviewer_vendor: spec.reviewer_vendor,
+                    exit_code: Some(0),
+                    stdout: r#"{"status":"clean"}"#.into(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    for (id, call) in [
+        ("a-slow", "slow-fixture-call"),
+        ("z-fast", "fast-fixture-call"),
+    ] {
+        let evidence = project.path().join(".hive-manager").join(id);
+        seed_guard_row(&evidence, id, "worker", "codex", call);
+        let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+        session.state = SessionState::Completed;
+        insert_review_session(&state, session);
+    }
+    let runner = TwoSpeeds::default();
+    let poll = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(5),
+    );
+    let poll_and_release = async {
+        tokio::time::timeout(Duration::from_secs(2), runner.fast.notified())
+            .await
+            .expect("fast reviewer must run while the first is blocked");
+        runner.finish_slow.notify_one();
+    };
+    let (outcomes, ()) = tokio::join!(poll, poll_and_release);
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes
+        .iter()
+        .all(|outcome| outcome.post_run_state == PostRunReviewState::Passed));
+    let mut pending = std::collections::HashSet::new();
+    assert!(
+        super::watcher::candidate_sessions(
+            &state,
+            &mut pending,
+            MonitorMode::Enabled,
+            t0(),
+            IN_RUN_SWEEP_INTERVAL
+        )
+        .is_empty(),
+        "completed passes are not polled again without a new event"
+    );
+}
+
+#[tokio::test]
+async fn action_monitor_r4_cursor_advances_past_reported_unsupported_vendor_rows() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "cursor-unknown";
+    let session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    insert_review_session(&state, session);
+    let evidence = project.path().join(".hive-manager").join(id);
+    seed_guard_row(
+        &evidence,
+        id,
+        "unknown-seat",
+        "custom-fixture-cli",
+        "unsupported",
+    );
+    seed_guard_row(&evidence, id, "supported-seat", "codex", "supported");
+    let authority = state.storage.session_dir(id);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let results = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(results[0].post_run_state, PostRunReviewState::Pending);
+    assert_eq!(
+        load_session_state(&authority, id)
+            .unwrap()
+            .in_run_guard_cursor,
+        2
+    );
+    let _ = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0() + ChronoDuration::minutes(31),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(runner.calls().len(), 1);
+    assert_eq!(
+        read_findings(&authority)
+            .unwrap()
+            .iter()
+            .filter(|finding| finding.summary.contains("unsupported vendor")
+                && finding.severity == FindingSeverity::Warning)
+            .count(),
+        1
+    );
 }

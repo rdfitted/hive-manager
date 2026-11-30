@@ -20,8 +20,9 @@ pub(super) fn read_transcript_tree(
     contained_file(root, path).map_err(io::Error::other)?;
     let content = fs::read_to_string(path)?;
     let mut actions = parse_claude_transcript_jsonl(&content, seat);
-    let mut expected = expected_children(&content)?;
-    let mut incomplete = missing_delegation_receipts(&actions, &expected);
+    let receipts = delegation_receipts(&content)?;
+    let mut incomplete = receipts.incomplete(&actions);
+    let mut expected = receipts.children;
     let child_root = path.with_extension("");
     let child_dir = child_root.join("subagents");
     let children = match fs::symlink_metadata(&child_dir) {
@@ -51,8 +52,8 @@ pub(super) fn read_transcript_tree(
         }
         match read_child(root, &path, parent, seat) {
             Ok((id, child_actions, nested)) => {
-                incomplete |= missing_delegation_receipts(&child_actions, &nested);
-                expected.extend(nested);
+                incomplete |= nested.incomplete(&child_actions);
+                expected.extend(nested.children);
                 verified.insert(id);
                 actions.extend(child_actions);
             }
@@ -63,24 +64,60 @@ pub(super) fn read_transcript_tree(
     Ok((actions, incomplete))
 }
 
-fn missing_delegation_receipts(actions: &[ObservedAction], children: &BTreeSet<String>) -> bool {
-    actions
-        .iter()
-        .filter(|action| matches!(action.tool.as_str(), "Agent" | "Task"))
-        .count()
-        > children.len()
+#[derive(Default)]
+struct DelegationReceipts {
+    children: BTreeSet<String>,
+    completed_calls: BTreeSet<String>,
+    failed_calls: BTreeSet<String>,
+    legacy_children: BTreeSet<String>,
 }
 
-fn expected_children(content: &str) -> io::Result<BTreeSet<String>> {
-    let mut children = BTreeSet::new();
+impl DelegationReceipts {
+    fn incomplete(&self, actions: &[ObservedAction]) -> bool {
+        actions
+            .iter()
+            .filter(|action| {
+                matches!(action.tool.as_str(), "Agent" | "Task")
+                    && action.call_id.as_ref().is_none_or(|call| {
+                        !self.failed_calls.contains(call) && !self.completed_calls.contains(call)
+                    })
+            })
+            .count()
+            > self.legacy_children.len()
+    }
+}
+
+fn delegation_receipts(content: &str) -> io::Result<DelegationReceipts> {
+    let mut receipts = DelegationReceipts::default();
     for line in content.lines().filter(|line| !line.trim().is_empty()) {
         let record: Value = serde_json::from_str(line)?;
-        if let Some(id) = record["toolUseResult"]["agentId"].as_str() {
-            safe_component(id).map_err(io::Error::other)?;
-            children.insert(id.to_owned());
+        let child = record["toolUseResult"]["agentId"].as_str();
+        let results = record["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result");
+        let mut bound = false;
+        for result in results {
+            let Some(call) = result["tool_use_id"].as_str() else {
+                continue;
+            };
+            if result["is_error"] == true {
+                receipts.failed_calls.insert(call.to_owned());
+            } else if child.is_some() {
+                receipts.completed_calls.insert(call.to_owned());
+                bound = true;
+            }
+        }
+        if let Some(child) = child {
+            safe_component(child).map_err(io::Error::other)?;
+            receipts.children.insert(child.to_owned());
+            if !bound {
+                receipts.legacy_children.insert(child.to_owned());
+            }
         }
     }
-    Ok(children)
+    Ok(receipts)
 }
 
 fn read_child(
@@ -88,7 +125,7 @@ fn read_child(
     path: &Path,
     parent: &str,
     seat: &str,
-) -> io::Result<(String, Vec<ObservedAction>, BTreeSet<String>)> {
+) -> io::Result<(String, Vec<ObservedAction>, DelegationReceipts)> {
     let id = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -109,7 +146,7 @@ fn read_child(
                 .source_ref
                 .replacen("claude-transcript:", &format!("claude-subagent:{id}:"), 1);
     }
-    Ok((id.to_owned(), actions, expected_children(&content)?))
+    Ok((id.to_owned(), actions, delegation_receipts(&content)?))
 }
 
 fn verify_child_identity(content: &str, parent: &str, id: &str) -> io::Result<()> {
