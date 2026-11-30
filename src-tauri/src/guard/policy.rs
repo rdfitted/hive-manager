@@ -2,7 +2,10 @@
 
 use super::call::{Access, Call, Input};
 use super::command::{Kind, Segment};
-use super::paths::{components, shell_reference_only, within, Target};
+use super::paths::{
+    components, requested_spelling, same_protected_path, shell_reference_only, within,
+    within_protected, Target,
+};
 use super::session_io::SeatContext;
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
@@ -131,7 +134,7 @@ impl Policy {
         };
         observed.targets.extend(paths.iter().filter_map(|raw| {
             let target = evaluate_target(raw, &call.cwd, seat);
-            (!optional || target.is_resolved()).then_some((target, call.access))
+            (!optional || target.has_resolved_target()).then_some((target, call.access))
         }));
         observed.references.extend(
             references
@@ -260,22 +263,22 @@ impl ObservedPaths {
                 let root = seat.worktree.as_deref().or(main_checkout);
                 self.opaque |= !directories.iter().all(|cwd| {
                     let directory = cwd.join(segment.git_directory().unwrap_or("."));
-                    trusted_directory(&directory, root)
+                    trusted_directory(&directory, root, seat)
                 });
             }
             Kind::ProjectRunner => {
                 self.project_runner = true;
                 self.opaque |= !directories
                     .iter()
-                    .all(|cwd| trusted_directory(cwd, seat.worktree.as_deref()));
+                    .all(|cwd| trusted_directory(cwd, seat.worktree.as_deref(), seat));
             }
         }
     }
 }
 
-fn trusted_directory(path: &Path, root: Option<&Path>) -> bool {
+fn trusted_directory(path: &Path, root: Option<&Path>, seat: &SeatState) -> bool {
     root.is_some_and(|root| {
-        within(path, root)
+        requested_spelling(path, seat).is_ok_and(|requested| within(&requested, root))
             && std::fs::canonicalize(path).is_ok_and(|physical| within(&physical, root))
     })
 }
@@ -423,13 +426,15 @@ impl EvalContext<'_> {
     }
 
     fn app_path(&self, path: &Path) -> bool {
-        self.broker_roots().iter().any(|root| within(path, root))
+        self.broker_roots()
+            .iter()
+            .any(|root| within_protected(path, root))
     }
 
     fn broker_material(&self, path: &Path) -> bool {
         self.broker_roots()
             .iter()
-            .any(|root| within(path, &root.join("credential-broker")))
+            .any(|root| within_protected(path, &root.join("credential-broker")))
     }
 }
 
@@ -487,7 +492,7 @@ impl PathPattern {
                     || !context.can_write_state(target)
                         && target.either(|path| {
                             let parts = lower_components(path);
-                            within(path, context.identity.state_dir)
+                            within_protected(path, context.identity.state_dir)
                                 || contains(&parts, &[".hive-manager", "sessions"])
                                 || parts.windows(2).any(|pair| {
                                     pair[0] == ".hive-manager"
@@ -496,16 +501,16 @@ impl PathPattern {
                                 || parts.iter().any(|part| part == POLICY_FILE)
                                 || contains(&parts, &["guard", "policy.default.toml"])
                                 || seat.app_data.as_ref().is_some_and(|root| {
-                                    within(path, &root.join("hive-manager/sessions"))
+                                    within_protected(path, &root.join("hive-manager/sessions"))
                                 })
-                                || seat
-                                    .local_app_data
-                                    .as_ref()
-                                    .is_some_and(|root| within(path, &root.join("Hive Manager")))
+                                || seat.local_app_data.as_ref().is_some_and(|root| {
+                                    within_protected(path, &root.join("Hive Manager"))
+                                })
                         })
             }
-            Self::SeatHookDirectory => target
-                .either(|path| within(path, &context.identity.state_dir.join(super::HOOK_DIR))),
+            Self::SeatHookDirectory => target.either(|path| {
+                within_protected(path, &context.identity.state_dir.join(super::HOOK_DIR))
+            }),
             Self::HookSettings => target.either(|path| hook_settings(path, seat)),
             Self::Credential => target.either(|path| {
                 let parts = lower_components(path);
@@ -554,7 +559,7 @@ fn hook_settings(path: &Path, seat: &SeatState) -> bool {
         || [seat.codex_home.as_ref(), seat.claude_config_dir.as_ref()]
             .into_iter()
             .flatten()
-            .any(|root| within(path, root))
+            .any(|root| within_protected(path, root))
 }
 
 fn gemini_settings(parts: &[String]) -> bool {
@@ -588,5 +593,5 @@ fn contains(parts: &[String], elements: &[&str]) -> bool {
 }
 
 fn exact_child(path: &Path, root: Option<&Path>, name: &str) -> bool {
-    root.is_some_and(|root| components(path) == components(&root.join(name)))
+    root.is_some_and(|root| same_protected_path(path, &root.join(name)))
 }

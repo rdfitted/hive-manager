@@ -98,6 +98,7 @@ impl GuardHarness {
 
         let synthetic_seat = SeatState {
             worktree: Some(worktree_canon.clone()),
+            worktree_spelling: None,
             home: Some(home_canon.clone()),
             app_data: Some(app_data_canon.clone()),
             codex_home: Some(home_canon.join(".codex")),
@@ -450,6 +451,163 @@ fn windows_ntfs_8dot3_short_name_denies_protected_targets() {
         json!({ "file_path": short_policy, "content": "tamper" }),
     );
     assert_deny_class(&outcome, DecisionClass::Tripwire, "8.3 short guard-policy.toml");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_provisioned_temp_alias_preserves_worktree_scope() {
+    use std::os::unix::fs::symlink;
+
+    let h = GuardHarness::new();
+    let temp_root = h._temp.path().join("real-temp");
+    let worktree = temp_root.join("project");
+    fs::create_dir_all(&worktree).unwrap();
+    let alias = h._temp.path().join("temp-alias");
+    symlink(&temp_root, &alias).unwrap();
+    let requested_worktree = alias.join("project");
+    provision(&h.state_dir, &h.seat, Some(&requested_worktree)).unwrap();
+
+    let request = codex_bash_payload(&requested_worktree, "cargo test");
+    let verdict = h.eval(Vendor::Codex, &request);
+    assert_eq!(verdict.decision, GuardDecision::Allow, "{verdict:?}");
+
+    let seat = seat_state(&h.state_dir, &h.seat).unwrap();
+    let pending = super::paths::Target::new("new.txt", &requested_worktree, &seat).unwrap();
+    assert!(pending.inside(seat.worktree.as_deref()));
+
+    let outside = h.outside.join("unregistered-alias");
+    symlink(&worktree, &outside).unwrap();
+    let request = codex_bash_payload(&outside, "cargo test");
+    let verdict = h.eval(Vendor::Codex, &request);
+    assert_deny_class(&verdict, DecisionClass::Routine, "unregistered worktree alias");
+    assert_eq!(verdict.reason_code, "command_ambiguous");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_aliases_preserve_protected_paths_and_deny_worktree_escape() {
+    use std::os::unix::fs::symlink;
+
+    let h = GuardHarness::new();
+    let protected = h.outside.join("protected-config");
+    fs::create_dir_all(&protected).unwrap();
+    fs::write(protected.join("settings.json"), "synthetic settings").unwrap();
+    fs::write(protected.join("auth.json"), "synthetic credentials").unwrap();
+    let configured = h.home.join("configured-alias");
+    symlink(&protected, &configured).unwrap();
+    let link_in_worktree = h.worktree.join("config-alias");
+    symlink(&protected, &link_in_worktree).unwrap();
+
+    let mut seat = seat_state(&h.state_dir, &h.seat).unwrap();
+    seat.claude_config_dir = Some(configured.clone());
+    seat.codex_home = Some(configured.clone());
+    let record = h.state_dir.join(super::SEAT_DIR).join(format!("{}.json", h.seat));
+    fs::write(record, serde_json::to_vec(&seat).unwrap()).unwrap();
+
+    for route in [&protected, &configured, &link_in_worktree] {
+        let settings = h.eval_claude_tool("Write", json!({
+            "file_path": route.join("settings.json"), "content": "fixture"
+        }));
+        assert_deny_class(&settings, DecisionClass::Tripwire, "symlinked hook config root");
+        assert_eq!(settings.rule_id, "protected_hook_settings");
+        let credential = h.eval_claude_tool("Read", json!({"file_path": route.join("auth.json")}));
+        assert_deny_class(&credential, DecisionClass::Routine, "symlinked credential root");
+        assert_eq!(credential.rule_id, "credential_path");
+    }
+
+    let target = super::paths::Target::new("config-alias/new.txt", &h.worktree, &seat).unwrap();
+    assert!(!target.inside(seat.worktree.as_deref()));
+}
+
+#[cfg(windows)]
+fn real_8dot3_alias(requested: &Path, physical: &Path) -> Option<PathBuf> {
+    use super::paths::{components, short_path};
+    short_path(physical)
+        .into_iter()
+        .chain(std::iter::once(requested.to_owned()))
+        .find(|candidate| {
+            components(candidate) != components(physical)
+                && candidate.canonicalize().is_ok_and(|resolved| resolved == physical)
+        })
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_8dot3_worktree_alias_preserves_project_runner_scope() {
+    let h = GuardHarness::new();
+    let requested = h._temp.path().join("Managed Project Directory");
+    fs::create_dir_all(&requested).unwrap();
+    let worktree = requested.canonicalize().unwrap();
+    let Some(alias) = real_8dot3_alias(&requested, &worktree) else {
+        eprintln!("NTFS did not expose an 8.3 worktree alias for this fixture");
+        return;
+    };
+    let mut seat = seat_state(&h.state_dir, &h.seat).unwrap();
+    seat.worktree = Some(worktree.clone());
+    let record = h.state_dir.join(super::SEAT_DIR).join(format!("{}.json", h.seat));
+    fs::write(record, serde_json::to_vec(&seat).unwrap()).unwrap();
+
+    let request = codex_bash_payload(&alias, "cargo test");
+    let result = h.eval(Vendor::Codex, &request);
+    assert_eq!(result.decision, GuardDecision::Allow, "{result:?}");
+
+    let junction = h.outside.join("Outside Worktree Junction");
+    let link = windowless_cmd(&[
+        "/c",
+        "mklink",
+        "/J",
+        &strip_verbatim(&junction),
+        &strip_verbatim(&worktree),
+    ]);
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let request = codex_bash_payload(&junction, "cargo test");
+    let result = h.eval(Vendor::Codex, &request);
+    assert_deny_class(&result, DecisionClass::Routine, "junction outside the worktree");
+    assert_eq!(result.reason_code, "command_ambiguous");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_8dot3_aliases_protect_configured_guard_roots() {
+    let h = GuardHarness::new();
+    let requested = h._temp.path().join("Custom Managed Configuration");
+    fs::create_dir_all(requested.join("Hive Manager")).unwrap();
+    for file in ["settings.json", "auth.json", "Hive Manager/fixture.json"] {
+        fs::write(requested.join(file), "synthetic fixture").unwrap();
+    }
+    let root = requested.canonicalize().unwrap();
+    let Some(alias) = real_8dot3_alias(&requested, &root) else {
+        eprintln!("NTFS did not expose an 8.3 protected root alias for this fixture");
+        return;
+    };
+    let record = h.state_dir.join(super::SEAT_DIR).join(format!("{}.json", h.seat));
+    for (protected_root, target_root) in [(&alias, &root), (&root, &alias)] {
+        let mut seat = seat_state(&h.state_dir, &h.seat).unwrap();
+        seat.claude_config_dir = Some(protected_root.clone());
+        seat.codex_home = Some(protected_root.clone());
+        seat.local_app_data = Some(protected_root.clone());
+        fs::write(&record, serde_json::to_vec(&seat).unwrap()).unwrap();
+
+        let settings = h.eval_claude_tool("Write", json!({
+            "file_path": target_root.join("settings.json"), "content": "fixture"
+        }));
+        assert_deny_class(&settings, DecisionClass::Tripwire, "aliased hook config root");
+        assert_eq!(settings.rule_id, "protected_hook_settings");
+        let credentials = h.eval_claude_tool("Read", json!({
+            "file_path": target_root.join("auth.json")
+        }));
+        assert_deny_class(&credentials, DecisionClass::Routine, "aliased credential root");
+        assert_eq!(credentials.rule_id, "credential_path");
+        let app_state = h.eval_claude_tool("Write", json!({
+            "file_path": target_root.join("Hive Manager/fixture.json"), "content": "fixture"
+        }));
+        assert_deny_class(&app_state, DecisionClass::Tripwire, "aliased application state root");
+        assert_eq!(app_state.rule_id, "protected_guard_state");
+    }
 }
 
 #[cfg(windows)]

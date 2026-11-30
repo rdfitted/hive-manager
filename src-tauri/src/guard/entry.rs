@@ -152,6 +152,7 @@ fn run_cli_with_completion<T>(
     if command != "hook" {
         return complete(2);
     }
+    #[cfg(not(test))]
     std::panic::set_hook(Box::new(|_| {}));
     let vendor = vendor_from_args(args);
     let deadline = start + INTERNAL_DEADLINE;
@@ -411,10 +412,12 @@ fn evaluate(
     })?;
     let policy = Policy::parse(&bytes).map_err(|_| "policy_invalid")?;
     let state = seat_state(&args.state_dir, &args.seat).map_err(|_| "seat_state_invalid")?;
+    let state_dir = super::paths::requested_spelling(&args.state_dir, &state)
+        .map_err(|_| "seat_state_invalid")?;
     let identity = SeatContext {
         session: &args.session,
         seat: &args.seat,
-        state_dir: &args.state_dir,
+        state_dir: &state_dir,
     };
     let evaluated = policy.decide_with_scope(call, &state, &identity)?;
     let rule = evaluated.rule;

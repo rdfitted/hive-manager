@@ -21,6 +21,42 @@ fn fixture() -> (tempfile::TempDir, Args, PathBuf) {
     (temp, args, worktree)
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_temp_root_covers_hosted_guard_cases() {
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("physical");
+    fs::create_dir(&root).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(root.canonicalize().unwrap(), &alias).unwrap();
+
+    let cases = [
+        "command_normalization_keeps_ordinary_development_calls_allowed",
+        "required_prompt_shell_commands_are_admitted_without_freezing",
+        "shell_admission_denies_opaque_execution_and_marks_worktree_runners",
+        "shell_fd_redirections_preserve_admission_and_check_file_targets",
+        "worker_learning_fallback_is_limited_to_its_own_worktree",
+    ];
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(cases.map(|case| format!("{module}::{case}")))
+        .arg("--test-threads=4")
+        .env("TMPDIR", alias)
+        .stdin(Stdio::null());
+    crate::process::hide_std_console_window(&mut command);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("5 passed; 0 failed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn payload(cwd: &Path, command: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "session_id": "cli-session",
