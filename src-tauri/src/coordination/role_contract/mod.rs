@@ -33,6 +33,7 @@ use crate::orchestrator::org_graph::AuthorityScope;
 use crate::pty::AgentRole;
 use crate::review::action_monitor::Vendor;
 use crate::session::{AgentInfo, Session};
+use crate::storage::StoredConversationEntry;
 
 use deferral::{DeferralActor, DeferralRoster};
 
@@ -41,7 +42,7 @@ pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v5";
+pub const RULESET_VERSION: &str = "role-contract-rules/v6";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -375,6 +376,14 @@ pub struct Admission<'a> {
 /// Report-only admission: check, log a violation to the judgment ledger, and
 /// always admit. Returns the check result for callers and tests.
 pub fn observe(ledger_path: &Path, admission: Admission<'_>) -> Option<CheckResult> {
+    observe_with_responses(ledger_path, admission, &[])
+}
+
+fn observe_with_responses(
+    ledger_path: &Path,
+    admission: Admission<'_>,
+    responses: &[StoredConversationEntry],
+) -> Option<CheckResult> {
     if mode() == Mode::Off {
         return None;
     }
@@ -386,7 +395,9 @@ pub fn observe(ledger_path: &Path, admission: Admission<'_>) -> Option<CheckResu
         DeferralActor {
             id: Some(admission.agent_id),
             vendor: admission.agent_vendor,
-            roster: admission.agents.map(|agents| DeferralRoster { session_id: admission.session_id, agents }),
+            roster: admission.agents.map(|agents| DeferralRoster {
+                session_id: admission.session_id, agents, responses,
+            }),
         },
     )?;
     if !result.flagged() {
@@ -461,11 +472,21 @@ pub(crate) fn observe_from_state(
     let (agent, role_id) = session_agent_contract(&session, agent_id)?;
     let ledger_path = ledger_path(state.storage.base_dir());
     let evidence_roots = session_evidence_roots(&session);
-    observe(
+    let responses = if matches!(role_id.as_str(), "queen" | "planner" | "master-planner")
+        && text.to_ascii_lowercase().contains("lane_deferred")
+    {
+        state.storage.authenticated_shared_conversation(session_id).unwrap_or_else(|error| {
+            tracing::warn!(session_id, %error, "Could not read authenticated deferral evidence");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    observe_with_responses(
         &ledger_path,
         Admission {
             session_id,
-            agent_id,
+            agent_id: &agent.id,
             role_id: &role_id,
             agent_vendor: Vendor::parse(&agent.config.cli),
             agents: Some(&session.agents),
@@ -474,6 +495,7 @@ pub(crate) fn observe_from_state(
             transport_declares_done,
             evidence_roots: &evidence_roots,
         },
+        &responses,
     )
 }
 
@@ -728,7 +750,7 @@ mod tests {
                 agent_vendor: Some(Vendor::Claude),
                 agents: None,
                 channel: Channel::Conversation,
-                text: "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+                text: "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=fixture-worker-2 (codex, different vendor) | response_ref=2026-11-29T20:00:00Z",
                 transport_declares_done: false,
                 evidence_roots: &roots,
             },

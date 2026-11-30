@@ -6,3 +6,5 @@
 Sub-planner in a swarm: decomposes its domain and spawns its workers. It never implements, pushes or verifies, and never defers a lane, task or statement as infeasible without a `LANE_DEFERRED` evidence record and a second opinion from another vendor.
 
 This role has no `roles/planner.md` definition yet, so only its contract and authority live here. Promote it to a full definition in `org_graph::definitions` once the context-scope hotfix has merged.
+
+Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` to the shared conversation with their seat credential. Cite their exact managed agent ID and vendor in `second_opinion` and the recorded reply timestamp in `response_ref`.

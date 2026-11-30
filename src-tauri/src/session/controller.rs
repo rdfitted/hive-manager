@@ -5755,7 +5755,7 @@ Last updated: {timestamp}
         "### Finished agent retirement\n\nAutomatic retirement is on by default for accepted workers with committed declared outputs, no held locks and positive idle-screen proof. QA workers additionally need a final passing verdict; remediation keeps them alive. Queens, Master Planners, Evaluators, Princes and Planner/Fusion/Debate seats are never auto-retired. Protocol seats, Claude/Cursor PTYs and any seat without positive idle proof remain alive. Retirement preserves transcripts, bounded terminal history and graph records, and never creates completion evidence.\n\nUse GET or PUT `/api/sessions/<session-id>/retirement` with `{\"enabled\":true,\"on_call_agent_id\":\"<exact-agent-id>\"}` to keep a named principal on call; set enabled false to disable retirement for this session. Mark completion only after independently accepting it, and commit the principal's owned work before that mark.\n\nFor a later review fix, spawn a new principal with the workers tool, give it the exact task or plan_task_id and previous history, then verify and accept its new work. A retired runtime cannot receive input. Do not stop protected seats to recover memory.\n"
     }
 
-    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<managed agent ID (<vendor>, different vendor)>`).\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
+    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<managed agent ID> (<vendor>) | response_ref=<review reply timestamp>`). Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Read that reply and copy its timestamp into `response_ref`.\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
 
     fn queen_required_protocol(session_root: &Path, has_evaluator: bool) -> String {
         let mark_worker_status_path =
@@ -6857,11 +6857,12 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
         execution_policy: &HiveExecutionPolicy,
         project_path: &Path,
         planner_workspace_path: &Path,
+        seat_guarded: bool,
     ) -> String {
         let role = ContractRole::MasterPlanner;
         let policy = &execution_policy.queen_delegation;
         let card = CliRegistry::infer_capabilities(&planner_config.cli);
-        let delegation_authorized = Self::native_subagent_authorized(&planner_config.cli, &card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&planner_config.cli, &card, policy, seat_guarded);
         let role_kernel = render_role_kernel(role);
         let capability_card = render_capability_card(
             planner_config,
@@ -6930,6 +6931,7 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
                 &principal.cli,
                 &principal_card,
                 &execution_policy.principal_delegation,
+                seat_guarded,
             );
             principal_roster.push_str(&format!(
                 "| Principal {} | {} | `{}` | `{}` | `{}` | {} ({}) |\n",
@@ -6991,7 +6993,7 @@ This roster is available implementation capacity, not a required task count. Des
 3. Partition by coherent workstream and file ownership, not by agent count. Identify shared files, migrations, schemas, generated artifacts, lockfiles, and git operations that must be serialized.
 4. Define dependency order as task-line `deps:` declarations, plus integration gates, validation commands, observable evidence, risks, and explicit stop/escalation conditions. Prose phases are context only and must never be the sole statement of ordering.
 5. Write exactly one plan to `{plan_path}` and stop. Do not implement, edit production files, create branches, commit, push, or launch managed principals.
-6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a principal or scout on a different vendor, and list every deferral in the plan.
+6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Cite the exact managed ID and vendor in `second_opinion` and the reply timestamp in `response_ref`.
 
 ## Required Plan Shape
 
@@ -7206,7 +7208,7 @@ Each Planner will break their domain task into {workers_per} worker subtasks.
 2. **Spawn Scout Agents**: Launch parallel investigation agents using external CLIs
 3. **Synthesize Findings**: Merge and deduplicate file discoveries
 4. **Create Plan**: Write comprehensive plan.md with **{planner_count} domain tasks** (one per Planner)
-5. **Prove Infeasible Before Deferring**: Never defer or omit a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a different vendor, and list every deferral in the plan
+5. **Prove Infeasible Before Deferring**: Never defer or omit a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in shared using their seat credential and cite its timestamp as `response_ref`.
 6. **Wait for Approval**: User will review and may request refinements
 
 ---
@@ -7342,6 +7344,7 @@ Priority brackets express scheduling urgency; tier controls effort/model routing
                 &policy,
                 Path::new("/repo"),
                 Path::new("/repo/.hive-manager/worktrees/test-hive/primary"),
+                true,
             ),
             Self::build_swarm_master_planner_prompt(
                 "test-swarm",
@@ -8052,6 +8055,7 @@ This tests that:
             has_evaluator,
             execution_policy,
             None,
+            true,
         )
     }
 
@@ -8067,13 +8071,14 @@ This tests that:
         has_evaluator: bool,
         execution_policy: &HiveExecutionPolicy,
         model_preferences: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
+        seat_guarded: bool,
     ) -> String {
         let path_for_cli = |path: &Path| Self::prompt_path_for_cli(path, &queen_config.cli);
         let api_curl = Self::api_curl(&queen_config.cli);
         let role = ContractRole::Queen;
         let policy = &execution_policy.queen_delegation;
         let card = CliRegistry::infer_capabilities(&queen_config.cli);
-        let delegation_authorized = Self::native_subagent_authorized(&queen_config.cli, &card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&queen_config.cli, &card, policy, seat_guarded);
         let role_kernel = render_role_kernel(role);
         let capability_card = render_capability_card(
             queen_config,
@@ -8169,6 +8174,7 @@ This tests that:
                 &principal.cli,
                 &principal_card,
                 &execution_policy.principal_delegation,
+                seat_guarded,
             );
             let principal_workspace = match execution_policy.workspace_strategy {
                 WorkspaceStrategy::SharedCell => queen_workspace_path.to_path_buf(),
@@ -8383,8 +8389,10 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         cli: &str,
         card: &crate::domain::CapabilityCard,
         policy: &crate::domain::DelegationPolicy,
+        seat_guarded: bool,
     ) -> bool {
-        card.native_delegation == crate::domain::CapabilitySupport::Supported
+        seat_guarded
+            && card.native_delegation == crate::domain::CapabilitySupport::Supported
             && CliRegistry::native_delegation_authorized(card, policy)
             && matches!(Self::worker_subagent_coverage(cli), SubagentCoverage::Covered(_))
     }
@@ -8467,6 +8475,7 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
             execution_policy,
             crate::session::slop_gate::SlopGateMode::Report,
             None,
+            true,
         )
         .prompt
     }
@@ -8487,6 +8496,7 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         execution_policy: &HiveExecutionPolicy,
         gate_modes: impl Into<crate::session::maintain_gate::GateModes>,
         plan_task_id: Option<&str>,
+        seat_guarded: bool,
     ) -> BuiltWorkerPrompt {
         let gate_modes = gate_modes.into();
         let role_name = config
@@ -8507,7 +8517,7 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         };
         let policy = &execution_policy.principal_delegation;
         let card = CliRegistry::infer_capabilities(&config.cli);
-        let delegation_authorized = Self::native_subagent_authorized(&config.cli, &card, policy);
+        let delegation_authorized = Self::native_subagent_authorized(&config.cli, &card, policy, seat_guarded);
         let delegation = Self::render_worker_subagent_guidance(
             &config.cli, contract_role, policy, delegation_authorized,
         );
@@ -9035,7 +9045,7 @@ Look for:
 4. Spawn Worker 2 with task → wait for completion
 5. ... repeat for all workers
 6. Verify integration works
-7. Never defer a lane, task, or statement as infeasible without a `LANE_DEFERRED` record (what was tried, the blocking fact as `file:line`, command output, or measurement, and a second opinion from a principal on a different vendor); when workers are idle and deferred tasks remain, re-open and re-examine them before `[DOMAIN_COMPLETE]` ("there is no reason to idle"), and list every deferral in `[DOMAIN_COMPLETE]`
+7. Never defer a lane, task, or statement as infeasible without a `LANE_DEFERRED` record (what was tried, the blocking fact as `file:line`, command output, or measurement, and a second opinion from a principal on a different vendor). Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in shared using their seat credential and cite the timestamp as `response_ref`; when workers are idle and deferred tasks remain, re-open and re-examine them before `[DOMAIN_COMPLETE]` ("there is no reason to idle"), and list every deferral in `[DOMAIN_COMPLETE]`
 8. Report `[DOMAIN_COMPLETE]` to Queen
 
 ## Your Current Task
@@ -10867,6 +10877,7 @@ Last updated: {timestamp}
                 config.with_evaluator,
                 &config.execution_policy,
                 Some(&prefs_snapshot),
+                self.pty_manager.read().seat_uses_managed_guard(&queen_id),
             )
         };
         let prompt_file = match Self::write_prompt_file(
@@ -11068,6 +11079,7 @@ Last updated: {timestamp}
                 &config.execution_policy,
                 crate::session::maintain_gate::configured_modes(self.storage.as_deref()),
                 None,
+                self.pty_manager.read().seat_uses_managed_guard(&worker_id),
             );
             let filename = format!("worker-{}-prompt.md", index);
             let prompt_file = match Self::write_worker_prompt_file(
@@ -12615,6 +12627,7 @@ The backend composed and persisted the following authoritative skeleton before l
                 &config.execution_policy,
                 &project_path,
                 Path::new(&cwd),
+                self.pty_manager.read().seat_uses_managed_guard(&format!("{session_id}-master-planner")),
             )
         };
         if let Some(composition) = initial_composition.as_ref() {
@@ -13852,6 +13865,7 @@ The backend composed and persisted the following authoritative skeleton before l
             &session.execution_policy,
             crate::session::maintain_gate::configured_modes(self.storage.as_deref()),
             None,
+            self.pty_manager.read().seat_uses_managed_guard(&worker_id),
         );
         let prompt_file = Self::write_worker_prompt_file(
             Path::new(&worker_cwd),
@@ -16498,6 +16512,7 @@ The backend composed and persisted the following authoritative skeleton before l
             config.with_evaluator,
             &session.execution_policy,
             existing_snapshot.as_ref(),
+            self.pty_manager.read().seat_uses_managed_guard(&queen_id),
         );
         let prompt_file = match Self::write_prompt_file(
             &session.project_path,
@@ -18406,6 +18421,7 @@ The backend composed and persisted the following authoritative skeleton before l
             &session.execution_policy,
             crate::session::maintain_gate::configured_modes(self.storage.as_deref()),
             plan_task_id,
+            self.pty_manager.read().seat_uses_managed_guard(&worker_id),
         );
         let filename = format!("worker-{}-prompt.md", worker_index);
         let prompt_file = match Self::write_worker_prompt_file(
@@ -20329,6 +20345,7 @@ mod tests {
             2, &principal, &resolved, &SpawnContext::default(), false, &[], None,
             "slop-session-queen", "slop-session", project, &project.join("worktree"),
             &tiered_meta_harness_policy(), mode, task,
+            true,
         ).prompt
     }
 
@@ -20345,6 +20362,7 @@ mod tests {
                 2, &principal, &resolved, &SpawnContext::default(), false, &[], None,
                 "gate-session-queen", "gate-session", temp.path(), &temp.path().join("worktree"),
                 &tiered_meta_harness_policy(), GateModes { slop: SlopGateMode::Off, maintain }, Some("T7"),
+                true,
             ).prompt
         };
         for role in ["backend", "frontend", "reviewer"] {
@@ -20487,6 +20505,7 @@ mod tests {
             &policy,
             crate::session::slop_gate::SlopGateMode::Report,
             None,
+            true,
         );
         let legacy = SessionController::build_worker_prompt_with_tier(
             1,
@@ -20522,6 +20541,7 @@ mod tests {
             &policy,
             crate::session::slop_gate::SlopGateMode::Report,
             None,
+            true,
         );
         let unsampled_legacy = SessionController::build_worker_prompt_with_tier(
             1,
@@ -20665,6 +20685,7 @@ mod tests {
             &tiered_meta_harness_policy(),
             crate::session::slop_gate::SlopGateMode::Report,
             None,
+            true,
         );
 
         assert!(!build.sampled);
@@ -22400,6 +22421,7 @@ mod tests {
             false,
             &policy,
             Some(&snapshot),
+            true,
         );
         SessionController::write_tool_files_with_preferences(
             &PathBuf::from(temp_dir.path()),
@@ -22469,6 +22491,7 @@ mod tests {
             false,
             &policy,
             None,
+            true,
         );
         SessionController::write_tool_files_with_preferences(
             &PathBuf::from(temp_dir.path()),
@@ -22651,6 +22674,7 @@ mod tests {
             &shared_meta_harness_policy(),
             Path::new("/repo"),
             Path::new("/repo/.hive-manager/worktrees/golden-session/primary"),
+            true,
         );
 
         const EXPECTED_PLANNER_PROMPT: &str = r#"# Master Planner - Hive Execution Contract
@@ -22725,7 +22749,7 @@ This roster is available implementation capacity, not a required task count. Des
 3. Partition by coherent workstream and file ownership, not by agent count. Identify shared files, migrations, schemas, generated artifacts, lockfiles, and git operations that must be serialized.
 4. Define dependency order as task-line `deps:` declarations, plus integration gates, validation commands, observable evidence, risks, and explicit stop/escalation conditions. Prose phases are context only and must never be the sole statement of ordering.
 5. Write exactly one plan to `/repo/.hive-manager/golden-session/plan.md` and stop. Do not implement, edit production files, create branches, commit, push, or launch managed principals.
-6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a principal or scout on a different vendor, and list every deferral in the plan.
+6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Cite the exact managed ID and vendor in `second_opinion` and the reply timestamp in `response_ref`.
 
 ## Required Plan Shape
 
@@ -22786,6 +22810,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             &policy,
             Path::new("/repo"),
             Path::new("/repo/.hive-manager/worktrees/session-modern/primary"),
+            true,
         );
 
         assert!(prompt.contains("Harness: `claude`"));
@@ -23130,6 +23155,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             &policy,
             Path::new("/repo"),
             Path::new("/repo/.hive-manager/worktrees/session-hive/primary"),
+            true,
         );
         let swarm_planner = SessionController::build_swarm_master_planner_prompt(
             "session-swarm",
@@ -23225,6 +23251,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
                         &policy,
                         project_path,
                         workspace_path,
+                        true,
                     ),
                     true,
                 ),
@@ -26109,7 +26136,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             ("fusion-planner", SessionController::build_fusion_master_planner_prompt("p-session", "Task", &variant_configs, cli, project)),
             ("debate-planner", SessionController::build_debate_master_planner_prompt("p-session", "Topic", &[], 2, project, cli)),
             ("fusion-queen", SessionController::build_fusion_queen_prompt(cli, project, "p-session", &variants, "Task", true)),
-            ("master-planner", SessionController::build_master_planner_prompt("p-session", "Task", &config, &workers, &policy, project, workspace)),
+            ("master-planner", SessionController::build_master_planner_prompt("p-session", "Task", &config, &workers, &policy, project, workspace, true)),
             ("swarm-master-planner", SessionController::build_swarm_master_planner_prompt("p-session", "Task", 2, &workers, cli, project)),
             ("smoke", SessionController::build_smoke_test_prompt("p-session", &workers, true, None, project, cli, None,)),
             ("swarm-smoke", SessionController::build_swarm_smoke_test_prompt("p-session", 2, &workers, true, None, project, cli)),
@@ -26117,7 +26144,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             ("queen", SessionController::build_queen_master_prompt(&config, project, workspace, "p-session", &workers, Some("Task"), true, true, &policy)),
             ("worker", SessionController::build_worker_prompt(1, &config, &role, &spawn, "p-session-queen", "p-session", project, workspace, &policy)),
             ("worker-tier", SessionController::build_worker_prompt_with_tier(1, &config, &role, &spawn, Some(TaskTier::Medium), "p-session-queen", "p-session", project, workspace, &policy)),
-            ("worker-artifact", SessionController::build_worker_prompt_artifact_with_tier(1, &config, &role, &spawn, false, &[], Some(TaskTier::Medium), "p-session-queen", "p-session", project, workspace, &policy, crate::session::slop_gate::SlopGateMode::Report, Some("T1")).prompt),
+            ("worker-artifact", SessionController::build_worker_prompt_artifact_with_tier(1, &config, &role, &spawn, false, &[], Some(TaskTier::Medium), "p-session-queen", "p-session", project, workspace, &policy, crate::session::slop_gate::SlopGateMode::Report, Some("T1"), true).prompt),
             ("planner", SessionController::build_planner_prompt_with_http(&project.to_path_buf(), cli, 1, &planner, "p-session-queen", "p-session")),
             ("swarm-queen", SessionController::build_swarm_queen_prompt(cli, "codex", project, "p-session", &[planner], Some("Task"), true)),
             ("post-workers-on", SessionController::queen_post_workers_protocol("p-session", &root, true, false, cli)),
@@ -27416,6 +27443,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             &policy,
             project,
             workspace,
+            true,
         );
         let swarm_master_planner = SessionController::build_swarm_master_planner_prompt(
             "s-defer",
@@ -27456,6 +27484,32 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         }
         assert!(sub_planner.contains("there is no reason to idle"));
         assert!(sub_planner.contains("list every deferral in `[DOMAIN_COMPLETE]`"));
+    }
+
+    #[test]
+    fn auto_antigravity_prompt_requires_the_managed_guard_for_delegation() {
+        let project = Path::new("/repo");
+        let workspace = Path::new("/repo/.hive-manager/worktrees/s-t13/primary");
+        let config = AgentConfig {
+            cli: "antigravity".into(),
+            role: Some(WorkerRole::new("backend", "backend", "antigravity")),
+            ..AgentConfig::default()
+        };
+        let resolved = crate::orchestrator::org_graph::definitions::resolve_role_definition(project, None, "backend");
+        let mut policy = shared_meta_harness_policy();
+        policy.principal_delegation.mode = crate::domain::NativeDelegationMode::Auto;
+        for seat_guarded in [false, true] {
+            let prompt = SessionController::build_worker_prompt_artifact_with_tier(
+                1, &config, &resolved, &SpawnContext::default(), false, &[], None,
+                "s-t13-queen", "s-t13", project, workspace, &policy,
+                crate::session::slop_gate::SlopGateMode::Report, None, seat_guarded,
+            ).prompt;
+            let card = extract_markdown_section(&prompt, "## Capability Card");
+            let body = extract_markdown_section(&prompt, "## Native Delegation");
+            assert_eq!(card.contains("Native delegation authorized: yes"), seat_guarded);
+            assert_eq!(body.contains("Native subagents are encouraged"), seat_guarded);
+            assert_eq!(body.contains("Do not create native children"), !seat_guarded);
+        }
     }
 
     #[test]
@@ -27561,6 +27615,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             let config = AgentConfig { cli: cli.to_string(), ..AgentConfig::default() };
             let master_planner = SessionController::build_master_planner_prompt(
                 "s-t13", "Coordinate objective", &config, &[codex_principal()], &policy, project, workspace,
+                true,
             );
             let sub_planner = SessionController::build_planner_prompt_with_http(
                 &project.to_path_buf(),

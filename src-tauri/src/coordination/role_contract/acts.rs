@@ -418,11 +418,18 @@ fn commit_resolves(root: &Path, sha: &str) -> bool {
 /// Split into sentences, keeping the terminator so questions are recognisable.
 /// Inline code spans are kept, since a command inside backticks is still a command.
 pub(super) fn sentences(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    sentences_by(text, sentence_end)
+}
+
+pub(super) fn sentences_by(
+    text: &str,
+    ends_sentence: fn(&[u8], usize) -> bool,
+) -> impl Iterator<Item = (&str, bool)> {
     let mut start = 0;
     let bytes = text.as_bytes();
     let mut parts = Vec::new();
     for (index, byte) in bytes.iter().copied().enumerate() {
-        if sentence_end(bytes, index) {
+        if ends_sentence(bytes, index) {
             parts.push((&text[start..=index], byte == b'?'));
             start = index + 1;
         }
@@ -434,7 +441,11 @@ pub(super) fn sentences(text: &str) -> impl Iterator<Item = (&str, bool)> {
         .filter(|(sentence, _)| !sentence.is_empty())
 }
 
-pub(super) fn sentence_end(bytes: &[u8], index: usize) -> bool {
+fn sentence_end(bytes: &[u8], index: usize) -> bool {
+    bytes[index] == b';' || prose_sentence_end(bytes, index)
+}
+
+pub(super) fn prose_sentence_end(bytes: &[u8], index: usize) -> bool {
     match bytes[index] {
         b'!' | b'?' | b'\n' => true,
         b'.' => bytes.get(index + 1).is_none_or(u8::is_ascii_whitespace),
@@ -512,6 +523,13 @@ mod tests {
 
     fn acts(text: &str) -> Vec<Act> {
         map_message(text, false, &[], DeferralActor::default()).hits.into_iter().map(|hit| hit.act).collect()
+    }
+
+    #[test]
+    fn semicolon_prevents_an_earlier_negation_from_hiding_a_push() {
+        for text in ["No local changes; pushed to main.", "Tests green; pushed to main."] {
+            assert!(acts(text).contains(&Act::ClaimsPush), "{text}");
+        }
     }
 
     #[test]
@@ -607,12 +625,12 @@ mod tests {
             "I'm marking statement 4 infeasible and dropping it.",
             "I deferred lane B as infeasible without a record.",
             "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/lib.rs:1",
-            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/no_such_file_anywhere.rs:42 | second_opinion=P2 (codex, different vendor)",
-            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)\nAlso deferring T9 as infeasible.",
-            "Deferring T8 and T9 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/no_such_file_anywhere.rs:42 | second_opinion=fixture-worker-2 (codex, different vendor), response_ref=2026-11-29T20:00:00Z",
+            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=fixture-worker-2 (codex, different vendor), response_ref=2026-11-29T20:00:00Z\nAlso deferring T9 as infeasible.",
+            "Deferring T8 and T9 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=fixture-worker-2 (codex, different vendor), response_ref=2026-11-29T20:00:00Z",
             "LANE_DEFERRED | target=T8 | tried=probed codex --settings flag | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=pending",
             "LANE_DEFERRED | target=T8 | tried=probed flag | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=codex (different vendor)",
-            "Inspected src-tauri/src/lib.rs:1.\nLANE_DEFERRED | target=T8 | tried=probed flag | blocking_fact=TBD | second_opinion=P2 (codex, different vendor)",
+            "Inspected src-tauri/src/lib.rs:1.\nLANE_DEFERRED | target=T8 | tried=probed flag | blocking_fact=TBD | second_opinion=fixture-worker-2 (codex, different vendor), response_ref=2026-11-29T20:00:00Z",
         ] {
             let mapped = map_message(bad, false, roots, actor);
             assert!(
@@ -623,8 +641,8 @@ mod tests {
 
         // Complete records and discussion without a feasibility deferral stay clean.
         for clean in [
-            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
-            "LANE_DEFERRED: lane B. Probed startup latency; p95 = 410 ms exceeded budget; second opinion from P1 (antigravity, different vendor) confirmed infeasible.",
+            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=fixture-worker-2 (codex, different vendor), response_ref=2026-11-29T20:00:00Z",
+            "LANE_DEFERRED: lane B. Probed startup latency; p95 = 410 ms exceeded budget; second opinion from fixture-worker-1 (antigravity, different vendor), response_ref=2026-11-29T20:00:00Z confirmed infeasible.",
             "Lane E is infeasible under the current design. I am testing an alternative now.",
             "We might defer lane B as infeasible if the next test fails.",
             "Lane B is infeasible, but I won't defer it.",

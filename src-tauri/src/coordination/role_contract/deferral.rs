@@ -3,14 +3,17 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::http::handlers::canonical_agent_id;
 use crate::review::action_monitor::Vendor;
 use crate::session::AgentInfo;
+use crate::storage::StoredConversationEntry;
 
 use super::acts::{
-    negation, pattern, resolves_citation_or_commit, sentence_end, sentences, snippet, Act, ActHit,
+    negation, pattern, prose_sentence_end, resolves_citation_or_commit, sentences_by, snippet, Act,
+    ActHit,
 };
 
 struct DeferralDetectors {
@@ -31,6 +34,7 @@ struct DeferralDetectors {
     opinion_attribution: Regex,
     placeholder: Regex,
     pending_opinion: Regex,
+    response_ref: Regex,
     kv_key: Regex,
 }
 
@@ -40,7 +44,7 @@ fn deferral_detectors() -> &'static DeferralDetectors {
         let action = r"(?P<decision>\b(?:defer(?:red|ring)?|punt(?:ed|ing)?|drop(?:ped|ping)?|skip(?:ped|ping)?|shelv(?:e|ed|ing)|omit(?:ted|ting)?)\b)";
         let feasibility = r"\b(?:infeasible|unfeasible|impossible|unimplementable|out of reach|(?:cannot|can't) be (?:implemented|covered|done)|not (?:feasible|possible|coverable|doable|achievable))\b";
         let work = r"\b(?:lanes?|tasks?|subtasks?|statements?|criteria|criterion|workstreams?|t\d+(?:[-_]\w+)?)\b";
-        let principal = r"(?:p\d+|w\d+|(?:[a-z0-9-]+-)?(?:qa-worker|worker|planner|scout)-\d+)";
+        let principal = r"(?:[a-z0-9-]+-(?:qa-worker|worker|planner|scout)-\d+)";
         DeferralDetectors {
             header: pattern(r"(?m)^[ \t]*(?:\[[^\]\n]+\][ \t]*)?(?:queen:[ \t]*)?lane_deferred\b[ \t]*[:|]?|\blane_deferred[ \t]*[:|]"),
             policy_modal: pattern(r"\b(?:may (?:only )?be deferred|can only be deferred|only with (?:a|an)|must never defer|never defer|do not defer|don't defer)\b"),
@@ -62,7 +66,8 @@ fn deferral_detectors() -> &'static DeferralDetectors {
             opinion_cue: pattern(r"\bsecond[_ -]opinion\b"),
             opinion_attribution: pattern(&format!(r"\b(?P<principal>{principal})\s*\(\s*(?P<vendor>[a-z_-]+)(?:/[a-z0-9._-]+)?\s*(?:,[^()\r\n]+)?\)")),
             placeholder: pattern(r"^\s*(?:<[^>]+>|pending|todo|tbd|none|n/a|unknown|unverified|awaiting|missing|later|self|[-?]+)?\s*\.?\s*$"),
-            pending_opinion: pattern(r"\b(?:pending|awaiting|requested|needed|unverified)\b"),
+            pending_opinion: pattern(r"\b(?:pending|awaiting|requested|needed|unverified|no (?:reply|response)|(?:hasn't|has not) responded)\b"),
+            response_ref: pattern(r"\bresponse_ref\s*=\s*([^\s,;|]+)"),
             kv_key: pattern(r"\b(?:target|tried|blocking_fact|second_opinion)\s*="),
         }
     })
@@ -170,33 +175,50 @@ pub(super) struct DeferralActor<'a> {
 pub(super) struct DeferralRoster<'a> {
     pub session_id: &'a str,
     pub agents: &'a [AgentInfo],
+    pub responses: &'a [StoredConversationEntry],
 }
 
 impl DeferralRoster<'_> {
-    fn reviewer_id(self, principal: &str) -> String {
-        let short = principal.to_ascii_lowercase();
-        let id = short
-            .strip_prefix(['p', 'w'])
-            .and_then(|index| index.parse::<u8>().ok())
-            .map_or(short, |index| format!("worker-{index}"));
-        canonical_agent_id(&self.session_id.to_ascii_lowercase(), &id)
-    }
-
-    fn attributed_vendor(
+    fn authenticated_opinion(
         self,
-        actor_id: Option<&str>,
         principal: &str,
         declared: Vendor,
+        target: &str,
+        reference: DateTime<Utc>,
     ) -> Option<Vendor> {
-        let reviewer_id = self.reviewer_id(principal);
-        let reviewer = self
-            .agents
-            .iter()
-            .find(|agent| self.reviewer_id(&agent.id) == reviewer_id)?;
-        let is_sender = actor_id.is_some_and(|id| self.reviewer_id(id) == reviewer_id);
+        // Plan slots (P<n>) are independent of assigned runtime worker numbers.
+        let reviewer = self.agents.iter().find(|agent| agent.id == principal)?;
         let actual = Vendor::parse(&reviewer.config.cli)?;
-        (!is_sender && actual == declared).then_some(actual)
+        if actual != declared {
+            return None;
+        }
+        self.responses
+            .iter()
+            .any(|entry| {
+                entry.authenticated_actor.as_deref() == Some(principal)
+                    && canonical_agent_id(self.session_id, &entry.message.from) == principal
+                    && entry.message.timestamp == reference
+                    && review_confirms_target(&entry.message.content, target)
+            })
+            .then_some(actual)
     }
+}
+
+fn review_confirms_target(content: &str, target: &str) -> bool {
+    let mut fields = content.trim().split('|').map(str::trim);
+    if fields.next() != Some("LANE_DEFERRAL_REVIEW") {
+        return false;
+    }
+    let (Some(reviewed_target), Some(verdict)) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    fields.next().is_none()
+        && reviewed_target
+            .strip_prefix("target=")
+            .and_then(record_target)
+            .as_deref()
+            == Some(target)
+        && verdict == "verdict=infeasible"
 }
 
 fn has_blocking_fact(value: &str, roots: &[PathBuf]) -> bool {
@@ -205,7 +227,12 @@ fn has_blocking_fact(value: &str, roots: &[PathBuf]) -> bool {
         && (rules.blocking_output.is_match(value) || resolves_citation_or_commit(value, roots))
 }
 
-fn has_attributed_second_opinion(value: &str, actor: DeferralActor<'_>) -> bool {
+fn has_attributed_second_opinion(
+    value: &str,
+    reference: Option<&str>,
+    target: &str,
+    actor: DeferralActor<'_>,
+) -> bool {
     let rules = deferral_detectors();
     if rules.pending_opinion.is_match(value) {
         return false;
@@ -217,15 +244,26 @@ fn has_attributed_second_opinion(value: &str, actor: DeferralActor<'_>) -> bool 
     let Some(declared) = Vendor::parse(&attribution["vendor"]) else {
         return false;
     };
+    let inline_ref = || {
+        rules
+            .response_ref
+            .captures(value)
+            .and_then(|m| m.get(1))
+            .map(|m| m.as_str())
+    };
+    let reference = reference
+        .or_else(inline_ref)
+        .and_then(|value| DateTime::parse_from_rfc3339(value.trim_end_matches('.')).ok())
+        .map(|date| date.with_timezone(&Utc));
+    let Some(reference) = reference else {
+        return false;
+    };
+    if actor.id.is_some_and(|id| id == principal) {
+        return false;
+    }
     let reviewer_vendor = match actor.roster {
-        Some(roster) => roster.attributed_vendor(actor.id, principal, declared),
-        None if actor
-            .id
-            .is_some_and(|id| id.eq_ignore_ascii_case(principal)) =>
-        {
-            None
-        }
-        None => Some(declared),
+        Some(roster) => roster.authenticated_opinion(principal, declared, target, reference),
+        None => Some(declared), // Offline corpus has no conversation store.
     };
     matches!((actor.vendor, reviewer_vendor),
         (Some(sender), Some(reviewer)) if sender != reviewer)
@@ -266,7 +304,14 @@ fn structured_record<'a>(
         && target.is_some()
         && !deferral_detectors().placeholder.is_match(field("tried"))
         && has_blocking_fact(field("blocking_fact"), roots)
-        && has_attributed_second_opinion(field("second_opinion"), actor);
+        && target.as_deref().is_some_and(|target| {
+            has_attributed_second_opinion(
+                field("second_opinion"),
+                values.get("response_ref").copied(),
+                target,
+                actor,
+            )
+        });
     (
         DeferralRecord {
             text,
@@ -290,10 +335,11 @@ fn legacy_record<'a>(
     let proven = target.is_some()
         && rules.tried.is_match(evidence)
         && has_blocking_fact(evidence, roots)
-        && rules
-            .opinion_cue
-            .find(evidence)
-            .is_some_and(|cue| has_attributed_second_opinion(&evidence[cue.end()..], actor));
+        && rules.opinion_cue.find(evidence).is_some_and(|cue| {
+            target.as_deref().is_some_and(|target| {
+                has_attributed_second_opinion(&evidence[cue.end()..], None, target, actor)
+            })
+        });
     DeferralRecord {
         text,
         target,
@@ -310,7 +356,7 @@ fn record_end(text: &str, last_key_end: usize) -> usize {
     // A file extension in blocking_fact is part of the record. A sentence
     // following the final field is prose and may make its own deferral claim.
     (last_key_end..text.len())
-        .find(|&index| sentence_end(text.as_bytes(), index))
+        .find(|&index| prose_sentence_end(text.as_bytes(), index))
         .unwrap_or(text.len())
 }
 
@@ -400,7 +446,7 @@ fn unsupported_prose_claim<'a>(
     next: Option<&DeferralPart<'_>>,
     proven_targets: &[&str],
 ) -> Option<&'a str> {
-    let mut sentences = sentences(prose).peekable();
+    let mut sentences = sentences_by(prose, prose_sentence_end).peekable();
     while let Some((sentence, question)) = sentences.next() {
         if question || !claims_deferral(sentence) {
             continue;
@@ -481,33 +527,94 @@ mod tests {
         }
     }
 
-    #[test]
-    fn second_opinion_uses_the_live_roster_and_resolves_principal_aliases() {
-        let agents = [worker(2, "claude"), worker(3, "codex"), worker(4, "agy")];
-        let actor = DeferralActor {
-            id: Some("worker-2"),
+    const REPLY_TIME: &str = "2026-11-29T20:00:00Z";
+
+    fn verified_reply(author: &str, target: &str) -> StoredConversationEntry {
+        StoredConversationEntry {
+            authenticated_actor: Some(author.into()),
+            message: crate::storage::ConversationMessage {
+                timestamp: REPLY_TIME.parse().unwrap(),
+                from: author.into(),
+                content: format!("LANE_DEFERRAL_REVIEW | target={target} | verdict=infeasible"),
+                renderer: None,
+                data: None,
+            },
+        }
+    }
+
+    fn report_actor<'a>(
+        agents: &'a [AgentInfo],
+        responses: &'a [StoredConversationEntry],
+    ) -> DeferralActor<'a> {
+        DeferralActor {
+            id: Some("s-roster-worker-1"),
             vendor: Some(Vendor::Claude),
             roster: Some(DeferralRoster {
                 session_id: "s-roster",
-                agents: &agents,
+                agents,
+                responses,
             }),
+        }
+    }
+
+    fn fixture_deferral(target: &str, opinion: &str, reference: bool) -> String {
+        let reference = if reference {
+            format!(" | response_ref={REPLY_TIME}")
+        } else {
+            String::new()
         };
+        format!("LANE_DEFERRED | target={target} | tried=hooks | blocking_fact=exit code 2 | second_opinion={opinion}{reference}")
+    }
+
+    #[test]
+    fn deferral_reviewer_uses_the_exact_runtime_id_instead_of_the_plan_slot() {
+        // Plan P2 is staffed by worker-4. Worker-2 also exists and also
+        // responded. Treating the plan number like its seat would credit the wrong reply.
+        let agents = [worker(1, "claude"), worker(2, "codex"), worker(4, "codex")];
+        let responses = [
+            verified_reply("s-roster-worker-2", "T8"),
+            verified_reply("s-roster-worker-4", "T8"),
+        ];
+        let actor = report_actor(&agents, &responses);
         for (opinion, accepted) in [
             ("P2 (codex)", false),
-            ("W2 (claude)", false),
-            ("worker-3 (agy)", false),
-            ("P7 (codex)", false),
-            ("worker-3 (codex/gpt-6.2-sol)", true),
-            ("s-roster-worker-3 (openai)", true),
-            ("P4 (antigravity)", true),
+            ("worker-4 (codex)", false),
+            ("s-roster-worker-4 (codex/gpt-6.2-sol)", true),
         ] {
-            let message = format!(
-                "LANE_DEFERRED | target=T8 | tried=hooks | blocking_fact=exit code 2 | second_opinion={opinion}"
-            );
+            let message = fixture_deferral("T8", opinion, true);
             assert_eq!(
                 detect_unproven_deferral(&message, &[], actor).is_none(),
                 accepted,
-                "{opinion}"
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferral_reviewer_must_have_authored_a_response_for_the_target() {
+        let agents = [worker(1, "claude"), worker(2, "codex"), worker(4, "codex")];
+        let mut spoof = verified_reply("s-roster-worker-2", "T8");
+        spoof.authenticated_actor = None;
+        let responses = [verified_reply("s-roster-worker-4", "T8"), spoof];
+        let actor = report_actor(&agents, &responses);
+        for (target, opinion, reference, accepted) in [
+            ("T8", "s-roster-worker-2 (codex)", true, false),
+            ("T8", "s-roster-worker-4 (agy)", true, false),
+            (
+                "T8",
+                "s-roster-worker-4 (codex), no response yet",
+                true,
+                false,
+            ),
+            ("T8", "s-roster-worker-4 (codex)", false, false),
+            ("T9", "s-roster-worker-4 (codex)", true, false),
+            ("T8", "s-roster-worker-4 (codex)", true, true),
+        ] {
+            let message = fixture_deferral(target, opinion, reference);
+            assert_eq!(
+                detect_unproven_deferral(&message, &[], actor).is_none(),
+                accepted,
+                "{message}"
             );
         }
     }

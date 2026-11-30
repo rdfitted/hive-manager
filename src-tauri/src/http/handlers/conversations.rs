@@ -205,7 +205,7 @@ pub async fn append_conversation(
         ));
     }
     let (from, content) = fields?;
-    if let Some((caller_id, _)) = authenticated {
+    let authenticated_actor = if let Some((caller_id, _)) = authenticated {
         if canonical_agent_id(&session_id, &from) != canonical_agent_id(&session_id, &caller_id) {
             reject_conversation(
                 &state,
@@ -221,6 +221,7 @@ pub async fn append_conversation(
                 "X-Hive-Agent-Token may send only as its owning agent",
             ));
         }
+        Some(canonical_agent_id(&session_id, &caller_id))
     } else {
         if !state
             .pty_manager
@@ -245,7 +246,8 @@ pub async fn append_conversation(
             "conversation",
         )
         .await?;
-    }
+        None
+    };
 
     // Report-only role-contract check: a violation is logged, never blocking.
     crate::coordination::role_contract::observe_from_state(
@@ -259,7 +261,7 @@ pub async fn append_conversation(
 
     let message = state
         .storage
-        .append_conversation_message(&session_id, &agent_id, &from, &content)
+        .append_conversation_message_from(&session_id, &agent_id, &from, &content, authenticated_actor)
         .await
         .map_err(|e| ApiError::internal(format!("Failed to append conversation message: {}", e)))?;
 

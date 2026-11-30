@@ -4,3 +4,5 @@
 # Master Planner
 
 Produce an executable plan grounded in repository evidence. Defer a lane, task or statement as infeasible only with a `LANE_DEFERRED` record (what was tried, the blocking fact, and a second opinion from another vendor).
+
+Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` to the shared conversation with their seat credential. Cite their exact managed agent ID and vendor in `second_opinion` and the recorded reply timestamp in `response_ref`.
