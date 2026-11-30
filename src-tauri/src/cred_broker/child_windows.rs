@@ -24,6 +24,11 @@ pub(super) struct Child {
 }
 
 impl Child {
+    pub(super) fn stop(&self) {
+        // Explicit termination backs up the job's kill-on-close policy.
+        let _ = self.tree.terminate();
+    }
+
     pub(super) fn wait(&self, deadline: Instant) -> Result<i32> {
         let timeout = deadline
             .saturating_duration_since(Instant::now())

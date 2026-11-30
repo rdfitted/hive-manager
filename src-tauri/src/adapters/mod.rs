@@ -99,6 +99,34 @@ pub(crate) fn guard_attachment<'a>(
         .map_err(|error| format!("Cannot start managed seat {} with tool guard: {error}", spec.seat))
 }
 
+fn cli_stem(cli: &str) -> String {
+    Path::new(cli)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn validate_guard_cli(cli: &str, mode: crate::guard::GuardMode) -> Result<(), String> {
+    guard_vendor(&cli_stem(cli), mode).map(|_| ())
+}
+
+fn guard_vendor(stem: &str, mode: crate::guard::GuardMode) -> Result<Option<GuardVendor>, String> {
+    let vendor = match stem {
+        "claude" => Some(GuardVendor::Claude),
+        "codex" => Some(GuardVendor::Codex),
+        "agy" | "antigravity" => Some(GuardVendor::Agy),
+        _ => None,
+    };
+    if mode == crate::guard::GuardMode::Enabled && vendor.is_none() {
+        return Err(match stem {
+            "cursor" | "wsl" => "Cursor has no supported PreToolUse attachment while the tool guard is enabled",
+            _ => "this CLI has no supported PreToolUse attachment",
+        }.into());
+    }
+    Ok(vendor)
+}
+
 fn prepare_guard<'a>(
     cli: &str,
     args: &[&'a str],
@@ -106,17 +134,11 @@ fn prepare_guard<'a>(
     mode: crate::guard::GuardMode,
     locate: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<GuardAttachment<'a>, String> {
-    let stem = Path::new(cli).file_stem().and_then(|name| name.to_str())
-        .unwrap_or_default().to_ascii_lowercase();
-    let vendor = match stem.as_str() {
-        "claude" => Some(GuardVendor::Claude),
-        "codex" => Some(GuardVendor::Codex),
-        "agy" | "antigravity" => Some(GuardVendor::Agy),
-        _ => None,
-    };
+    let stem = cli_stem(cli);
     if !spec.state_dir.is_absolute() {
         return Err("the session state path must be absolute".into());
     }
+    let vendor = guard_vendor(&stem, mode)?;
     if mode == crate::guard::GuardMode::Disabled {
         let vendor_name = match vendor {
             Some(vendor) => vendor.name(),
@@ -125,7 +147,7 @@ fn prepare_guard<'a>(
         record_guard_spawn(spec, vendor_name, mode)?;
         return Ok(GuardAttachment { caller_args: args.to_vec(), trusted: None });
     }
-    let vendor = vendor.ok_or("this CLI has no supported PreToolUse attachment")?;
+    let vendor = vendor.expect("enabled guard has a supported vendor");
     let guard = locate()?;
     let executable = guard.to_str().ok_or("tool guard executable path is not UTF-8")?;
     let state = spec.state_dir.to_str().ok_or("session state path is not UTF-8")?;
@@ -544,6 +566,23 @@ mod tests {
             .err().unwrap();
         assert!(error.contains("no supported PreToolUse attachment"));
         assert!(!temp.path().join(crate::guard::POLICY_FILE).exists());
+    }
+
+    #[test]
+    fn cursor_guard_validation_matches_managed_spawn_preparation() {
+        use crate::guard::GuardMode;
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let validation = validate_guard_cli("cursor", GuardMode::Enabled).unwrap_err();
+        let preparation = prepare_guard("wsl.exe", &[], &spec, GuardMode::Enabled, || {
+            panic!("Cursor must be rejected before locating the executable")
+        }).err().unwrap();
+        assert_eq!(validation, preparation);
+        assert!(validation.contains("Cursor"));
+        assert!(validate_guard_cli("cursor", GuardMode::Disabled).is_ok());
+        assert!(prepare_guard("wsl.exe", &[], &spec, GuardMode::Disabled, || {
+            panic!("operator guard-off path does not locate the executable")
+        }).is_ok());
     }
 
     #[test]

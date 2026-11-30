@@ -5,6 +5,7 @@ pub(in crate::guard) enum Kind {
     Inspected,
     ProjectRunner,
     CredentialBroker,
+    WorktreeGit,
     Opaque,
 }
 
@@ -28,17 +29,24 @@ pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
         };
     }
     let inspected = match program {
-        "git" => git(args),
         "gh" => github(args),
         "curl" => local_http || ordinary_fetch(args),
         "sed" => sed(args),
-        "rg" | "grep" => !args.iter().any(|arg| arg.starts_with("--pre")),
-        "echo" | "printf" | "pwd" | "true" | "false" | "sleep" | "test" | "[" | "dir" | "ls"
-        | "get-childitem" | "get-location" | "write-output" | "select-string" | "cat" | "type"
-        | "more" | "head" | "tail" | "get-content" | "gc" | "set-content" | "add-content"
-        | "out-file" | "sc" | "copy-item" | "move-item" | "remove-item" | "cp" | "mv" | "rm"
-        | "touch" | "mkdir" | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd"
-        | "push-location" => true,
+        "get-childitem" | "ls" | "dir" => !args.iter().any(|arg| {
+            let flag = arg.to_ascii_lowercase();
+            let flag = flag.split([':', '=']).next().unwrap_or_default();
+            flag.starts_with('-') && ("-recurse".starts_with(flag) || "-depth".starts_with(flag))
+                || matches!(*arg, "-R" | "--recursive" | "/s" | "/S")
+                || arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('R')
+        }),
+        "rg" | "grep" => true,
+        "echo" | "printf" | "pwd" | "true" | "false" | "sleep" | "test" | "[" | "get-location"
+        | "write-output" | "select-string" | "cat" | "type" | "more" | "head" | "tail"
+        | "get-content" | "gc" | "set-content" | "add-content" | "out-file" | "sc"
+        | "copy-item" | "move-item" | "remove-item" | "cp" | "mv" | "rm" | "touch" | "mkdir"
+        | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location" => {
+            true
+        }
         _ => false,
     };
     if inspected {
@@ -50,12 +58,34 @@ pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
 
 fn github(args: &[&str]) -> bool {
     match args {
-        ["api", endpoint] => endpoint.starts_with("repos/"),
-        ["issue" | "pr", "view", ..] | ["pr", "list" | "diff" | "checks", ..] => !args
-            .iter()
-            .any(|arg| matches!(*arg, "-w" | "--web" | "--patch" | "--template")),
+        ["api", options @ ..] => github_api_read(options),
+        ["issue" | "pr", "view", options @ ..]
+        | ["pr", "list" | "diff" | "checks" | "create" | "comment", options @ ..] => {
+            !options.iter().any(|arg| {
+                matches!(
+                    arg.split('=').next(),
+                    Some("-w" | "--web" | "--editor" | "-e" | "--template")
+                )
+            })
+        }
         _ => false,
     }
+}
+
+fn github_api_read(options: &[&str]) -> bool {
+    let mut options = options.iter().copied();
+    let mut endpoint = false;
+    while let Some(option) = options.next() {
+        match option {
+            "--paginate" | "--slurp" | "--silent" | "--include" | "-i" | "--method=GET" => {}
+            "-X" | "--method" if options.next() == Some("GET") => {}
+            "-q" | "--jq" | "--cache" if options.next().is_some() => {}
+            option if option.starts_with("--jq=") || option.starts_with("--cache=") => {}
+            option if !endpoint && option.starts_with("repos/") => endpoint = true,
+            _ => return false,
+        }
+    }
+    endpoint
 }
 
 fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
@@ -63,7 +93,8 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
     let supported = match program {
         "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test")),
         "cargo" => matches!(verb, Some("build" | "test" | "check" | "clippy" | "fmt")),
-        "python" | "python3" | "py" => args.starts_with(&["-m", "pytest"]),
+        "python" | "python3" | "py" => python(args),
+        "judge" => judge(args),
         "go" => matches!(verb, Some("test" | "build" | "vet")),
         "make" | "ninja" | "pytest" => true,
         _ => return None,
@@ -92,50 +123,24 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
     Some(supported && !changes_root)
 }
 
-fn git(args: &[&str]) -> bool {
-    let mut args = args.iter().copied();
-    let mut verb = args.next();
-    if verb == Some("-C") {
-        args.next();
-        verb = args.next();
+fn python(args: &[&str]) -> bool {
+    let Some((script, options)) = args.split_first() else {
+        return false;
+    };
+    let path = script.replace('\\', "/");
+    match path.strip_prefix("./").unwrap_or(&path) {
+        "tools/judgment/judge.py" => judge(options),
+        "tools/judgment/ui_slop.py" => matches!(options.first(), Some(&("ask" | "report"))),
+        "scripts/check.py" => true,
+        _ => args.starts_with(&["-m", "pytest"]),
     }
-    let known = matches!(
-        verb,
-        Some(
-            "status"
-                | "diff"
-                | "log"
-                | "show"
-                | "rev-parse"
-                | "ls-files"
-                | "ls-tree"
-                | "branch"
-                | "fetch"
-                | "push"
-                | "add"
-                | "commit"
-                | "merge"
-                | "cherry-pick"
-                | "check-ignore"
-                | "describe"
-                | "blame"
-                | "remote"
-                | "switch"
-                | "restore"
-        )
-    );
-    known
-        && !args.any(|arg| {
-            [
-                "--exec",
-                "--ext-diff",
-                "--textconv",
-                "--receive-pack",
-                "--upload-pack",
-            ]
-            .iter()
-            .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
-        })
+}
+
+fn judge(mut args: &[&str]) -> bool {
+    if let ["--redact-dictionary", _, rest @ ..] = args {
+        args = rest;
+    }
+    matches!(args.first(), Some(&("record" | "ask" | "outcome")))
 }
 
 fn ordinary_fetch(args: &[&str]) -> bool {

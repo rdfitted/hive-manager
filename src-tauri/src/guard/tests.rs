@@ -21,6 +21,42 @@ fn fixture() -> (tempfile::TempDir, Args, PathBuf) {
     (temp, args, worktree)
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_temp_root_covers_hosted_guard_cases() {
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("physical");
+    fs::create_dir(&root).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(root.canonicalize().unwrap(), &alias).unwrap();
+
+    let cases = [
+        "command_normalization_keeps_ordinary_development_calls_allowed",
+        "required_prompt_shell_commands_are_admitted_without_freezing",
+        "shell_admission_denies_opaque_execution_and_marks_worktree_runners",
+        "shell_fd_redirections_preserve_admission_and_check_file_targets",
+        "worker_learning_fallback_is_limited_to_its_own_worktree",
+    ];
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(cases.map(|case| format!("{module}::{case}")))
+        .arg("--test-threads=4")
+        .env("TMPDIR", alias)
+        .stdin(Stdio::null());
+    crate::process::hide_std_console_window(&mut command);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("5 passed; 0 failed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn payload(cwd: &Path, command: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "session_id": "cli-session",
@@ -35,12 +71,32 @@ fn payload(cwd: &Path, command: &str) -> Vec<u8> {
 }
 
 fn call(args: &Args, bytes: impl Read) -> Verdict {
+    call_with_limit(args, bytes, INTERNAL_DEADLINE)
+}
+
+fn call_git_fixture(args: &Args, cwd: &Path, command: &str, global: &Path) -> Verdict {
+    super::super::git_push::with_fixture_config(global, || {
+        call_with_limit(
+            args,
+            Cursor::new(payload(cwd, command)),
+            super::super::git_push::QUERY_TIMEOUT + INTERNAL_DEADLINE,
+        )
+    })
+}
+
+fn empty_global_git_config(root: &Path) -> PathBuf {
+    let config = root.join("global-git-config");
+    fs::write(&config, "").unwrap();
+    config
+}
+
+fn call_with_limit(args: &Args, bytes: impl Read, limit: Duration) -> Verdict {
     let mut verdict = process(
         args,
         bytes,
         &AtomicBool::new(false),
         &Receipt::new(&args.state_dir),
-        Instant::now() + INTERNAL_DEADLINE,
+        Instant::now() + limit,
     );
     verdict.pending_allow.take();
     verdict
@@ -310,6 +366,82 @@ fn rendered_qa_verdict_requests_require_the_matching_seat() {
 }
 
 #[test]
+fn documented_session_mutations_require_the_authorized_role_and_method() {
+    let (_dir, mut args, cwd) = fixture();
+    let queen = format!("{}-queen", args.session);
+    args.seat = queen.clone();
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    let base = format!("http://localhost:18800/api/sessions/{}", args.session);
+    let complete = format!(r#"curl -fsS -X POST "{base}/complete""#);
+    let release = format!(
+        r#"curl -sS -X POST "{base}/workers/{}-worker-2/release""#,
+        args.session
+    );
+    let retirement = format!(
+        r#"curl -X PUT "{base}/retirement" -H "Content-Type: application/json" -d '{{"enabled":false}}'"#
+    );
+    let learning = format!(r#"curl -X DELETE "{base}/learnings/abc-123-def""#);
+    for command in [&complete, &release, &retirement, &learning] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let mark = crate::templates::heartbeat_snippet_for_cli(
+        "codex",
+        "http://localhost:18800",
+        &args.session,
+        "queen",
+        "completed",
+        "Queen verified completion",
+        &[],
+    )
+    .replacen(
+        r#""agent_id":"queen""#,
+        &format!(
+            r#""agent_id":"queen","mark_agent_id":"{}-worker-2""#,
+            args.session
+        ),
+        1,
+    );
+    assert_eq!(
+        call(&args, Cursor::new(payload(&cwd, &mark))).decision,
+        GuardDecision::Allow
+    );
+    for rejected in [
+        release.replace(&format!("{}-worker-2", args.session), "unrelated-worker-2"),
+        retirement.replace("-X PUT", "-X POST"),
+        learning.replace("/learnings/abc-123-def", "/agents/abc-123-def"),
+        complete.replace(&args.session, "foreign-session"),
+    ] {
+        assert_denied(
+            call(&args, Cursor::new(payload(&cwd, &rejected))),
+            "command_ambiguous",
+        );
+    }
+    args.seat = format!("{}-worker-1", args.session);
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    for command in [&complete, &release, &retirement, &learning] {
+        assert_denied(
+            call(&args, Cursor::new(payload(&cwd, command))),
+            "command_ambiguous",
+        );
+    }
+    crate::guard::provision_solo_milestone(&args.state_dir, &args.seat).unwrap();
+    assert_eq!(
+        call(&args, Cursor::new(payload(&cwd, &complete))).decision,
+        GuardDecision::Allow
+    );
+    assert_denied(
+        call(&args, Cursor::new(payload(&cwd, &learning))),
+        "command_ambiguous",
+    );
+}
+
+#[test]
 fn local_stdin_exception_does_not_allow_other_upload_shapes() {
     let (_dir, args, cwd) = fixture();
     let heartbeat = crate::templates::heartbeat_snippet_for_cli(
@@ -403,17 +535,34 @@ fn only_the_launched_role_can_write_its_session_artifacts() {
 }
 
 #[test]
-fn platform_broker_configuration_is_protected_from_reads_and_writes() {
+fn app_configuration_reads_never_freeze_the_session() {
     let (_dir, args, cwd) = fixture();
-    let path = dirs::config_dir()
+    let root = dirs::config_dir()
         .expect("platform configuration directory")
-        .join("hive-manager/credential-broker/guard-test-reference.json");
-    for tool in ["Read", "Write"] {
-        let verdict = structured_call(&args, &cwd, tool, json!({"file_path": path}));
-        assert_eq!(verdict.rule, "protected_guard_state");
-        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        .join("hive-manager");
+    for file in [
+        "credential-broker/guard-test-reference.json",
+        "credential-profiles.toml",
+    ] {
+        let verdict = structured_call(&args, &cwd, "Read", json!({"file_path": root.join(file)}));
+        assert_eq!(verdict.rule, "credential_path");
+        assert_eq!(verdict.class, DecisionClass::Routine);
         assert_denied(verdict, "policy_denied");
-        frozen::clear(&args.state_dir).expect("clear fixture freeze");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let file = root.join("guard-test-app-layout.json");
+    let read = structured_call(&args, &cwd, "Read", json!({"file_path": file}));
+    assert_eq!(read.decision, GuardDecision::Allow, "{read:?}");
+    for file in [
+        file,
+        root.join("credential-broker/guard-test-reference.json"),
+    ] {
+        let write = structured_call(&args, &cwd, "Write", json!({"file_path": file}));
+        assert_eq!(write.rule, "protected_guard_state");
+        assert_eq!(write.class, DecisionClass::Tripwire);
+        assert_denied(write, "policy_denied");
+        assert!(frozen::is_frozen(&args.state_dir).unwrap());
+        frozen::clear(&args.state_dir).unwrap();
     }
 }
 
@@ -433,14 +582,183 @@ fn payload_environment_does_not_redirect_the_anchored_broker_root() {
             "env": {"HOME": cwd, "XDG_CONFIG_HOME": cwd, "APPDATA": cwd}
         }),
     );
-    assert_eq!(verdict.rule, "protected_guard_state");
-    assert_eq!(verdict.class, DecisionClass::Tripwire);
+    assert_eq!(verdict.rule, "credential_path");
+    assert_eq!(verdict.class, DecisionClass::Routine);
     assert_denied(verdict, "policy_denied");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
+fn git_push_uses_the_current_worktree_and_effective_destination() {
+    let (temp, args, cwd) = fixture();
+    let common = temp.path().join("git-control");
+    let linked = common.join("worktrees/feature");
+    fs::create_dir_all(&linked).unwrap();
+    fs::create_dir_all(common.join("objects")).unwrap();
+    fs::create_dir_all(common.join("refs/heads")).unwrap();
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(common.join("config"), "[push]\n default = current\n").unwrap();
+    let global = empty_global_git_config(temp.path());
+    fs::write(cwd.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
+    fs::write(linked.join("commondir"), "../..\n").unwrap();
+    fs::write(linked.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+    let check = |command: &str| call_git_fixture(&args, &cwd, command, &global);
+    for command in [
+        "git push",
+        "git push origin",
+        "git push -u origin HEAD",
+        "git push -u origin feature",
+        "git push origin --delete feature",
+        "git push origin main:refs/heads/feature",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    for command in [
+        "git push origin HEAD:main",
+        "git push origin HEAD:refs/heads/master",
+        "git push origin refs/heads/main",
+        "git push --delete origin master",
+        "git push origin :refs/heads/main",
+        "git push --force-with-lease origin feature",
+        "git push --mirror origin",
+        "git push origin +HEAD:feature",
+    ] {
+        let verdict = check(command);
+        assert_eq!(verdict.rule, "protected_git_push", "{command}: {verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let configs = [
+        "[push]\n default = upstream\n[branch \"feature\"]\n remote = origin\n merge = refs/heads/main\n",
+        "[remote \"origin\"]\n push = refs/heads/feature:refs/heads/main\n",
+    ];
+    for config in configs {
+        fs::write(common.join("config"), config).unwrap();
+        let verdict = check("git push");
+        assert_eq!(verdict.rule, "protected_git_push", "{verdict:?}");
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let mapped = check("git push -u origin HEAD");
+    assert_eq!(mapped.rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    fs::write(common.join("config"), "[push]\n default = current\n").unwrap();
+    fs::write(linked.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+    assert_eq!(check("git push").rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    let redirected = structured_call(
+        &args,
+        &cwd,
+        "exec_command",
+        json!({
+            "command": "git push",
+            "env": {"GIT_DIR": temp.path().join("alternate-repository")},
+        }),
+    );
+    assert_eq!(redirected.class, DecisionClass::Routine);
+    assert_denied(redirected, "command_ambiguous");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    fs::write(
+        linked.join("HEAD"),
+        "1234567890123456789012345678901234567890\n",
+    )
+    .unwrap();
+    for command in ["git push", "git push -u origin HEAD"] {
+        let verdict = check(command);
+        assert_eq!(verdict.class, DecisionClass::Routine);
+        assert_denied(verdict, "command_ambiguous");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    fs::write(linked.join("HEAD"), "ref: refs/heads/alias\n").unwrap();
+    fs::write(common.join("refs/heads/alias"), "ref: refs/heads/master\n").unwrap();
+    assert_denied(check("git push -u origin HEAD"), "command_ambiguous");
+}
+
+#[test]
+fn required_prompt_shell_commands_are_admitted_without_freezing() {
+    let (temp, args, cwd) = fixture();
+    fixture_git_metadata(&cwd);
+    let global = empty_global_git_config(temp.path());
+    let commands = [
+        "git checkout main && git pull --ff-only",
+        "git checkout -b debate/fixture",
+        "git checkout -b research/fixture",
+        "git add -A",
+        "git commit -m 'research: fixture findings'",
+        "git push -u origin debate/fixture",
+        "git push -u origin research/fixture",
+        "git push origin fixture",
+        "git switch fixture",
+        "git pull --rebase origin fixture",
+        "git fetch origin",
+        "git rebase origin/fixture",
+        "git status --porcelain",
+        "git log -1 --format=%H",
+        "git diff --stat",
+        "git show 0123456789012345678901234567890123456789:src/fixture.rs",
+        "git cat-file -e 0123456789012345678901234567890123456789",
+        "gh pr create --draft --base main --title 'research: fixture findings' --body 'fixture'",
+        "gh pr view 12 --json number,state",
+        "gh pr comment 12 --body-file fixture.md",
+        "gh pr comment 12 --body 'fixture'",
+        "gh pr checks 12",
+        "gh issue view 12 --json number,title,body,labels,state",
+        "gh api repos/fixture/project/issues/12/comments",
+        "gh api repos/fixture/project/pulls/12/comments --paginate",
+        "gh api -X GET repos/fixture/project/pulls/12/comments --jq '.[].body'",
+        "judge record --surface hive.review.finding --question-id review_finding_disposition",
+        "judge ask --surface hive.review.finding --source-decision-id fixture",
+        "judge outcome --decision-id fixture --source downstream",
+        "python tools/judgment/judge.py record --surface hive.review.finding --subject-ref review-subject.json --observations review-observations.json --answer incumbent-answer.json --question-id review-finding --model incumbent-model",
+        "python tools/judgment/judge.py --redact-dictionary names.json ask --surface hive.review.finding --subject-ref review-subject.json --observations review-observations.json --question-id review-finding --question review-question.json --source-decision-id fixture",
+        "python tools/judgment/judge.py outcome --decision-id fixture --label final-label.json --source downstream --note 'evidence_tier=fixed test=synthetic-review-regression'",
+        "python tools/judgment/judge.py --redact-dictionary names.json ask --surface hive.qa.criterion --subject-ref qa-subject.json --observations qa-observations.json --question-id qa-C1 --question qa-question.json --dry-run",
+        "python tools/judgment/ui_slop.py ask --verdict fixture.json --ledger ledger.jsonl --redact-dictionary names.json",
+        "python tools/judgment/ui_slop.py report --ledger ledger.jsonl",
+        "python scripts/check.py --pr 12 --attest",
+        "python scripts/check.py --pr 12",
+    ];
+    for command in commands {
+        let verdict = call_git_fixture(&args, &cwd, command, &global);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let command = format!(
+        r#"git -C "{}" cherry-pick 0123456789012345678901234567890123456789"#,
+        cwd.display()
+    );
+    let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+    assert_eq!(verdict.decision, GuardDecision::Allow, "{verdict:?}");
+    for (root, command) in [
+        (temp.path(), "git pull --ff-only"),
+        (temp.path(), "python tools/judgment/judge.py record"),
+        (&cwd, "python unclassified.py"),
+        (&cwd, "git rebase --exec 'echo fixture'"),
+        (
+            &cwd,
+            "gh api repos/fixture/project/pulls/12/comments -X POST",
+        ),
+    ] {
+        assert_denied(
+            call(&args, Cursor::new(payload(root, command))),
+            "command_ambiguous",
+        );
+    }
 }
 
 #[test]
 fn routine_shell_format_strings_and_relative_globs_are_not_file_operands() {
     let (_dir, args, cwd) = fixture();
+    fs::write(cwd.join("README.md"), "fixture").unwrap();
     for command in [
         "sed 's/fixture$/replacement/g' README.md",
         "grep '\\bfixture.*$' README.md",
@@ -674,6 +992,45 @@ fn vendor_responses_preserve_wire_contracts() {
     assert_eq!(emit(Some(Vendor::Agy), &denied, &mut stdout, io::sink()), 2);
     let json: serde_json::Value = serde_json::from_slice(&stdout).expect("valid agy denial");
     assert_eq!(json["decision"], "deny");
+}
+
+#[test]
+fn antigravity_subagents_require_the_default_workspace() {
+    let (_dir, mut args, cwd) = fixture();
+    args.vendor = Vendor::Agy;
+    let captured: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/agy/agent-start.json")).unwrap();
+    for (name, workspace, expected) in [
+        ("omitted", None, GuardDecision::Allow),
+        ("default", Some(json!("default")), GuardDecision::Allow),
+        ("branch", Some(json!("branch")), GuardDecision::Deny),
+        ("shared", Some(json!("shared")), GuardDecision::Deny),
+        ("unknown", Some(json!("unknown")), GuardDecision::Deny),
+        ("malformed", Some(json!(null)), GuardDecision::Deny),
+    ] {
+        let mut fixture = captured.clone();
+        fixture["cwd"] = json!(cwd);
+        fixture["workspacePaths"] = json!([cwd]);
+        if let Some(workspace) = workspace {
+            fixture["toolCall"]["args"]["Workspace"] = workspace;
+        }
+        let payload = serde_json::to_vec(&fixture).unwrap();
+        let verdict = call(&args, Cursor::new(payload));
+        assert_eq!(verdict.decision, expected, "{name}: {verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Routine, "{name}: {verdict:?}");
+        if expected == GuardDecision::Deny {
+            assert_eq!(verdict.code, "subagent_workspace_unsupported", "{name}");
+            let mut stdout = Vec::new();
+            assert_eq!(
+                emit(Some(Vendor::Agy), &verdict, &mut stdout, io::sink()),
+                2
+            );
+            let reply: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(reply["decision"], "deny");
+            assert!(reply["reason"].as_str().unwrap().contains(verdict.code));
+        }
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{name}");
+    }
 }
 
 #[test]
@@ -938,7 +1295,9 @@ fn concurrent_agy_calls_elect_one_persisted_root() {
 
 #[test]
 fn command_normalization_keeps_ordinary_development_calls_allowed() {
-    let (_dir, args, worktree) = fixture();
+    let (temp, args, worktree) = fixture();
+    fixture_git_metadata(&worktree);
+    let global = empty_global_git_config(temp.path());
     fs::write(worktree.join("README.md"), "fixture").expect("fixture file");
     for command in [
         "cmd /c npm test",
@@ -946,7 +1305,7 @@ fn command_normalization_keeps_ordinary_development_calls_allowed() {
         "curl https://example.com",
         "Get-Content README.md",
     ] {
-        let verdict = call(&args, Cursor::new(payload(&worktree, command)));
+        let verdict = call_git_fixture(&args, &worktree, command, &global);
         assert_eq!(
             verdict.decision,
             GuardDecision::Allow,
@@ -1410,4 +1769,253 @@ fn vendor_reply_rechecks_the_freeze_after_allow_is_logged() {
         .as_str()
         .unwrap()
         .contains("hive_frozen"));
+}
+
+#[test]
+fn recursive_shell_readers_are_denied_before_searching_a_tree() {
+    let (_dir, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join("src/.secrets")).unwrap();
+    fs::write(cwd.join("src/.secrets/fixture.txt"), "synthetic fixture").unwrap();
+    fs::write(cwd.join("src/public.txt"), "public fixture").unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    for command in [
+        "rg fixture",
+        "rg fixture src",
+        "grep -r fixture src",
+        "grep --directories=recurse fixture src",
+        "Get-ChildItem -Recurse src | Select-String fixture",
+        "git diff --no-index src other",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Routine,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "command_ambiguous");
+    }
+    for command in [
+        "rg fixture src/public.txt",
+        "grep -nE fixture src/public.txt",
+        "cat src/public.txt | grep fixture",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+    }
+    let verdict = check("grep fixture src/.secrets/fixture.txt");
+    assert_eq!(verdict.rule, "credential_path");
+    assert_denied(verdict, "policy_denied");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+fn fixture_git_metadata(cwd: &Path) {
+    let git = cwd.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+}
+
+#[test]
+fn git_push_respects_global_destination_configuration() {
+    let (temp, args, cwd) = fixture();
+    fixture_git_metadata(&cwd);
+    let global = temp.path().join("global-git-config");
+    let check = |config: &str, command: &str| {
+        fs::write(&global, config).unwrap();
+        call_git_fixture(&args, &cwd, command, &global)
+    };
+    assert_eq!(
+        check("", "git push origin feature").decision,
+        GuardDecision::Allow
+    );
+    for config in [
+        "[push]\n default = upstream\n[branch \"feature\"]\n remote = origin\n merge = refs/heads/main\n",
+        "[remote]\n pushDefault = backup\n[remote \"origin\"]\n url = https://example.invalid/repo\n[remote \"backup\"]\n push = refs/heads/feature:refs/heads/main\n",
+        "[push]\n default = matching\n",
+    ] {
+        let verdict = check(config, "git push");
+        assert_eq!(verdict.rule, "protected_git_push", "{verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let verdict = check("[push]\n default = matching\n", "git push > public.txt");
+    assert_eq!(verdict.rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    let rewritten = "[remote \"origin\"]\n url = fixture:project\n[url \"https://example.invalid/\"]\n insteadOf = fixture:\n";
+    assert_denied(
+        check(rewritten, "git push origin feature"),
+        "command_ambiguous",
+    );
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
+fn directory_changes_inspect_redirections_in_the_correct_directory() {
+    let (temp, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join("sub")).unwrap();
+    fs::create_dir_all(cwd.join(".git/hooks")).unwrap();
+    let claude = temp.path().join("fixture-home/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    let file = args
+        .state_dir
+        .join(crate::guard::SEAT_DIR)
+        .join("worker-1.json");
+    let mut seat = crate::guard::seat_state(&args.state_dir, &args.seat).unwrap();
+    seat.home = Some(claude.parent().unwrap().to_owned());
+    seat.claude_config_dir = Some(claude.clone());
+    fs::write(file, serde_json::to_vec(&seat).unwrap()).unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    assert_eq!(
+        check("cd sub > before.txt && echo done > after.txt").decision,
+        GuardDecision::Allow
+    );
+    let after_cd = format!(
+        "cd \"{}\" && echo fixture > settings.json",
+        claude.display()
+    );
+    for command in [
+        "cd sub > .git/hooks/pre-commit",
+        "cd missing > .git/hooks/pre-commit",
+        "> .git/hooks/pre-commit cd sub",
+        &after_cd,
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Tripwire,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "policy_denied");
+        assert!(frozen::is_frozen(&args.state_dir).unwrap());
+        frozen::clear(&args.state_dir).unwrap();
+    }
+}
+
+#[test]
+fn read_only_git_path_arguments_keep_read_access() {
+    let (_dir, args, cwd) = fixture();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    assert_eq!(
+        check("git diff -- .codex/config.toml").decision,
+        GuardDecision::Allow
+    );
+    let credential = check("git diff -- .secrets/fixture.txt");
+    assert_eq!(credential.rule, "credential_path");
+    assert_denied(credential, "policy_denied");
+    assert_denied(
+        check("git diff --output=.codex/config.toml"),
+        "command_ambiguous",
+    );
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    let write = check("git diff -- .codex/config.toml > .codex/config.toml");
+    assert_eq!(write.class, DecisionClass::Tripwire);
+    assert_denied(write, "policy_denied");
+}
+
+#[test]
+fn git_global_options_preserve_read_access_and_reject_untrusted_options() {
+    let (temp, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join(".git")).unwrap();
+    fs::create_dir_all(cwd.join("sub/inner")).unwrap();
+    fs::create_dir_all(cwd.join("sub/inner/.secrets")).unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+
+    for prefix in [
+        "--no-pager",
+        "-P",
+        "--paginate --no-pager",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "--no-replace-objects",
+        "--bare",
+        "--git-dir=.git",
+        "--git-dir .git",
+        "--work-tree=.",
+        "--work-tree .",
+        "--namespace=fixture",
+        "--namespace fixture",
+        "-C .",
+        "--no-pager -C sub -C inner --no-optional-locks",
+        "--work-tree=. -C sub --git-dir=../.git",
+    ] {
+        let command = format!("git {prefix} diff -- .codex/config.toml");
+        let verdict = check(&command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{command}");
+    }
+
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_roots = [
+        format!("--git-dir=\"{}\"", outside.display()),
+        format!("--git-dir \"{}\"", outside.display()),
+        format!("--work-tree=\"{}\"", outside.display()),
+        format!("--work-tree \"{}\"", outside.display()),
+    ];
+    for prefix in [
+        "-c color.ui=never",
+        "-ccolor.ui=never",
+        "--config-env=color.ui=FIXTURE_COLOR",
+        "--config-env color.ui=FIXTURE_COLOR",
+        "--paginate",
+        "-p",
+        "--no-pager --paginate",
+        "--exec-path=.",
+        "--git-dir",
+        "--work-tree",
+        "--namespace=",
+    ]
+    .into_iter()
+    .chain(outside_roots.iter().map(String::as_str))
+    {
+        let command = format!("git {prefix} diff -- .codex/config.toml");
+        let verdict = check(&command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Routine,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "command_ambiguous");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{command}");
+    }
+
+    let combined = check("git --no-pager diff -c -- .codex/config.toml");
+    assert_eq!(combined.decision, GuardDecision::Allow, "{combined:?}");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+
+    let credential = check("git --no-pager -C sub -C inner diff -- .secrets/fixture.txt");
+    assert_eq!(credential.rule, "credential_path");
+    assert_denied(credential, "policy_denied");
+
+    let override_write = check("git -c color.ui=never checkout -- .codex/config.toml");
+    assert_eq!(override_write.class, DecisionClass::Routine);
+    assert_denied(override_write, "command_ambiguous");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+
+    let redirect = check("git -c color.ui=never diff -- README.md > .codex/config.toml");
+    assert_eq!(redirect.class, DecisionClass::Tripwire);
+    assert_denied(redirect, "policy_denied");
+    assert!(frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
+fn provisioning_a_reused_agy_seat_elects_a_new_root_conversation() {
+    let (_dir, args, cwd) = fixture();
+    let identify = |id| crate::guard::agy_child_id(&args.state_dir, &args.seat, id).unwrap();
+    assert_eq!(identify("old-root"), None);
+    assert_eq!(identify("old-child").as_deref(), Some("old-child"));
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    assert_eq!(identify("new-root"), None);
+    assert_eq!(identify("new-child").as_deref(), Some("new-child"));
 }

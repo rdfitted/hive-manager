@@ -1441,23 +1441,9 @@ No wiki is configured. Skip wiki capture.
 If the debate produced durable knowledge, write it under `{{global_wiki_path}}`. If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Update the index. If this directory is a Git worktree, commit the entry locally. Do not push or create a PR.
 {{/if}}
 {{#if wiki_is_remote}}
-If the debate produced durable knowledge, capture the verdict in `{{global_wiki_path}}` with this Draft -> PR flow:
+If the debate produced durable knowledge, prepare a Markdown entry in your assigned worktree or in your task output. Follow `{{wiki_schema_path}}` when available, or use minimal frontmatter with `title`, `category`, and `last_updated`. Summarize the verdict and cite its sources.
 
-```bash
-cd "{{global_wiki_path}}"
-git checkout main && git pull --ff-only
-git checkout -b debate/{{topic_slug}}
-```
-
-If `{{wiki_schema_path}}` exists, read and follow it. Otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Write a markdown entry summarizing the debate and sources, then:
-
-```bash
-git add -A
-git commit -m "debate: {{topic_slug}} verdict"
-git push -u origin debate/{{topic_slug}}
-gh pr create --base main --title "debate: {{topic_slug}} verdict" --body "Captures debate verdict for {{topic}}"
-```
-
+Send the entry and its destination (`{{global_wiki_path}}`) through the authenticated Queen conversation. The outer agent or operator opens the wiki PR.
 {{/if}}
 
 ## Constraints
@@ -1694,24 +1680,9 @@ No wiki is configured. Skip wiki capture.
 When the findings are worth keeping, write them under `{{global_wiki_path}}`. If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Include the synthesis and a Sources section, and update the index. If this directory is a Git worktree, commit locally. Do not push or create a PR.
 {{/if}}
 {{#if wiki_is_remote}}
-When the findings are worth keeping, persist them to `{{global_wiki_path}}` via a Draft -> PR workflow.
+When the findings are worth keeping, prepare a Markdown entry in your assigned worktree or in your task output. Follow `{{wiki_schema_path}}` when available, or use minimal frontmatter with `title`, `category`, and `last_updated`. Include the synthesis and a Sources section.
 
-```bash
-cd "{{global_wiki_path}}"
-git checkout main && git pull --ff-only
-git checkout -b research/<topic-slug>
-```
-
-If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Write a markdown entry with the synthesis and a Sources section.
-
-```bash
-git add -A
-git commit -m "research: <topic> findings"
-git push -u origin research/<topic-slug>
-gh pr create --base main --title "research: <topic> findings" --body "<short description of findings>"
-```
-
-Report the resulting PR URL back in the conversation so the user can review it.
+Send the entry and its destination (`{{global_wiki_path}}`) through the authenticated Queen conversation. The outer agent or operator opens the wiki PR.
 {{/if}}
 
 ## Constraints (IMPORTANT)

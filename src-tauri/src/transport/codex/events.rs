@@ -110,7 +110,7 @@ pub(crate) fn normalize(
                 } else {
                     (
                         AgentEventKind::ToolResult,
-                        json!({"tool_id":item["id"],"result":item.get("aggregatedOutput").or_else(||item.get("result")).or_else(||item.get("changes")).cloned().unwrap_or_else(||item["status"].clone()),"is_error":item["status"]=="failed"}),
+                        json!({"tool_id":item["id"],"result":item.get("aggregatedOutput").or_else(||item.get("result")).or_else(||item.get("changes")).cloned().unwrap_or_else(||item["status"].clone()),"is_error":item["status"]=="failed","completed":true}),
                     )
                 }
             }
@@ -148,4 +148,21 @@ pub(crate) fn server_reply(request: &Value) -> Value {
         }
     };
     json!({"id":id,"result":result})
+}
+
+#[cfg(test)]
+mod completion_events_tests {
+    use super::*;
+
+    #[test]
+    fn command_delta_is_distinct_from_completed_tool_result() {
+        let delta = normalize("seat", "thread", "item/commandExecution/outputDelta",
+            &json!({"threadId":"thread","itemId":"tool","delta":"fixture chunk"}), false).unwrap();
+        let done = normalize("seat", "thread", "item/completed",
+            &json!({"threadId":"thread","item":{"type":"commandExecution","id":"tool","status":"completed"}}), false).unwrap();
+        assert_eq!(delta.kind, AgentEventKind::ToolResult);
+        assert_eq!(done.kind, AgentEventKind::ToolResult);
+        assert!(delta.payload.get("completed").is_none());
+        assert_eq!(done.payload["completed"], true);
+    }
 }

@@ -5907,7 +5907,7 @@ When reopening a target, first post `LANE_REOPENED | target=<target-id>` in the 
 
 QA is disabled for this session. Tell the operator that the milestone QA gate will not run before push.
 
-1. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
+1. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
 2. You MUST wait 10 minutes, collect PR comments plus any remaining integrity concerns, and use this `gh api` workflow:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -5938,7 +5938,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
    {wait_for_prince}
    - If the Prince verdict is `PASS`/`DONE`, continue to Step 5.
    - If the Prince verdict is `BLOCKED`, surface the stated reason and do NOT push. Fix the cause if it is yours, then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-5. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
+5. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
 6. You MUST wait 10 minutes, then collect EXTERNAL PR review comments and resolve them. The Reconciler/Resolver workers here are for PR review comments ONLY — a separate concern from the QA findings the Prince already handled. Whenever unresolved PR comments remain, spawn the Reconciler, wait for and validate its paired adjudication artifacts, then spawn Resolver workers, integrate their fixes, and return to Step 5:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -16178,7 +16178,7 @@ The backend composed and persisted the following authoritative skeleton before l
 
     fn validate_launch_cli(cli: &str) -> Result<(), String> {
         if crate::adapters::is_valid_cli(cli) {
-            Ok(())
+            crate::adapters::validate_guard_cli(cli, crate::guard::launch_mode())
         } else {
             Err(format!(
                 "Unsupported CLI '{}'. Supported CLIs: {}",
@@ -17109,6 +17109,9 @@ The backend composed and persisted the following authoritative skeleton before l
         let agent = &session.agents[index];
         let provider_id = agent.provider_session_id.clone()
             .ok_or_else(|| format!("Agent {agent_id} has no saved conversation ID"))?;
+        if agent.config.cli == "cursor" {
+            crate::adapters::validate_guard_cli(&agent.config.cli, crate::guard::launch_mode())?;
+        }
         let (command, args) = Self::build_resume_command(&agent.config, &provider_id)?;
         let (previous_instance, cwd) = {
             let manager = self.pty_manager.read();
@@ -21844,6 +21847,7 @@ mod tests {
             assert_eq!(protocol.matches("cat <<'JSON' |").count(), 2);
             assert_eq!(protocol.matches("\"agent_id\":\"session-123-queen\"").count(), 2);
             assert!(!protocol.contains("while ["));
+            assert!(protocol.contains("git push origin <branch>"));
         }
     }
 
@@ -22669,6 +22673,7 @@ mod tests {
         assert!(status_content.contains(r#""agent_id":"queen""#));
         assert!(status_content.contains(r#""mark_agent_id":"<exact-agent-id>""#));
         assert!(status_content.contains("X-Hive-Agent-Token"));
+        assert!(status_content.contains("curl -q --noproxy '*' -fsS -X POST"));
         assert!(status_content.contains(r#""status":"completed""#));
         assert!(status_content.contains("shortened ID such as `worker-N`"));
         assert!(status_content.contains("placeholder fails validation"));
@@ -25972,7 +25977,12 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
                     assert!(prompt.contains("index.md"), "{template}: {prompt}");
                 }
                 if template != "debater" {
-                    assert_eq!(prompt.contains("gh pr create"), state == crate::wiki::WikiState::Remote, "{template}: {prompt}");
+                    assert_eq!(prompt.contains("opens the wiki PR"), state == crate::wiki::WikiState::Remote, "{template}: {prompt}");
+                    assert!(!prompt.contains("git checkout main"), "{template}: {prompt}");
+                    assert!(!prompt.contains("gh pr create"), "{template}: {prompt}");
+                    if state == crate::wiki::WikiState::Remote {
+                        assert!(prompt.contains("authenticated Queen conversation"), "{template}: {prompt}");
+                    }
                     if state != crate::wiki::WikiState::Absent {
                         assert!(prompt.contains(&root.join("schema.md").to_string_lossy().replace('\\', "/")), "{template}: {prompt}");
                         assert!(prompt.contains("minimal frontmatter"), "{template}: {prompt}");
@@ -26064,6 +26074,15 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
         assert_eq!(variables["has_global_wiki"], "true");
         drop(restore);
     }
+    #[test]
+    fn managed_cursor_launch_validation_uses_guard_capability() {
+        let expected = crate::adapters::validate_guard_cli("cursor", crate::guard::launch_mode());
+        assert_eq!(SessionController::validate_launch_cli("cursor"), expected);
+        assert!(SessionController::validate_launch_cli("claude").is_ok());
+        assert!(SessionController::validate_launch_cli("unsupported-fixture").unwrap_err()
+            .starts_with("Unsupported CLI 'unsupported-fixture'"));
+    }
+
     #[test]
     fn cursor_commands_forward_argon_model_and_trust() {
         let config = AgentConfig {

@@ -120,6 +120,13 @@ impl ReviewSession {
         options.completion_epoch = self.epoch;
         options.prior_completion_unreadable = self.prior_completion_unreadable;
         options.codex_rollout_root = codex_root.map(Path::to_path_buf);
+        #[cfg(test)]
+        if options.codex_rollout_root.is_none() {
+            options.codex_rollout_root = options
+                .app_data_session_dir
+                .as_ref()
+                .map(|dir| dir.join("fixture-codex-rollouts"));
+        }
         for agent in &session.agents {
             let Some(vendor) = Vendor::parse(&agent.config.cli) else {
                 options.unsupported_seats.insert(agent.id.clone());

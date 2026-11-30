@@ -193,7 +193,7 @@ fn collect_pending(
     paths: impl Iterator<Item = io::Result<PathBuf>>,
 ) -> Result<Vec<Pending>> {
     let mut pending = Vec::new();
-    for path in paths.take(4096) {
+    for path in paths {
         let path = match path {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -218,6 +218,9 @@ fn collect_pending(
         let data: Pending = decode(file)?;
         if id == data.invocation_id && data.valid() {
             pending.push(data);
+            if pending.len() == 4096 {
+                break;
+            }
         }
     }
     pending.sort_by_key(|row| row.created_at);
@@ -227,6 +230,30 @@ fn collect_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_approvals_do_not_hide_a_later_active_request() {
+        let state = tempfile::tempdir().unwrap();
+        let completed = fixture_pending(state.path(), "fixture-session", "fixture-seat").unwrap();
+        let active = fixture_pending(state.path(), "fixture-session", "fixture-seat").unwrap();
+        fs::write(
+            record(state.path(), completed.invocation_id, "decision.json"),
+            "{}",
+        )
+        .unwrap();
+        let completed_path = record(state.path(), completed.invocation_id, "json");
+        let paths = std::iter::repeat_n(completed_path, 4096)
+            .chain(std::iter::once(record(
+                state.path(),
+                active.invocation_id,
+                "json",
+            )))
+            .map(Ok);
+
+        let pending = collect_pending(state.path(), paths).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].invocation_id, active.invocation_id);
+    }
 
     #[test]
     fn list_pending_ignores_entries_removed_after_enumeration() {

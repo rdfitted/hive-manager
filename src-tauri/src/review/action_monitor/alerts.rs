@@ -39,10 +39,22 @@ pub(super) fn record_intent<'a>(
     state_dir: &Path,
     changed: impl Iterator<Item = &'a mut StoredFinding>,
 ) -> io::Result<()> {
-    let mut serious = changed.filter(|entry| entry.finding.severity == FindingSeverity::Serious);
-    let Some(first) = serious.next() else {
+    let mut serious = None;
+    let mut warnings = None;
+    for entry in changed {
+        let batch = if entry.finding.severity == FindingSeverity::Serious {
+            &mut serious
+        } else if super::agy_coverage::is_warning(&entry.finding) {
+            &mut warnings
+        } else {
+            continue;
+        };
+        let id = batch.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        entry.alert_id = Some(id.clone());
+    }
+    if serious.is_none() && warnings.is_none() {
         return Ok(());
-    };
+    }
     // The marker makes crash recovery cheap. The complete intent is committed
     // atomically with its findings before any sink can publish it.
     OpenOptions::new()
@@ -51,10 +63,6 @@ pub(super) fn record_intent<'a>(
         .write(true)
         .open(path(state_dir, PENDING))?
         .sync_all()?;
-    let id = uuid::Uuid::new_v4().to_string();
-    for entry in std::iter::once(first).chain(serious) {
-        entry.alert_id = Some(id.clone());
-    }
     Ok(())
 }
 
@@ -150,8 +158,9 @@ fn reconcile_delivery(state_dir: &Path, notifier: &OperatorNotifier<'_>) -> io::
     Ok(events)
 }
 
-fn build_event(id: &str, serious: &[ActionMonitorFinding]) -> Event {
-    let lead = &serious[0];
+fn build_event(id: &str, findings: &[ActionMonitorFinding]) -> Event {
+    let lead = &findings[0];
+    let serious = lead.severity == FindingSeverity::Serious;
     let summary = scrub_secret_text(&lead.summary, &[]);
     Event {
         id: id.to_owned(),
@@ -164,12 +173,18 @@ fn build_event(id: &str, serious: &[ActionMonitorFinding]) -> Event {
             "surface": FINDINGS_SURFACE,
             "session": lead.session,
             "alert_id": id,
-            "serious_count": serious.len(),
-            "promotion_blocked": lead.cadence == MonitorCadence::PostRunBlocking,
-            "finding_ids": serious.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
+            "serious_count": if serious { findings.len() } else { 0 },
+            "warning_count": if serious { 0 } else { findings.len() },
+            "promotion_blocked": serious && lead.cadence == MonitorCadence::PostRunBlocking,
+            "category": lead.category,
+            "finding_ids": findings.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
             "summary": summary,
         }),
-        severity: Severity::Error,
+        severity: if serious {
+            Severity::Error
+        } else {
+            Severity::Warning
+        },
     }
 }
 
@@ -188,10 +203,14 @@ fn append_alert(
         fs::create_dir_all(parent)?;
     }
     let summary = event.payload["summary"].as_str().unwrap_or_default();
+    let (severity, count) = if event.severity == Severity::Warning {
+        ("WARNING", &event.payload["warning_count"])
+    } else {
+        ("SERIOUS", &event.payload["serious_count"])
+    };
     let line = format!(
-        "[{}] ACTION-MONITOR → OPERATOR: SERIOUS finding ({} total, promotion_blocked={}): [{}] {summary} {reference}\n",
+        "[{}] ACTION-MONITOR → OPERATOR: {severity} finding ({count} total, promotion_blocked={}): [{}] {summary} {reference}\n",
         event.timestamp.format("%Y-%m-%dT%H:%M:%SZ"),
-        event.payload["serious_count"],
         event.payload["promotion_blocked"],
         event.agent_id.as_deref().unwrap_or_default(),
     );
