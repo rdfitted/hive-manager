@@ -1458,24 +1458,42 @@ pub async fn mark_plan_ready(
     Ok(Json(output))
 }
 
-/// POST /api/sessions/{id}/complete - Mark a session as completed
+/// POST /api/sessions/{id}/complete - Mark a session as completed.
 pub async fn complete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
     validate_session_id(&id)?;
     crate::http::handlers::tripwire::guard_external_stop(&state, &id)
         .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
-    state
-        .session_controller
-        .read()
-        .mark_session_completed(&id)
-        .map_err(map_completion_error)?;
+    {
+        let controller = state.session_controller.read();
+        let live = controller.get_session(&id);
+        let live_hive = live.as_ref().is_some_and(|session| {
+            matches!(session.session_type, crate::session::SessionType::Hive { .. })
+        });
+        if !live_hive || live.as_ref().is_some_and(|session| session.state == crate::session::SessionState::Completed) {
+            if !live_hive {
+                controller.mark_session_completed(&id).map_err(map_completion_error)?;
+            }
+            return Ok(Json(serde_json::json!({
+                "message": format!("Session {} marked completed", id),
+                "completion_pending": false,
+            })).into_response());
+        }
+        controller.can_complete_session(&id).map_err(map_completion_error)?;
+    }
 
-    Ok(Json(serde_json::json!({
-        "message": format!("Session {} marked completed", id)
-    })))
+    // The durable intent is authoritative even if the response is dropped.
+    // The worker gives seat callers time to receive the finite reply.
+    crate::review::action_monitor::completion_intent::accept(&state, &id)
+        .map_err(|error| ApiError::internal(format!("Could not save completion request: {error}")))?;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({
+        "message": format!("Session {} completion accepted", id),
+        "completion_pending": true,
+    }))).into_response())
 }
 
 /// Response body for the run-journal endpoint.

@@ -3745,29 +3745,9 @@ impl SessionController {
 
         if let Some(session) = session {
             let scratch_pty_ids = self.begin_scratch_pty_cleanup(id);
-            let pty_manager = self.pty_manager.read();
-            let targets = session.agents.iter().map(|agent| (agent.id.as_str(), false))
-                .chain(scratch_pty_ids.iter().map(|pty_id| (pty_id.as_str(), true)));
-            let results: Vec<_> = targets.map(|(target, scratch)| {
-                let result = pty_manager.kill(target).map_err(|error| error.to_string()).and_then(|()| {
-                    if pty_manager.instance_id(target).is_some() || pty_manager.is_alive(target) {
-                        Err("runtime is still active".into())
-                    } else {
-                        Ok(())
-                    }
-                });
-                if scratch && result.is_ok() {
-                    self.unregister_scratch_pty(target);
-                }
-                (target, result)
-            }).collect();
-            if results.iter().any(|(_, result)| result.is_err()) {
+            if let Err(error) = self.stop_managed_session_runtimes(&session, &scratch_pty_ids) {
                 self.finish_scratch_pty_cleanup(id);
-                let detail = results.into_iter().map(|(target, result)| match result {
-                    Ok(()) => format!("{target}: stopped"),
-                    Err(error) => format!("{target}: failed to stop ({error})"),
-                }).collect::<Vec<_>>().join("; ");
-                return Err(format!("Session stop incomplete. Retry to stop the remaining seats. {detail}"));
+                return Err(error);
             }
 
             let previous_state = {
@@ -3801,9 +3781,59 @@ impl SessionController {
         }
     }
 
+    fn stop_managed_session_runtimes(
+        &self,
+        session: &Session,
+        scratch_pty_ids: &[String],
+    ) -> Result<(), String> {
+        let pty_manager = self.pty_manager.read();
+        let targets = session.agents.iter().map(|agent| (agent.id.as_str(), false))
+            .chain(scratch_pty_ids.iter().map(|pty_id| (pty_id.as_str(), true)));
+        let results: Vec<_> = targets.map(|(target, scratch)| {
+            let result = pty_manager.kill(target).map_err(|error| error.to_string()).and_then(|()| {
+                if pty_manager.instance_id(target).is_some() || pty_manager.is_alive(target) {
+                    Err("runtime is still active".into())
+                } else {
+                    Ok(())
+                }
+            });
+            if scratch && result.is_ok() {
+                self.unregister_scratch_pty(target);
+            }
+            (target, result)
+        }).collect();
+        if results.iter().any(|(_, result)| result.is_err()) {
+            let detail = results.into_iter().map(|(target, result)| match result {
+                Ok(()) => format!("{target}: stopped"),
+                Err(error) => format!("{target}: failed to stop ({error})"),
+            }).collect::<Vec<_>>().join("; ");
+            return Err(format!("Session stop incomplete. Retry to stop the remaining seats. {detail}"));
+        }
+        Ok(())
+    }
+
     pub fn mark_session_completed(&self, session_id: &str) -> Result<(), CompletionError> {
+        let lifecycle_lock = self.session_lifecycle_lock(session_id);
+        let _lifecycle_guard = lifecycle_lock.lock();
         self.can_complete_session(session_id)?;
 
+        if let Some(session) = self.get_session(session_id) {
+            if matches!(session.session_type, SessionType::Hive { .. }) {
+                let scratch = self.begin_scratch_pty_cleanup(session_id);
+                let result = self
+                    .stop_managed_session_runtimes(&session, &scratch)
+                    .map_err(CompletionError::storage)
+                    .and_then(|()| self.commit_live_session_completion(session_id));
+                self.finish_scratch_pty_cleanup(session_id);
+                return result;
+            }
+            return self.commit_live_session_completion(session_id);
+        }
+
+        self.commit_persisted_session_completion(session_id)
+    }
+
+    fn commit_live_session_completion(&self, session_id: &str) -> Result<(), CompletionError> {
         let previous_state = {
             let mut sessions = self.sessions.write();
             sessions.get_mut(session_id).map(|session| {
@@ -3835,7 +3865,10 @@ impl SessionController {
             }
             return Ok(());
         }
+        Err(CompletionError::not_found(session_id))
+    }
 
+    fn commit_persisted_session_completion(&self, session_id: &str) -> Result<(), CompletionError> {
         let storage = self
             .storage
             .as_ref()

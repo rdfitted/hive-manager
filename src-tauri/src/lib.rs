@@ -94,6 +94,7 @@ pub fn run() {
     instance::bootstrap();
     // #484 R8: latch HIVE_TOOL_GUARD once at launch, before any seat can spawn.
     guard::initialize_launch_mode();
+    review::action_monitor::initialize_launch_mode();
     // Initialize tracing
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
@@ -255,6 +256,7 @@ pub fn run() {
             app_state.set_registry(Arc::clone(&action_registry));
             app.manage(Arc::clone(&app_state));
             tauri::async_runtime::spawn(session::tripwire::watch(Arc::clone(&app_state)));
+            tauri::async_runtime::spawn(review::action_monitor::scheduler::watch(Arc::clone(&app_state)));
 
             // Desktop-only stall detection: this Tauri setup task does not run in headless HTTP
             // deployments. It emits typed agent-stalled reasons plus agent-recovered.
@@ -716,6 +718,7 @@ pub fn run() {
             // Tripwire operator commands (lane D, #484)
             http::handlers::tripwire::get_tripwire_status,
             http::handlers::tripwire::resolve_tripwire,
+            http::handlers::action_monitor::retry_action_monitor,
             http::handlers::tripwire::resolve_credential_approval,
             // PTY commands
             create_pty,
