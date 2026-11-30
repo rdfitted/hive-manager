@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::{canonical_agent_id, validate_agent_id, validate_session_id};
 use crate::http::error::ApiError;
 use crate::http::state::AppState;
-use crate::storage::ConversationMessage;
+use crate::storage::{ConversationAuthor, ConversationMessage};
 
 const MAX_MESSAGE_CONTENT_LEN: usize = 1_048_576; // 1MB - allows large pastes
 const MAX_FROM_LEN: usize = 64;
@@ -157,7 +157,7 @@ pub async fn append_conversation(
                 state
                     .pty_manager
                     .read()
-                    .authenticate_heartbeat(&session_id, token)
+                    .authenticate_conversation_sender(&session_id, token)
             })
         } else {
             None
@@ -194,7 +194,7 @@ pub async fn append_conversation(
         reject_conversation(
             &state,
             &session_id,
-            authenticated.as_ref().map(|(id, _)| id.as_str()),
+            authenticated.as_ref().map(|(id, _, _)| id.as_str()),
             &req.from,
             token,
             "credential_in_payload",
@@ -205,7 +205,7 @@ pub async fn append_conversation(
         ));
     }
     let (from, content) = fields?;
-    let authenticated_actor = if let Some((caller_id, _)) = authenticated {
+    let authenticated_actor = if let Some((caller_id, _, review)) = authenticated {
         if canonical_agent_id(&session_id, &from) != canonical_agent_id(&session_id, &caller_id) {
             reject_conversation(
                 &state,
@@ -221,7 +221,7 @@ pub async fn append_conversation(
                 "X-Hive-Agent-Token may send only as its owning agent",
             ));
         }
-        Some(canonical_agent_id(&session_id, &caller_id))
+        Some(ConversationAuthor { id: canonical_agent_id(&session_id, &caller_id), review })
     } else {
         if !state
             .pty_manager
@@ -250,7 +250,9 @@ pub async fn append_conversation(
     };
 
     // Report-only role-contract check: a violation is logged, never blocking.
-    crate::coordination::role_contract::observe_conversation(&state, &session_id, &from, &content).await;
+    crate::coordination::role_contract::observe_agent_message(
+        &state, &session_id, &from, crate::coordination::role_contract::Channel::Conversation, &content, false,
+    ).await;
 
     let message = state
         .storage

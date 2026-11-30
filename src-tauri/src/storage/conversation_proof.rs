@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
+use crate::coordination::role_contract::ReviewAuthor;
 use super::{ConversationMessage, SessionStorage, StorageError};
 
 const MAX_REVIEW_BYTES: u64 = 4096;
@@ -16,6 +17,13 @@ const MAX_REVIEW_BYTES: u64 = 4096;
 pub(crate) struct StoredConversationEntry {
     pub message: ConversationMessage,
     pub authenticated_actor: Option<String>,
+    #[serde(default)]
+    pub review_author: Option<ReviewAuthor>,
+}
+
+pub(crate) struct ConversationAuthor {
+    pub id: String,
+    pub review: Option<ReviewAuthor>,
 }
 
 impl SessionStorage {
@@ -26,7 +34,7 @@ impl SessionStorage {
         agent_id: &str,
         from: &str,
         content: &str,
-        authenticated_actor: Option<String>,
+        authenticated_actor: Option<ConversationAuthor>,
     ) -> Result<ConversationMessage, StorageError> {
         let (renderer, data) = crate::actions::render::content_payload(content);
         let message = ConversationMessage {
@@ -66,7 +74,7 @@ impl SessionStorage {
         session_id: &str,
         agent_id: &str,
         message: ConversationMessage,
-        authenticated_actor: Option<String>,
+        authenticated_actor: Option<ConversationAuthor>,
     ) -> Result<ConversationMessage, StorageError> {
         let conversations_dir = self.session_dir(session_id).join("conversations");
         fs::create_dir_all(&conversations_dir)?;
@@ -76,8 +84,8 @@ impl SessionStorage {
         let mut metadata = serde_json::json!({
             "renderer": message.renderer, "data": message.data, "body_bytes": message.content.len(),
         });
-        if let Some(actor) = authenticated_actor.as_deref() {
-            metadata["authenticated_actor"] = serde_json::Value::String(actor.to_owned());
+        if let Some(actor) = authenticated_actor.as_ref() {
+            metadata["authenticated_actor"] = serde_json::Value::String(actor.id.clone());
         }
         let metadata = format!("<!-- hive-envelope: {metadata} -->\n");
         let entry = format!(
@@ -92,10 +100,11 @@ impl SessionStorage {
                 .is_some_and(|(header, _)| header.trim() == "LANE_DEFERRAL_REVIEW")
         {
             authenticated_actor
-                .and_then(|actor| self.review_path(session_id, &actor, message.timestamp)
+                .and_then(|actor| self.review_path(session_id, &actor.id, message.timestamp)
                     .map(|path| (path, StoredConversationEntry {
                         message: message.clone(),
-                        authenticated_actor: Some(actor),
+                        authenticated_actor: Some(actor.id),
+                        review_author: actor.review,
                     })))
         } else {
             None
@@ -103,12 +112,12 @@ impl SessionStorage {
 
         tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
             let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-            file.write_all(entry.as_bytes())?;
-            if let Some((review_path, review)) = indexed_review {
-                if let Err(error) = write_review(&review_path, &review) {
-                    tracing::warn!(%error, "Could not index authenticated deferral review");
-                }
+            if let Some((review_path, review)) = &indexed_review {
+                write_review(review_path, review)?;
             }
+            // Even an incomplete transcript write must leave its proof intact:
+            // a concurrent reader may already have received a complete frame.
+            file.write_all(entry.as_bytes())?;
             Ok(())
         })
         .await
@@ -163,7 +172,7 @@ fn write_review(path: &Path, review: &StoredConversationEntry) -> Result<(), Sto
     let dir = path.parent().expect("review index path has an actor directory");
     let bytes = serde_json::to_vec(review)?;
     if bytes.len() as u64 > MAX_REVIEW_BYTES {
-        return Ok(());
+        return Err(StorageError::InvalidPath("Deferral review exceeds its index budget".into()));
     }
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;

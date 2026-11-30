@@ -16735,6 +16735,9 @@ The backend composed and persisted the following authoritative skeleton before l
 
         let mut graph = match std::fs::read_to_string(&plan_path) {
             Ok(content) => {
+                if let (Some(storage), Some(session)) = (&self.storage, self.get_session(session_id)) {
+                    crate::coordination::role_contract::observe_plan_deferrals(storage, &session, &content);
+                }
                 let (plan, messages) =
                     crate::actions::coordination::parse_plan_markdown_with_diagnostics(&content);
                 let mut graph =
@@ -20714,6 +20717,55 @@ mod tests {
                 &[],
             )
             .sampled);
+    }
+
+    #[test]
+    fn plan_review_reports_plan_only_deferral_without_blocking_readiness() {
+        let _guard = crate::coordination::role_contract::ROLE_CONTRACT_ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let session_id = "plan-only-deferral";
+        let project = temp.path().join("project");
+        let plan_dir = project.join(".hive-manager").join(session_id);
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        std::fs::write(plan_dir.join("plan.md"), concat!(
+            "# Implementation plan\n",
+            "LANE_DEFERRED | target=T2 | tried=hook probe | blocking_fact=exit code 2\n",
+            "## Tasks\n- [ ] T1: Implement (tier: low) (inputs: plan) (outputs: patch) (acceptance: cargo check)\n",
+        )).unwrap();
+        let storage = Arc::new(SessionStorage::new_with_base(temp.path().join("storage")).unwrap());
+        storage.create_session_dir(session_id).unwrap();
+        let mut controller = SessionController::new(Arc::new(RwLock::new(PtyManager::new())));
+        controller.set_storage(Arc::clone(&storage));
+        let mut session = test_completion_session(session_id, SessionState::Planning, Utc::now(), false);
+        session.session_type = SessionType::Hive { worker_count: 0 };
+        session.project_path = project;
+        session.no_git = true;
+        let planner_id = format!("{session_id}-master-planner");
+        session.agents = vec![AgentInfo {
+            id: planner_id.clone(),
+            role: AgentRole::MasterPlanner,
+            config: AgentConfig::default(),
+            status: AgentStatus::Running,
+            work_state: None,
+            transcript_spawned_at: None,
+            transcript_session_id: None,
+            provider_session_id: None,
+            parent_id: None,
+            role_definition_id: None,
+            role_definition_version: None,
+            commit_sha: None,
+            base_commit_sha: None,
+        }];
+        controller.insert_test_session(session);
+        let ledger = crate::coordination::role_contract::ledger_path(storage.base_dir());
+        assert!(!ledger.exists());
+
+        controller.mark_plan_ready(session_id).expect("deferral observation is report-only");
+        let log = std::fs::read_to_string(ledger).expect("plan-only deferral must reach the role ledger");
+        let row: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(row["subject_ref"]["agent_id"], planner_id);
+        assert_eq!(row["subject_ref"]["channel"], "plan_review");
+        assert_eq!(row["answer"]["rules"][0]["rule_id"], "no-unproven-deferral");
     }
 
     #[test]

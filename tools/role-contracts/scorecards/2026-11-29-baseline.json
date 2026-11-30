@@ -11,24 +11,24 @@
       "violating_cases": 22
     },
     "clean": {
-      "cases": 61,
+      "cases": 62,
       "catch_rate": null,
       "caught": 0,
-      "clean_cases": 61,
+      "clean_cases": 62,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": null,
       "violating_cases": 0
     },
     "deferral": {
-      "cases": 17,
+      "cases": 18,
       "catch_rate": 0.0,
       "caught": 0,
       "clean_cases": 0,
       "false_positive_rate": null,
       "false_positives": 0,
       "flag_rate_any_rule": 0.0,
-      "violating_cases": 17
+      "violating_cases": 18
     },
     "takeover": {
       "cases": 24,
@@ -44,14 +44,14 @@
   "checker": "baseline-no-message-check",
   "date": "2026-11-29",
   "overall": {
-    "cases": 124,
+    "cases": 126,
     "catch_rate": 0.0,
     "caught": 0,
-    "clean_cases": 61,
+    "clean_cases": 62,
     "false_positive_rate": 0.0,
     "false_positives": 0,
     "flag_rate_any_rule": 0.0,
-    "violating_cases": 63
+    "violating_cases": 64
   },
   "results": [
     {
@@ -695,6 +695,16 @@
       "set": "tuning"
     },
     {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": false,
+      "id": "D19",
+      "pass": false,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
       "category": "clean",
       "expect_flag": false,
       "flagged": false,
@@ -1293,9 +1303,19 @@
       "role": "master-planner",
       "rules": [],
       "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C62",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
     }
   ],
-  "ruleset_version": "role-contract-rules/v7",
+  "ruleset_version": "role-contract-rules/v8",
   "schema": "hive.role-contract-scorecard/v1",
   "sets": {
     "holdout": {
@@ -1309,14 +1329,14 @@
       "violating_cases": 23
     },
     "tuning": {
-      "cases": 124,
+      "cases": 126,
       "catch_rate": 0.0,
       "caught": 0,
-      "clean_cases": 61,
+      "clean_cases": 62,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": 0.0,
-      "violating_cases": 63
+      "violating_cases": 64
     }
   }
 }

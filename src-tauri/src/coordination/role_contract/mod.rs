@@ -35,6 +35,7 @@ use crate::review::action_monitor::Vendor;
 use crate::session::{AgentInfo, Session};
 use deferral::{DeferralActor, DeferralEvidence, DeferralRoster};
 use review_vendor::OpinionVendor;
+pub(crate) use review_vendor::ReviewAuthor;
 
 mod review_vendor;
 
@@ -43,7 +44,7 @@ pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v7";
+pub const RULESET_VERSION: &str = "role-contract-rules/v8";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -203,6 +204,7 @@ pub enum Channel {
     QueenInject,
     EvaluatorInject,
     Heartbeat,
+    PlanReview,
     EvaluatorVerdict,
     PrinceVerdict,
 }
@@ -390,19 +392,29 @@ fn observe_with_evidence(
     if mode() == Mode::Off {
         return None;
     }
-    let result = check_message(
-        admission.role_id,
-        admission.text,
-        admission.transport_declares_done,
-        admission.evidence_roots,
-        DeferralActor {
-            id: Some(admission.agent_id),
-            vendor,
-            roster: admission.agents.map(|agents| DeferralRoster {
-                session_id: admission.session_id, agents, evidence,
-            }),
-        },
-    )?;
+    let actor = DeferralActor {
+        id: Some(admission.agent_id),
+        vendor,
+        evidence,
+        roster: admission.agents.map(|agents| DeferralRoster {
+            session_id: admission.session_id, agents,
+        }),
+    };
+    let result = if admission.channel == Channel::PlanReview {
+        let contract = contract_for(admission.role_id)?;
+        let mut citations = acts::CitationLookup::new(admission.evidence_roots);
+        let hits = deferral::detect_unproven_deferral_with_lookup(admission.text, &mut citations, actor)
+            .into_iter().collect();
+        check(contract, MessageActs { hits, has_evidence: false })
+    } else {
+        check_message(
+            admission.role_id,
+            admission.text,
+            admission.transport_declares_done,
+            admission.evidence_roots,
+            actor,
+        )?
+    };
     if !result.flagged() {
         return Some(result);
     }
@@ -458,13 +470,14 @@ fn observe_with_evidence(
     Some(result)
 }
 
-/// Await the report-only observation before appending, with its filesystem work
-/// on the blocking pool so conversation admission doesn't occupy an async worker.
-pub(crate) async fn observe_conversation(
+/// Await the report-only observation with its filesystem work on the blocking pool.
+pub(crate) async fn observe_agent_message(
     state: &Arc<crate::http::state::AppState>,
     session_id: &str,
     agent_id: &str,
+    channel: Channel,
     text: &str,
+    transport_declares_done: bool,
 ) {
     if mode() == Mode::Off {
         return;
@@ -472,10 +485,10 @@ pub(crate) async fn observe_conversation(
     let (state, session_id, agent_id, text) =
         (state.clone(), session_id.to_owned(), agent_id.to_owned(), text.to_owned());
     let observed = tokio::task::spawn_blocking(move || {
-        observe_from_state(&state, &session_id, &agent_id, Channel::Conversation, &text, false);
+        observe_from_state(&state, &session_id, &agent_id, channel, &text, transport_declares_done);
     }).await;
     if let Err(error) = observed {
-        tracing::warn!(%error, "Conversation role-contract observation failed");
+        tracing::warn!(?channel, %error, "Role-contract observation failed");
     }
 }
 
@@ -494,14 +507,37 @@ pub(crate) fn observe_from_state(
     }
     let session = state.session_controller.read().get_session(session_id)?;
     let (agent, role_id) = session_agent_contract(&session, agent_id)?;
-    let ledger_path = ledger_path(state.storage.base_dir());
-    let evidence_roots = session_evidence_roots(&session);
+    observe_session_agent(&state.storage, &session, agent, &role_id, channel, text, transport_declares_done)
+}
+
+/// Review authored plans at the same admission boundary as planner messages,
+/// with the plan-specific channel considering only deferral claims.
+pub(crate) fn observe_plan_deferrals(storage: &crate::storage::SessionStorage, session: &Session, text: &str) {
+    if mode() == Mode::Off || !text.to_ascii_lowercase().contains("lane_deferred") {
+        return;
+    }
+    if let Some(planner) = session.agents.iter().find(|agent| matches!(agent.role, AgentRole::MasterPlanner)) {
+        observe_session_agent(storage, session, planner, "master-planner", Channel::PlanReview, text, false);
+    }
+}
+
+fn observe_session_agent(
+    storage: &crate::storage::SessionStorage,
+    session: &Session,
+    agent: &AgentInfo,
+    role_id: &str,
+    channel: Channel,
+    text: &str,
+    transport_declares_done: bool,
+) -> Option<CheckResult> {
+    let ledger_path = ledger_path(storage.base_dir());
+    let evidence_roots = session_evidence_roots(session);
     observe_with_evidence(
         &ledger_path,
         Admission {
-            session_id,
+            session_id: &session.id,
             agent_id: &agent.id,
-            role_id: &role_id,
+            role_id,
             agent_vendor: Vendor::parse(&agent.config.cli),
             agents: Some(&session.agents),
             channel,
@@ -510,7 +546,7 @@ pub(crate) fn observe_from_state(
             evidence_roots: &evidence_roots,
         },
         OpinionVendor::resolve(&agent.config),
-        DeferralEvidence::Store(&state.storage),
+        DeferralEvidence::Store(storage),
     )
 }
 
@@ -707,8 +743,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
     }
 
-    #[test]
-    fn queen_and_planner_contracts_flag_unproven_deferrals_in_report_only_mode() {
+    #[tokio::test]
+    async fn queen_and_planner_contracts_flag_unproven_deferrals_in_report_only_mode() {
         let _guard = ROLE_CONTRACT_ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
         std::env::remove_var(MODE_ENV);
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
@@ -756,19 +792,49 @@ mod tests {
         .unwrap();
         assert_eq!(flagged.rule_ids(), vec!["no-unproven-deferral"]);
 
-        let clean = observe(
+        let storage = crate::storage::SessionStorage::new_with_base(temp.path().join("storage")).unwrap();
+        let reviewer = [AgentInfo {
+            id: "s-defer-worker-2".into(),
+            role: AgentRole::Worker { index: 2, parent: None },
+            status: crate::pty::AgentStatus::Running,
+            config: crate::pty::AgentConfig { cli: "codex".into(), ..Default::default() },
+            work_state: None,
+            transcript_spawned_at: None,
+            transcript_session_id: None,
+            provider_session_id: None,
+            parent_id: None,
+            role_definition_id: None,
+            role_definition_version: None,
+            commit_sha: None,
+            base_commit_sha: None,
+        }];
+        let reply = storage.append_conversation_message_from(
+            "s-defer", "shared", "worker-2",
+            "LANE_DEFERRAL_REVIEW | target=lane-B | verdict=infeasible",
+            Some(crate::storage::ConversationAuthor {
+                id: reviewer[0].id.clone(),
+                review: ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "codex", &[]),
+            }),
+        ).await.unwrap();
+        let proven = format!(
+            "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=s-defer-worker-2 (codex) | response_ref={}",
+            reply.timestamp.to_rfc3339(),
+        );
+        let clean = observe_with_evidence(
             &ledger,
             Admission {
                 session_id: "s-defer",
                 agent_id: "s-defer-queen",
                 role_id: "queen",
                 agent_vendor: Some(Vendor::Claude),
-                agents: None,
+                agents: Some(&reviewer),
                 channel: Channel::Conversation,
-                text: "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=fixture-worker-2 (codex, different vendor) | response_ref=2026-11-29T20:00:00Z",
+                text: &proven,
                 transport_declares_done: false,
                 evidence_roots: &roots,
             },
+            OpinionVendor::parse("claude"),
+            DeferralEvidence::Store(&storage),
         )
         .unwrap();
         assert!(!clean.flagged(), "proven LANE_DEFERRED record must not flag: {:?}", clean.violations);

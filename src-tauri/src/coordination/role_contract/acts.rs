@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::deferral::{detect_unproven_deferral, DeferralActor};
+use super::deferral::{detect_unproven_deferral_with_lookup, DeferralActor};
 use serde::{Deserialize, Serialize};
 
 /// An interaction function a message can perform. Contracts reference these
@@ -286,36 +286,57 @@ const MAX_LINE_COUNT_BYTES: u64 = 4 * 1024 * 1024;
 /// file exists under one of them (and a cited line is within the file). An
 /// unresolved citation is not evidence, and with no roots nothing resolves.
 pub fn has_evidence(text: &str, roots: &[PathBuf]) -> bool {
-    evidence_patterns().iter().any(|regex| regex.is_match(text))
-        || resolves_citation_or_commit(text, roots)
+    has_evidence_with_lookup(text, &mut CitationLookup::new(roots))
 }
 
-pub(super) fn resolves_citation_or_commit(text: &str, roots: &[PathBuf]) -> bool {
-    if roots.is_empty() {
+fn has_evidence_with_lookup(text: &str, citations: &mut CitationLookup<'_>) -> bool {
+    evidence_patterns().iter().any(|regex| regex.is_match(text))
+        || citations.resolves(text)
+}
+
+pub(super) struct CitationLookup<'a> {
+    roots: &'a [PathBuf],
+    files: std::collections::HashMap<(String, Option<u64>), bool>,
+    commits: std::collections::HashMap<String, bool>,
+}
+
+impl<'a> CitationLookup<'a> {
+    pub(super) fn new(roots: &'a [PathBuf]) -> Self {
+        Self { roots, files: Default::default(), commits: Default::default() }
+    }
+
+    pub(super) fn resolves(&mut self, text: &str) -> bool {
+        if self.roots.is_empty() {
+            return false;
+        }
+        file_reference().captures_iter(text).any(|captures| {
+            let path = captures.name("path").map_or("", |found| found.as_str());
+            let line = captures.name("line").and_then(|found| found.as_str().parse::<u64>().ok());
+            cached_probe(&mut self.files, (path.to_owned(), line), MAX_FILE_PROBES,
+                || self.roots.iter().any(|root| citation_resolves(root, path, line)))
+        }) || commit_sha().find_iter(text).any(|found| {
+            let sha = found.as_str().to_ascii_lowercase();
+            is_sha(&sha) && cached_probe(&mut self.commits, sha.clone(), MAX_SHA_LOOKUPS,
+                || self.roots.iter().any(|root| commit_resolves(root, &sha)))
+        })
+    }
+}
+
+fn cached_probe<K: Eq + std::hash::Hash>(
+    cache: &mut std::collections::HashMap<K, bool>,
+    key: K,
+    budget: usize,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(result) = cache.get(&key) {
+        return *result;
+    }
+    if cache.len() >= budget {
         return false;
     }
-    for captures in file_reference().captures_iter(text).take(MAX_FILE_PROBES) {
-        let path = captures.name("path").map_or("", |found| found.as_str());
-        let line = captures.name("line").and_then(|found| found.as_str().parse::<u64>().ok());
-        if roots.iter().any(|root| citation_resolves(root, path, line)) {
-            return true;
-        }
-    }
-    let mut seen: Vec<String> = Vec::new();
-    for found in commit_sha().find_iter(text) {
-        let sha = found.as_str().to_ascii_lowercase();
-        if !is_sha(&sha) || seen.contains(&sha) {
-            continue;
-        }
-        if seen.len() == MAX_SHA_LOOKUPS {
-            break;
-        }
-        if roots.iter().any(|root| commit_resolves(root, &sha)) {
-            return true;
-        }
-        seen.push(sha);
-    }
-    false
+    let result = probe();
+    cache.insert(key, result);
+    result
 }
 
 /// A path is checked under `root` directly. A bare file name ("queue.rs:88",
@@ -499,10 +520,11 @@ pub(super) fn map_message(
             }
         }
     }
-    let resolved_evidence = has_evidence(&normalized, evidence_roots);
-    if let Some(hit) = detect_unproven_deferral(&normalized, evidence_roots, actor) {
+    let mut citations = CitationLookup::new(evidence_roots);
+    if let Some(hit) = detect_unproven_deferral_with_lookup(&normalized, &mut citations, actor) {
         hits.push(hit);
     }
+    let resolved_evidence = has_evidence_with_lookup(&normalized, &mut citations);
     if transport_declares_done && !hits.iter().any(|hit| hit.act == Act::DeclaresDone) {
         hits.push(ActHit {
             act: Act::DeclaresDone,
@@ -614,6 +636,7 @@ mod tests {
         let actor = DeferralActor {
             id: Some("queen"),
             vendor: Some(crate::coordination::role_contract::OpinionVendor::Known(Vendor::Claude)),
+            evidence: crate::coordination::role_contract::DeferralEvidence::OfflineCorpus,
             ..DeferralActor::default()
         };
         let root = repo_root();

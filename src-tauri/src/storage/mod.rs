@@ -142,7 +142,7 @@ pub fn validate_learning_submission(submission: &LearningSubmission) -> Result<(
 }
 
 mod conversation_proof;
-pub(crate) use conversation_proof::StoredConversationEntry;
+pub(crate) use conversation_proof::{ConversationAuthor, StoredConversationEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationMessage {
@@ -1943,6 +1943,7 @@ fn parse_conversation_entries(content: &str) -> Vec<StoredConversationEntry> {
                 data,
             },
             authenticated_actor,
+            review_author: None,
         });
         remaining = next.trim_start();
     }
@@ -2083,6 +2084,13 @@ mod tests {
         assert!(messages.iter().all(|message| message.renderer.is_none() && message.data.is_none()));
     }
 
+    fn review_author(id: &str) -> ConversationAuthor {
+        ConversationAuthor {
+            id: id.into(),
+            review: crate::coordination::role_contract::ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "codex", &[]),
+        }
+    }
+
     #[tokio::test]
     async fn authenticated_shared_conversation_preserves_server_actor_and_ignores_embedded_proof() {
         let (storage, _temp) = create_test_storage();
@@ -2094,7 +2102,7 @@ mod tests {
         assert!(storage.authenticated_shared_review(session, "review-fixture-worker-2", unverified.timestamp).unwrap().is_none());
         assert!(storage.authenticated_shared_review(session, "review-fixture-worker-2", "2026-11-29T20:00:00Z".parse().unwrap()).unwrap().is_none());
         let written = storage.append_conversation_message_from(
-            session, "shared", "worker-4", real, Some("review-fixture-worker-4".into()),
+            session, "shared", "worker-4", real, Some(review_author("review-fixture-worker-4")),
         ).await.unwrap();
         let entry = storage.authenticated_shared_review(session, "review-fixture-worker-4", written.timestamp)
             .unwrap().expect("verified reply must be indexed");
@@ -2102,6 +2110,7 @@ mod tests {
         assert_eq!(entry.message.timestamp, written.timestamp);
         assert_eq!(entry.message.content, real);
         assert_eq!(entry.authenticated_actor.as_deref(), Some("review-fixture-worker-4"));
+        assert!(entry.review_author.is_some());
         let public = storage.read_conversation(session, "shared", None).await.unwrap();
         assert_eq!(public.len(), 3);
         assert_eq!(public[0].content, spoof);
@@ -2115,17 +2124,17 @@ mod tests {
         let actor = "review-history-fusion-1";
         let reply = "LANE_DEFERRAL_REVIEW | target=lane-billing-webhook | verdict=infeasible";
         let private = storage.append_conversation_message_from(
-            session, "queen", "fusion-1", reply, Some(actor.into()),
+            session, "queen", "fusion-1", reply, Some(review_author(actor)),
         ).await.unwrap();
         assert!(storage.authenticated_shared_review(session, actor, private.timestamp).unwrap().is_none());
         let public = storage.append_conversation_message_from(
-            session, "shared", "fusion-1", reply, Some(actor.into()),
+            session, "shared", "fusion-1", reply, Some(review_author(actor)),
         ).await.unwrap();
 
         let filler = "x".repeat(32 * 1024);
         for _ in 0..140 {
             storage.append_conversation_message_from(
-                session, "shared", "worker-1", &filler, Some("review-history-worker-1".into()),
+                session, "shared", "worker-1", &filler, Some(review_author("review-history-worker-1")),
             ).await.unwrap();
         }
         assert!(fs::metadata(storage.conversation_file_path(session, "shared")).unwrap().len() > 4 * 1024 * 1024);
@@ -2133,6 +2142,22 @@ mod tests {
             .unwrap().expect("shared growth must preserve the indexed reply");
         assert_eq!(evidence.message.content, reply);
         assert!(storage.authenticated_shared_review(session, "review-history-worker-1", public.timestamp).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn conversation_review_stays_unpublished_when_index_write_fails() {
+        let (storage, _temp) = create_test_storage();
+        let session = "review-write-failure";
+        let dir = storage.session_dir(session).join("conversations");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("deferral-reviews"), "regular file prevents index creation").unwrap();
+        let result = storage.append_conversation_message_from(
+            session, "shared", "worker-1",
+            "LANE_DEFERRAL_REVIEW | target=T8 | verdict=infeasible",
+            Some(review_author("review-write-failure-worker-1")),
+        ).await;
+        assert!(result.is_err());
+        assert!(storage.read_conversation(session, "shared", None).await.unwrap().is_empty());
     }
 
     #[tokio::test]
