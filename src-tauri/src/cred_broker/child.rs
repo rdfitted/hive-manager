@@ -1,8 +1,12 @@
 use super::stream::Patterns;
 use super::{Failure, Result};
+#[cfg(unix)]
+use crate::transport::process::ProcessTree;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+#[cfg(windows)]
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 #[cfg(unix)]
@@ -125,15 +129,27 @@ pub(super) fn reserved_env(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(super) fn run(
+pub(super) struct Running {
+    child: Child,
+    tree: ProcessTree,
+}
+
+#[cfg(windows)]
+pub(super) struct Running {
+    child: windows::Child,
+    stdout: File,
+    stderr: File,
+}
+
+#[cfg(unix)]
+pub(super) fn start(
     executable: &Path,
     cwd: &Path,
     args: &[OsString],
     host: &HostEnvironment,
     env: &str,
     secret: &str,
-    patterns: Patterns,
-) -> Result<Output> {
+) -> Result<Running> {
     let mut command = std::process::Command::new(executable);
     crate::process::hide_std_console_window(&mut command);
     use std::os::unix::process::CommandExt as _;
@@ -149,7 +165,7 @@ pub(super) fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| Failure::ChildStart)?;
-    let tree = match crate::transport::process::ProcessTree::attach(&child) {
+    let tree = match ProcessTree::attach(&child) {
         Ok(tree) => tree,
         Err(_) => {
             let _ = child.kill();
@@ -157,30 +173,53 @@ pub(super) fn run(
             return Err(Failure::ChildStart);
         }
     };
-    let stdout = child.stdout.take().ok_or(Failure::ChildOutput)?;
-    let stderr = child.stderr.take().ok_or(Failure::ChildOutput)?;
-    let result = collect(stdout, stderr, patterns, |deadline| {
-        wait(&mut child, &tree, deadline)
-    });
-    if result.is_err() {
-        let _ = crate::transport::process::stop_child(&mut child, Some(&tree));
-    }
-    result
+    Ok(Running { child, tree })
 }
 
 #[cfg(windows)]
-pub(super) fn run(
+pub(super) fn start(
     executable: &Path,
     cwd: &Path,
     args: &[OsString],
     host: &HostEnvironment,
     env: &str,
     secret: &str,
-    patterns: Patterns,
-) -> Result<Output> {
+) -> Result<Running> {
     let (child, stdout, stderr) = windows::spawn(executable, cwd, args, host, env, secret)
         .map_err(|_| Failure::ChildStart)?;
-    collect(stdout, stderr, patterns, |deadline| child.wait(deadline))
+    Ok(Running {
+        child,
+        stdout,
+        stderr,
+    })
+}
+
+impl Running {
+    #[cfg(unix)]
+    pub(super) fn finish(mut self, patterns: Patterns) -> Result<Output> {
+        let result = (|| {
+            let stdout = self.child.stdout.take().ok_or(Failure::ChildOutput)?;
+            let stderr = self.child.stderr.take().ok_or(Failure::ChildOutput)?;
+            collect(stdout, stderr, patterns, |deadline| {
+                wait(&mut self.child, &self.tree, deadline)
+            })
+        })();
+        if result.is_err() {
+            let _ = crate::transport::process::stop_child(&mut self.child, Some(&self.tree));
+        }
+        result
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish(self, patterns: Patterns) -> Result<Output> {
+        let result = collect(self.stdout, self.stderr, patterns, |deadline| {
+            self.child.wait(deadline)
+        });
+        if result.is_err() {
+            self.child.stop();
+        }
+        result
+    }
 }
 
 fn collect(

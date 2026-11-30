@@ -193,15 +193,20 @@ fn command_targets(
     let mut observed = ObservedPaths::default();
     for segment in segments {
         observed.admit_segment(segment, &directories, seat, identity);
-        if segment.changes_directory() {
-            observed.unresolved |=
-                !add_possible_directories(&mut directories, segment.directory_operand(), seat);
-            continue;
-        }
+        let search = segment.search_sources();
+        observed.opaque |= matches!(search, Some(Err(())));
         for directory in &directories {
+            if let Some(Ok(files)) = &search {
+                for raw in files {
+                    let target = evaluate_target(raw, directory, seat);
+                    observed.opaque |= !target.resolved().is_some_and(Path::is_file);
+                    observed.targets.push((target, Access::Read));
+                }
+            }
             observed.check_push(super::git_push::inspect(
                 segment,
                 directory,
+                seat.worktree.as_deref(),
                 !call.git_environment_override,
             ));
             for operand in segment.paths() {
@@ -216,6 +221,10 @@ fn command_targets(
                         .push((evaluate_target(raw, directory, seat), operand.access));
                 }
             }
+        }
+        if segment.changes_directory() {
+            observed.unresolved |=
+                !add_possible_directories(&mut directories, segment.directory_operand(), seat);
         }
     }
     observed

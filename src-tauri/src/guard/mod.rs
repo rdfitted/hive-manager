@@ -90,7 +90,11 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     persist(
         &seats.join(format!("{seat}.json")),
         &serde_json::to_vec(&state)?,
-    )
+    )?;
+    match std::fs::remove_file(agy_root_file(state_dir, seat)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,11 +169,15 @@ fn seat_state(state_dir: &Path, seat: &str) -> io::Result<SeatState> {
     serde_json::from_slice(&read_bounded(&file)?).map_err(io::Error::from)
 }
 
+fn agy_root_file(state_dir: &Path, seat: &str) -> PathBuf {
+    state_dir
+        .join(SEAT_DIR)
+        .join(format!("{seat}.agy-conversation"))
+}
+
 fn agy_child_id(state_dir: &Path, seat: &str, conversation: &str) -> io::Result<Option<String>> {
     validate_id(seat)?;
-    let path = state_dir
-        .join(SEAT_DIR)
-        .join(format!("{seat}.agy-conversation"));
+    let path = agy_root_file(state_dir, seat);
     let root = match read_bounded(&path) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

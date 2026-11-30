@@ -26,7 +26,9 @@ pub(super) struct PathOperand<'a> {
 
 impl Segment {
     fn new(words: Vec<String>, piped: bool) -> Self {
-        let program_index = words.iter().position(|word| !environment_assignment(word));
+        let program_index =
+            options::without_redirection_tokens(words.iter().map(String::as_str).enumerate())
+                .find_map(|(index, word)| (!environment_assignment(word)).then_some(index));
         let program = program_index
             .map(|index| executable(&words[index]))
             .unwrap_or_default();
@@ -207,53 +209,7 @@ impl Segment {
     }
 
     pub fn paths(&self) -> impl Iterator<Item = PathOperand<'_>> {
-        let first = self.program_index().unwrap_or(0);
-        let access = self.access();
-        let file_operands = self.uses_file_operands();
-        let searches_cwd = matches!(self.program(), "rg" | "grep" | "select-string");
-        let explicit = self
-            .words
-            .iter()
-            .skip(first + 1)
-            .scan(None, move |redirection, word| {
-                if matches!(word.as_str(), ">" | ">>" | "<" | "<<") {
-                    *redirection = Some(if word.starts_with('>') {
-                        Access::Write
-                    } else {
-                        Access::Read
-                    });
-                    return Some(None);
-                }
-                let redirected = redirection.take();
-                let (flag, argument) = option_value(word);
-                if argument.is_some() && ps_parameter(flag, "value") {
-                    return Some(None);
-                }
-                let word = argument.unwrap_or(word);
-                let word = word.trim_start_matches('@');
-                let word = if self.program() == "go" && word.starts_with("./") {
-                    word.strip_suffix("/...").unwrap_or(word)
-                } else {
-                    word
-                };
-                let plain_operand =
-                    file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
-                let candidate = (redirected.is_some() || path_like(word) || plain_operand)
-                    && !word.is_empty()
-                    && !word.contains("://")
-                    && !word.starts_with("/dev/");
-                Some(candidate.then_some(PathOperand {
-                    spelling: word,
-                    access: redirected.unwrap_or(access),
-                    required: redirected.is_some() || plain_operand,
-                }))
-            })
-            .flatten();
-        explicit.chain(searches_cwd.then_some(PathOperand {
-            spelling: ".",
-            access: Access::Read,
-            required: true,
-        }))
+        options::path_operands(self)
     }
 
     pub fn ambiguous(&self) -> bool {
@@ -287,9 +243,18 @@ impl Segment {
     }
 
     pub fn directory_operand(&self) -> Option<&str> {
-        self.args()
-            .filter(|arg| !arg.starts_with('-') && !arg.eq_ignore_ascii_case("/d"))
-            .next()
+        options::without_redirections(self.args())
+            .find(|arg| !arg.starts_with('-') && !arg.eq_ignore_ascii_case("/d"))
+    }
+
+    pub fn search_sources(&self) -> Option<Result<Vec<&str>, ()>> {
+        let args = options::without_redirections(self.args());
+        let stdin = self.piped
+            || self
+                .args()
+                .zip(self.args().skip(1))
+                .any(|(op, _)| op == "<");
+        options::search_sources(self.program(), args, stdin)
     }
 
     pub fn kill_switch(&self) -> bool {
@@ -447,22 +412,25 @@ impl Segment {
     }
 
     fn access(&self) -> Access {
-        if matches!(
-            self.program(),
-            "get-content"
-                | "gc"
-                | "type"
-                | "cat"
-                | "more"
-                | "head"
-                | "tail"
-                | "rg"
-                | "grep"
-                | "select-string"
-                | "get-childitem"
-                | "ls"
-                | "dir"
-        ) {
+        if self.program() == "git"
+            && admission::git_read_only(options::without_redirections(self.args()))
+            || matches!(
+                self.program(),
+                "get-content"
+                    | "gc"
+                    | "type"
+                    | "cat"
+                    | "more"
+                    | "head"
+                    | "tail"
+                    | "rg"
+                    | "grep"
+                    | "select-string"
+                    | "get-childitem"
+                    | "ls"
+                    | "dir"
+            )
+        {
             Access::Read
         } else {
             Access::Write
@@ -475,6 +443,10 @@ impl Segment {
 
     pub(super) fn program(&self) -> &str {
         &self.program
+    }
+
+    pub(super) fn command_args(&self) -> impl Iterator<Item = &str> {
+        options::without_redirections(self.args())
     }
 
     pub(super) fn args(&self) -> impl Iterator<Item = &str> {

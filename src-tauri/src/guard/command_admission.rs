@@ -35,13 +35,21 @@ pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
         "gh" => github(args),
         "curl" => local_http || ordinary_fetch(args),
         "sed" => sed(args),
-        "rg" | "grep" => !args.iter().any(|arg| arg.starts_with("--pre")),
-        "echo" | "printf" | "pwd" | "true" | "false" | "sleep" | "test" | "[" | "dir" | "ls"
-        | "get-childitem" | "get-location" | "write-output" | "select-string" | "cat" | "type"
-        | "more" | "head" | "tail" | "get-content" | "gc" | "set-content" | "add-content"
-        | "out-file" | "sc" | "copy-item" | "move-item" | "remove-item" | "cp" | "mv" | "rm"
-        | "touch" | "mkdir" | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd"
-        | "push-location" => true,
+        "get-childitem" | "ls" | "dir" => !args.iter().any(|arg| {
+            let flag = arg.to_ascii_lowercase();
+            let flag = flag.split([':', '=']).next().unwrap_or_default();
+            flag.starts_with('-') && ("-recurse".starts_with(flag) || "-depth".starts_with(flag))
+                || matches!(*arg, "-R" | "--recursive" | "/s" | "/S")
+                || arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('R')
+        }),
+        "rg" | "grep" => true,
+        "echo" | "printf" | "pwd" | "true" | "false" | "sleep" | "test" | "[" | "get-location"
+        | "write-output" | "select-string" | "cat" | "type" | "more" | "head" | "tail"
+        | "get-content" | "gc" | "set-content" | "add-content" | "out-file" | "sc"
+        | "copy-item" | "move-item" | "remove-item" | "cp" | "mv" | "rm" | "touch" | "mkdir"
+        | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location" => {
+            true
+        }
         _ => false,
     };
     if inspected {
@@ -138,13 +146,38 @@ fn judge(mut args: &[&str]) -> bool {
     matches!(args.first(), Some(&("record" | "ask" | "outcome")))
 }
 
+fn git_verb<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let verb = args.next()?;
+    if verb == "-C" {
+        args.next()?;
+        args.next()
+    } else {
+        Some(verb)
+    }
+}
+
+pub(super) fn git_read_only<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    matches!(
+        git_verb(&mut args),
+        Some(
+            "status"
+                | "diff"
+                | "log"
+                | "show"
+                | "rev-parse"
+                | "ls-files"
+                | "ls-tree"
+                | "check-ignore"
+                | "describe"
+                | "blame"
+                | "cat-file"
+        )
+    )
+}
+
 fn git(args: &[&str]) -> Kind {
     let mut args = args.iter().copied();
-    let mut verb = args.next();
-    if verb == Some("-C") {
-        args.next();
-        verb = args.next();
-    }
+    let verb = git_verb(&mut args);
     let known = matches!(
         verb,
         Some(
@@ -178,6 +211,8 @@ fn git(args: &[&str]) -> Kind {
         || args.any(|arg| {
             [
                 "--exec",
+                "--no-index",
+                "--output",
                 "-x",
                 "--ext-diff",
                 "--textconv",

@@ -1,8 +1,10 @@
-//! Read only the local Git metadata needed to classify push destinations.
+//! Classify push destinations using GitÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢s effective configuration and current worktree.
 
 use super::command::Segment;
-use std::io;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Destination {
@@ -19,7 +21,8 @@ pub(super) fn changes_repository_environment(name: &str) -> bool {
     name.starts_with("GIT_CONFIG")
         || matches!(
             name.as_str(),
-            "GIT_DIR"
+            "PATH"
+                | "GIT_DIR"
                 | "GIT_COMMON_DIR"
                 | "GIT_WORK_TREE"
                 | "GIT_NAMESPACE"
@@ -29,17 +32,22 @@ pub(super) fn changes_repository_environment(name: &str) -> bool {
         )
 }
 
-pub(super) fn inspect(segment: &Segment, cwd: &Path, trust_repository: bool) -> Destination {
+pub(super) fn inspect(
+    segment: &Segment,
+    cwd: &Path,
+    worktree: Option<&Path>,
+    trust_repository: bool,
+) -> Destination {
     if segment.program() != "git" {
         return Destination::NotPush;
     }
     let mut cwd = cwd.to_path_buf();
     let mut aliases = Vec::new();
     let mut overrides = Vec::new();
-    let mut args = segment.args();
+    let mut args = segment.command_args();
     while let Some(arg) = args.next() {
         match arg {
-            "push" => return push(args, &cwd, &overrides, trust_repository),
+            "push" => return push(args, &cwd, worktree, &overrides, trust_repository),
             "-C" => {
                 let Some(path) = args.next() else {
                     return Unknown;
@@ -65,7 +73,7 @@ pub(super) fn inspect(segment: &Segment, cwd: &Path, trust_repository: bool) -> 
                     .iter()
                     .find(|(key, _): &&(&str, &str)| key.eq_ignore_ascii_case(verb));
                 return alias.map_or(Destination::NotPush, |(_, body)| {
-                    alias_push(body, args, &cwd, &overrides, trust_repository)
+                    alias_push(body, args, &cwd, worktree, &overrides, trust_repository)
                 });
             }
         }
@@ -92,6 +100,7 @@ fn alias_push<'a>(
     body: &'a str,
     args: impl Iterator<Item = &'a str>,
     cwd: &Path,
+    worktree: Option<&Path>,
     overrides: &[(&str, &str)],
     trust_repository: bool,
 ) -> Destination {
@@ -108,7 +117,13 @@ fn alias_push<'a>(
         .is_some_and(|verb| verb.eq_ignore_ascii_case("push"))
     {
         let operands: Vec<_> = words.chain(args).collect();
-        return push(operands.into_iter(), cwd, overrides, trust_repository);
+        return push(
+            operands.into_iter(),
+            cwd,
+            worktree,
+            overrides,
+            trust_repository,
+        );
     }
     Unknown
 }
@@ -124,6 +139,7 @@ struct Operands<'a> {
 fn push<'a>(
     args: impl Iterator<Item = &'a str>,
     cwd: &Path,
+    worktree: Option<&Path>,
     overrides: &[(&str, &str)],
     trust_repository: bool,
 ) -> Destination {
@@ -133,13 +149,7 @@ fn push<'a>(
     let literal = parsed
         .specs
         .iter()
-        .map(|spec| {
-            if parsed.delete || spec.contains(':') || spec.starts_with('+') {
-                refspec(spec)
-            } else {
-                unresolved_spelling(spec)
-            }
-        })
+        .map(|spec| refspec(spec))
         .max()
         .unwrap_or(Safe);
     let config_risk = overrides
@@ -153,20 +163,7 @@ fn push<'a>(
     if parsed.opaque || !trust_repository || !overrides.is_empty() || literal == Unknown {
         return Unknown;
     }
-    let repository = match Repository::discover(cwd) {
-        Ok(repository) => repository,
-        Err(_) => return Unknown,
-    };
-    match repository {
-        Some(repository) => repository.destination(&parsed),
-        None if parsed.specs.is_empty() || parsed.specs.iter().any(|spec| head(spec)) => Unknown,
-        None => parsed
-            .specs
-            .iter()
-            .map(|spec| refspec(spec))
-            .max()
-            .unwrap_or(Unknown),
-    }
+    Repository::query(cwd, worktree).map_or(Unknown, |repository| repository.destination(&parsed))
 }
 
 fn parse_operands<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<Operands<'a>> {
@@ -295,47 +292,30 @@ struct Repository {
 }
 
 impl Repository {
-    fn discover(cwd: &Path) -> io::Result<Option<Self>> {
-        let Some(path) = cwd
-            .ancestors()
-            .map(|path| path.join(".git"))
-            .find(|path| path.exists())
-        else {
-            return Ok(None);
+    fn query(cwd: &Path, worktree: Option<&Path>) -> Option<Self> {
+        let git = git_executable(worktree.unwrap_or(cwd))?;
+        let branch = worktree_branch(cwd)?;
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let keys = r"^(push\.default|remote\.pushdefault|remote\..*\.(push|mirror|url|pushurl|fetch|vcs|receivepack)|branch\..*\.(remote|merge|pushremote)|url\..*\.(insteadof|pushinsteadof))$";
+        let (status, config) = run_git(
+            &git,
+            cwd,
+            &["config", "--includes", "--null", "--get-regexp", keys],
+            deadline,
+        )?;
+        let config = match status {
+            0 => config.strip_suffix('\0')?,
+            1 if config.is_empty() => "",
+            _ => return None,
         };
-        let git = if path.is_dir() {
-            path
-        } else {
-            let pointer = read(&path)?;
-            let directory = pointer
-                .trim()
-                .strip_prefix("gitdir: ")
-                .ok_or_else(invalid)?;
-            path.parent().ok_or_else(invalid)?.join(directory)
-        };
-        Self::from_git_dir(&git).map(Some)
-    }
-
-    fn from_git_dir(git: &Path) -> io::Result<Self> {
-        let head = read(&git.join("HEAD")).ok();
-        let branch = head
-            .as_deref()
-            .and_then(|head| head.trim().strip_prefix("ref: refs/heads/"))
-            .map(str::to_owned);
-        let common = match read(&git.join("commondir")) {
-            Ok(dir) => git.join(dir.trim()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => git.to_path_buf(),
-            Err(error) => return Err(error),
-        };
-        let mut config = Vec::new();
-        read_config(&common.join("config"), &mut config)?;
-        if config
-            .iter()
-            .any(|(key, value)| key == "extensions.worktreeconfig" && git_true(value))
-        {
-            read_config(&git.join("config.worktree"), &mut config)?;
-        }
-        Ok(Self { branch, config })
+        let config = config
+            .split_terminator('\0')
+            .map(|entry| {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                (key.to_owned(), value.to_owned())
+            })
+            .collect();
+        Some(Self { branch, config })
     }
 
     fn last(&self, key: &str) -> Option<&str> {
@@ -350,7 +330,40 @@ impl Repository {
             .or_else(|| self.last(&format!("branch.{branch}.pushremote")))
             .or_else(|| self.last("remote.pushdefault"))
             .or_else(|| self.last(&format!("branch.{branch}.remote")))
+            .or_else(|| self.only_remote())
             .unwrap_or("origin")
+    }
+
+    fn only_remote(&self) -> Option<&str> {
+        let mut remotes = self.config.iter().filter_map(|(key, _)| {
+            let (remote, _) = key.strip_prefix("remote.")?.rsplit_once('.')?;
+            Some(remote)
+        });
+        let first = remotes.next()?;
+        remotes.all(|remote| remote == first).then_some(first)
+    }
+
+    fn unresolved_transport(&self, remote: &str) -> bool {
+        let url_key = format!("remote.{remote}.url");
+        let push_url_key = format!("remote.{remote}.pushurl");
+        let vcs_key = format!("remote.{remote}.vcs");
+        if self.last(&vcs_key).is_some()
+            || self.last(&format!("remote.{remote}.receivepack")).is_some()
+        {
+            return true;
+        }
+        let has_push_urls = self.last(&push_url_key).is_some();
+        let candidates = self.config.iter().filter_map(|(key, url)| {
+            (key == &push_url_key || !has_push_urls && key == &url_key).then_some(url.as_str())
+        });
+        std::iter::once(remote).chain(candidates).any(|url| {
+            url.contains("::")
+                || self.config.iter().any(|(key, prefix)| {
+                    key.starts_with("url.")
+                        && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+                        && url.starts_with(prefix)
+                })
+        })
     }
 
     fn destination(&self, push: &Operands<'_>) -> Destination {
@@ -362,6 +375,15 @@ impl Repository {
         {
             return Protected;
         }
+        let destination = self.branch_destination(push, branch, remote);
+        if destination != Protected && self.unresolved_transport(remote) {
+            Unknown
+        } else {
+            destination
+        }
+    }
+
+    fn branch_destination(&self, push: &Operands<'_>, branch: &str, remote: &str) -> Destination {
         if push.delete {
             return push
                 .specs
@@ -397,18 +419,30 @@ impl Repository {
         }
         match self.last("push.default").unwrap_or("simple") {
             "matching" => Protected,
-            "current" | "simple" => refspec(branch),
-            "upstream" | "tracking" => {
-                let fetch_remote = self.last(&format!("branch.{branch}.remote"));
-                let merge = self.last(&format!("branch.{branch}.merge"));
-                if fetch_remote != Some(remote) {
-                    Unknown
-                } else {
-                    merge.map_or(Unknown, refspec)
-                }
+            "current" => refspec(branch),
+            "simple" if remote != self.fetch_remote(branch) => refspec(branch),
+            "simple" => match self.upstream(branch) {
+                Some(merge) if merge == format!("refs/heads/{branch}") => refspec(branch),
+                _ => Unknown,
+            },
+            "upstream" | "tracking" if remote == self.fetch_remote(branch) => {
+                self.upstream(branch).map_or(Unknown, refspec)
             }
             _ => Unknown,
         }
+    }
+
+    fn fetch_remote(&self, branch: &str) -> &str {
+        self.last(&format!("branch.{branch}.remote"))
+            .or_else(|| self.only_remote())
+            .unwrap_or("origin")
+    }
+
+    fn upstream(&self, branch: &str) -> Option<&str> {
+        let key = format!("branch.{branch}.merge");
+        let mut merges = self.config.iter().filter(|(name, _)| name == &key);
+        let (_, first) = merges.next()?;
+        merges.next().is_none().then_some(first.as_str())
     }
 
     fn explicit_destination(&self, spec: &str, branch: &str, configured: &[&str]) -> Destination {
@@ -432,82 +466,186 @@ impl Repository {
     }
 }
 
-fn read_config(path: &Path, entries: &mut Vec<(String, String)>) -> io::Result<()> {
-    let text = match read(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+fn worktree_branch(cwd: &Path) -> Option<Option<String>> {
+    // Repository-selection overrides can make Git use a different HEAD.
+    // GIT_CONFIG applies only to git config, so it would give push a different view.
+    let selectors = [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_CONFIG",
+    ];
+    if selectors.iter().any(|key| std::env::var_os(key).is_some()) {
+        return None;
+    }
+    let marker = cwd
+        .ancestors()
+        .map(|path| path.join(".git"))
+        .find(|path| path.exists())?;
+    let git = if marker.is_dir() {
+        marker
+    } else {
+        let pointer = git_text(&marker)?;
+        marker
+            .parent()?
+            .join(pointer.trim().strip_prefix("gitdir: ")?)
     };
-    let mut section = String::new();
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+    let common = match std::fs::symlink_metadata(git.join("commondir")) {
+        Ok(_) => git.join(git_text(&git.join("commondir"))?.trim()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git.clone(),
+        Err(_) => return None,
+    };
+    if !common.join("objects").is_dir()
+        || !common.join("refs").is_dir()
+        || ["remotes", "branches"]
+            .iter()
+            .any(|dir| has_legacy_remote(&common.join(dir)))
     {
-        if let Some(header) = line.strip_prefix('[') {
-            section = section_name(header)?;
-            continue;
+        return None;
+    }
+    let head = git_text(&git.join("HEAD"))?;
+    let Some(reference) = head.trim_end().strip_prefix("ref: ") else {
+        return Some(None);
+    };
+    let branch = reference.strip_prefix("refs/heads/")?;
+    if !Path::new(branch)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+        || !direct_branch_ref(&common.join(reference))
+    {
+        return None;
+    }
+    Some(Some(branch.to_owned()))
+}
+
+fn direct_branch_ref(path: &Path) -> bool {
+    // A loose symbolic ref can redirect HEAD to a different branch. Packed or
+    // unborn branches have no loose file and can keep the branch in HEAD.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => git_text(path).is_some_and(|name| {
+            let name = name.trim_end();
+            matches!(name.len(), 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+fn has_legacy_remote(directory: &Path) -> bool {
+    match std::fs::read_dir(directory) {
+        Ok(mut files) => files.next().is_some(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn git_text(path: &Path) -> Option<String> {
+    String::from_utf8(crate::guard::read_bounded(path).ok()?).ok()
+}
+
+#[cfg(not(test))]
+const QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+// Fixture Git processes can queue behind concurrent HTTP test setup on Windows.
+#[cfg(test)]
+pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn git_executable(worktree: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let executable = if cfg!(windows) { "git.exe" } else { "git" };
+    let git = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(executable))
+        .find(|candidate| candidate.is_file())?;
+    let git = native_git_executable(git);
+    let resolved = git.canonicalize().ok()?;
+    (!super::paths::within(&git, worktree) && !super::paths::within(&resolved, worktree))
+        .then_some(git)
+}
+
+fn native_git_executable(git: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(location) = git
+        .parent()
+        .filter(|dir| dir.ends_with("cmd") || dir.ends_with("bin"))
+    {
+        if let Some(root) = location.parent() {
+            // Git for Windows places console-launcher shims in cmd/ and bin/.
+            // Use the same installation's native executable for the bounded probe.
+            for variant in ["mingw64", "mingw32"] {
+                let native = root.join(variant).join("bin/git.exe");
+                if native.is_file() {
+                    return native;
+                }
+            }
         }
-        let (key, value) = line.split_once('=').unwrap_or((line, ""));
-        let key = key.trim().to_ascii_lowercase();
-        if matches!(
-            key.as_str(),
-            "pushremote"
-                | "remote"
-                | "merge"
-                | "pushdefault"
-                | "mirror"
-                | "push"
-                | "default"
-                | "worktreeconfig"
-        ) {
-            let value = config_value(value)?;
-            entries.push((format!("{section}.{key}"), value.to_owned()));
+    }
+    git
+}
+
+fn run_git(git: &Path, cwd: &Path, args: &[&str], deadline: Instant) -> Option<(i32, String)> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut command = Command::new(git);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::process::hide_std_console_window(&mut command);
+    #[cfg(test)]
+    FIXTURE_CONFIG.with(|config| {
+        if let Some(path) = config.borrow().as_ref() {
+            command
+                .env("GIT_CONFIG_GLOBAL", path)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
         }
-    }
-    Ok(())
+    });
+    let mut child = command.spawn().ok()?;
+    let output = child.stdout.take().expect("piped Git stdout");
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = output.take(256 * 1024 + 1).read_to_end(&mut bytes);
+        let _ = sender.send(
+            result
+                .ok()
+                .filter(|size| *size <= 256 * 1024)
+                .map(|_| bytes),
+        );
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code()?,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let output = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()??;
+    Some((status, String::from_utf8(output).ok()?))
 }
 
-fn section_name(header: &str) -> io::Result<String> {
-    let content = header.split_once(']').ok_or_else(invalid)?.0.trim();
-    let (kind, name) = content
-        .split_once(char::is_whitespace)
-        .unwrap_or((content, ""));
-    let kind = kind.to_ascii_lowercase();
-    if kind.starts_with("include") || content.contains('\\') {
-        return Err(invalid());
-    }
-    if name.is_empty() {
-        return Ok(kind);
-    }
-    let name = name
-        .trim()
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .ok_or_else(invalid)?;
-    Ok(format!("{kind}.{name}"))
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_CONFIG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-fn config_value(value: &str) -> io::Result<&str> {
-    let value = value.trim();
-    if let Some(quoted) = value.strip_prefix('"') {
-        return quoted
-            .split_once('"')
-            .filter(|(value, _)| !value.contains('\\'))
-            .map(|(value, _)| value)
-            .ok_or_else(invalid);
-    }
-    let value = value.split(['#', ';']).next().unwrap_or_default().trim();
-    if value.contains('\\') {
-        return Err(invalid());
-    }
-    Ok(value)
-}
-
-fn read(path: &Path) -> io::Result<String> {
-    String::from_utf8(crate::guard::read_bounded(path)?).map_err(io::Error::other)
-}
-
-fn invalid() -> io::Error {
-    io::Error::other("unsupported Git push metadata")
+#[cfg(test)]
+pub(super) fn with_fixture_config<T>(config: &Path, check: impl FnOnce() -> T) -> T {
+    static GIT_FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _fixture = GIT_FIXTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    FIXTURE_CONFIG.set(Some(config.to_owned()));
+    let result = check();
+    FIXTURE_CONFIG.set(None);
+    result
 }

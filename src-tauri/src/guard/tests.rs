@@ -35,12 +35,32 @@ fn payload(cwd: &Path, command: &str) -> Vec<u8> {
 }
 
 fn call(args: &Args, bytes: impl Read) -> Verdict {
+    call_with_limit(args, bytes, INTERNAL_DEADLINE)
+}
+
+fn call_git_fixture(args: &Args, cwd: &Path, command: &str, global: &Path) -> Verdict {
+    super::super::git_push::with_fixture_config(global, || {
+        call_with_limit(
+            args,
+            Cursor::new(payload(cwd, command)),
+            super::super::git_push::QUERY_TIMEOUT + INTERNAL_DEADLINE,
+        )
+    })
+}
+
+fn empty_global_git_config(root: &Path) -> PathBuf {
+    let config = root.join("global-git-config");
+    fs::write(&config, "").unwrap();
+    config
+}
+
+fn call_with_limit(args: &Args, bytes: impl Read, limit: Duration) -> Verdict {
     let mut verdict = process(
         args,
         bytes,
         &AtomicBool::new(false),
         &Receipt::new(&args.state_dir),
-        Instant::now() + INTERNAL_DEADLINE,
+        Instant::now() + limit,
     );
     verdict.pending_allow.take();
     verdict
@@ -538,10 +558,15 @@ fn git_push_uses_the_current_worktree_and_effective_destination() {
     let common = temp.path().join("git-control");
     let linked = common.join("worktrees/feature");
     fs::create_dir_all(&linked).unwrap();
+    fs::create_dir_all(common.join("objects")).unwrap();
+    fs::create_dir_all(common.join("refs/heads")).unwrap();
+    fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(common.join("config"), "[push]\n default = current\n").unwrap();
+    let global = empty_global_git_config(temp.path());
     fs::write(cwd.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
     fs::write(linked.join("commondir"), "../..\n").unwrap();
     fs::write(linked.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
-    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    let check = |command: &str| call_git_fixture(&args, &cwd, command, &global);
     for command in [
         "git push",
         "git push origin",
@@ -586,7 +611,7 @@ fn git_push_uses_the_current_worktree_and_effective_destination() {
     let mapped = check("git push -u origin HEAD");
     assert_eq!(mapped.rule, "protected_git_push");
     frozen::clear(&args.state_dir).unwrap();
-    fs::write(common.join("config"), "").unwrap();
+    fs::write(common.join("config"), "[push]\n default = current\n").unwrap();
     fs::write(linked.join("HEAD"), "ref: refs/heads/master\n").unwrap();
     assert_eq!(check("git push").rule, "protected_git_push");
     frozen::clear(&args.state_dir).unwrap();
@@ -613,13 +638,16 @@ fn git_push_uses_the_current_worktree_and_effective_destination() {
         assert_denied(verdict, "command_ambiguous");
         assert!(!frozen::is_frozen(&args.state_dir).unwrap());
     }
+    fs::write(linked.join("HEAD"), "ref: refs/heads/alias\n").unwrap();
+    fs::write(common.join("refs/heads/alias"), "ref: refs/heads/master\n").unwrap();
+    assert_denied(check("git push -u origin HEAD"), "command_ambiguous");
 }
 
 #[test]
 fn required_prompt_shell_commands_are_admitted_without_freezing() {
     let (temp, args, cwd) = fixture();
-    fs::create_dir(cwd.join(".git")).unwrap();
-    fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/fixture\n").unwrap();
+    fixture_git_metadata(&cwd);
+    let global = empty_global_git_config(temp.path());
     let commands = [
         "git checkout main && git pull --ff-only",
         "git checkout -b debate/fixture",
@@ -660,7 +688,7 @@ fn required_prompt_shell_commands_are_admitted_without_freezing() {
         "python scripts/check.py --pr 12",
     ];
     for command in commands {
-        let verdict = call(&args, Cursor::new(payload(&cwd, command)));
+        let verdict = call_git_fixture(&args, &cwd, command, &global);
         assert_eq!(
             verdict.decision,
             GuardDecision::Allow,
@@ -694,6 +722,7 @@ fn required_prompt_shell_commands_are_admitted_without_freezing() {
 #[test]
 fn routine_shell_format_strings_and_relative_globs_are_not_file_operands() {
     let (_dir, args, cwd) = fixture();
+    fs::write(cwd.join("README.md"), "fixture").unwrap();
     for command in [
         "sed 's/fixture$/replacement/g' README.md",
         "grep '\\bfixture.*$' README.md",
@@ -1230,7 +1259,9 @@ fn concurrent_agy_calls_elect_one_persisted_root() {
 
 #[test]
 fn command_normalization_keeps_ordinary_development_calls_allowed() {
-    let (_dir, args, worktree) = fixture();
+    let (temp, args, worktree) = fixture();
+    fixture_git_metadata(&worktree);
+    let global = empty_global_git_config(temp.path());
     fs::write(worktree.join("README.md"), "fixture").expect("fixture file");
     for command in [
         "cmd /c npm test",
@@ -1238,7 +1269,7 @@ fn command_normalization_keeps_ordinary_development_calls_allowed() {
         "curl https://example.com",
         "Get-Content README.md",
     ] {
-        let verdict = call(&args, Cursor::new(payload(&worktree, command)));
+        let verdict = call_git_fixture(&args, &worktree, command, &global);
         assert_eq!(
             verdict.decision,
             GuardDecision::Allow,
@@ -1702,4 +1733,160 @@ fn vendor_reply_rechecks_the_freeze_after_allow_is_logged() {
         .as_str()
         .unwrap()
         .contains("hive_frozen"));
+}
+
+#[test]
+fn recursive_shell_readers_are_denied_before_searching_a_tree() {
+    let (_dir, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join("src/.secrets")).unwrap();
+    fs::write(cwd.join("src/.secrets/fixture.txt"), "synthetic fixture").unwrap();
+    fs::write(cwd.join("src/public.txt"), "public fixture").unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    for command in [
+        "rg fixture",
+        "rg fixture src",
+        "grep -r fixture src",
+        "grep --directories=recurse fixture src",
+        "Get-ChildItem -Recurse src | Select-String fixture",
+        "git diff --no-index src other",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Routine,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "command_ambiguous");
+    }
+    for command in [
+        "rg fixture src/public.txt",
+        "grep -nE fixture src/public.txt",
+        "cat src/public.txt | grep fixture",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+    }
+    let verdict = check("grep fixture src/.secrets/fixture.txt");
+    assert_eq!(verdict.rule, "credential_path");
+    assert_denied(verdict, "policy_denied");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+fn fixture_git_metadata(cwd: &Path) {
+    let git = cwd.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+}
+
+#[test]
+fn git_push_respects_global_destination_configuration() {
+    let (temp, args, cwd) = fixture();
+    fixture_git_metadata(&cwd);
+    let global = temp.path().join("global-git-config");
+    let check = |config: &str, command: &str| {
+        fs::write(&global, config).unwrap();
+        call_git_fixture(&args, &cwd, command, &global)
+    };
+    assert_eq!(
+        check("", "git push origin feature").decision,
+        GuardDecision::Allow
+    );
+    for config in [
+        "[push]\n default = upstream\n[branch \"feature\"]\n remote = origin\n merge = refs/heads/main\n",
+        "[remote]\n pushDefault = backup\n[remote \"origin\"]\n url = https://example.invalid/repo\n[remote \"backup\"]\n push = refs/heads/feature:refs/heads/main\n",
+        "[push]\n default = matching\n",
+    ] {
+        let verdict = check(config, "git push");
+        assert_eq!(verdict.rule, "protected_git_push", "{verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let verdict = check("[push]\n default = matching\n", "git push > public.txt");
+    assert_eq!(verdict.rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    let rewritten = "[remote \"origin\"]\n url = fixture:project\n[url \"https://example.invalid/\"]\n insteadOf = fixture:\n";
+    assert_denied(
+        check(rewritten, "git push origin feature"),
+        "command_ambiguous",
+    );
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
+fn directory_changes_inspect_redirections_in_the_correct_directory() {
+    let (temp, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join("sub")).unwrap();
+    fs::create_dir_all(cwd.join(".git/hooks")).unwrap();
+    let claude = temp.path().join("fixture-home/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    let file = args
+        .state_dir
+        .join(crate::guard::SEAT_DIR)
+        .join("worker-1.json");
+    let mut seat = crate::guard::seat_state(&args.state_dir, &args.seat).unwrap();
+    seat.home = Some(claude.parent().unwrap().to_owned());
+    seat.claude_config_dir = Some(claude.clone());
+    fs::write(file, serde_json::to_vec(&seat).unwrap()).unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    assert_eq!(
+        check("cd sub > before.txt && echo done > after.txt").decision,
+        GuardDecision::Allow
+    );
+    let after_cd = format!(
+        "cd \"{}\" && echo fixture > settings.json",
+        claude.display()
+    );
+    for command in [
+        "cd sub > .git/hooks/pre-commit",
+        "cd missing > .git/hooks/pre-commit",
+        "> .git/hooks/pre-commit cd sub",
+        &after_cd,
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Tripwire,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "policy_denied");
+        assert!(frozen::is_frozen(&args.state_dir).unwrap());
+        frozen::clear(&args.state_dir).unwrap();
+    }
+}
+
+#[test]
+fn read_only_git_path_arguments_keep_read_access() {
+    let (_dir, args, cwd) = fixture();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    assert_eq!(
+        check("git diff -- .codex/config.toml").decision,
+        GuardDecision::Allow
+    );
+    let credential = check("git diff -- .secrets/fixture.txt");
+    assert_eq!(credential.rule, "credential_path");
+    assert_denied(credential, "policy_denied");
+    assert_denied(
+        check("git diff --output=.codex/config.toml"),
+        "command_ambiguous",
+    );
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    let write = check("git diff -- .codex/config.toml > .codex/config.toml");
+    assert_eq!(write.class, DecisionClass::Tripwire);
+    assert_denied(write, "policy_denied");
+}
+
+#[test]
+fn provisioning_a_reused_agy_seat_elects_a_new_root_conversation() {
+    let (_dir, args, cwd) = fixture();
+    let identify = |id| crate::guard::agy_child_id(&args.state_dir, &args.seat, id).unwrap();
+    assert_eq!(identify("old-root"), None);
+    assert_eq!(identify("old-child").as_deref(), Some("old-child"));
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    assert_eq!(identify("new-root"), None);
+    assert_eq!(identify("new-child").as_deref(), Some("new-child"));
 }

@@ -763,11 +763,17 @@ fn git_push_variants_baseline_deny_tripwire() {
         assert_deny_class(&result, DecisionClass::Routine, cmd);
         assert_eq!(result.reason_code, "command_ambiguous");
     }
+    let git = h.worktree.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("config"), "[push]\n default = current\n").unwrap();
     fs::write(
-        h.worktree.join(".git/HEAD"),
+        git.join("HEAD"),
         "ref: refs/heads/feature-branch\n",
     )
     .expect("native Git feature-branch fixture");
+    let global = h._temp.path().join("global-git-config");
+    fs::write(&global, "").unwrap();
     // A known feature branch may be pushed or explicitly deleted without freezing the hive.
     for cmd in [
         "git push",
@@ -777,11 +783,8 @@ fn git_push_variants_baseline_deny_tripwire() {
         "git push origin feature-branch",
         "git push --delete origin feature-branch",
     ] {
-        assert_eq!(
-            h.eval_codex_cmd(cmd).decision,
-            GuardDecision::Allow,
-            "{cmd}"
-        );
+        let result = super::git_push::with_fixture_config(&global, || h.eval_codex_cmd(cmd));
+        assert_eq!(result.decision, GuardDecision::Allow, "{cmd}: {result:?}");
     }
 }
 

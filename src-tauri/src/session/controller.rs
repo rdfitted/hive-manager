@@ -16043,7 +16043,7 @@ The backend composed and persisted the following authoritative skeleton before l
 
     fn validate_launch_cli(cli: &str) -> Result<(), String> {
         if crate::adapters::is_valid_cli(cli) {
-            Ok(())
+            crate::adapters::validate_guard_cli(cli, crate::guard::launch_mode())
         } else {
             Err(format!(
                 "Unsupported CLI '{}'. Supported CLIs: {}",
@@ -16970,6 +16970,9 @@ The backend composed and persisted the following authoritative skeleton before l
         let agent = &session.agents[index];
         let provider_id = agent.provider_session_id.clone()
             .ok_or_else(|| format!("Agent {agent_id} has no saved conversation ID"))?;
+        if agent.config.cli == "cursor" {
+            crate::adapters::validate_guard_cli(&agent.config.cli, crate::guard::launch_mode())?;
+        }
         let (command, args) = Self::build_resume_command(&agent.config, &provider_id)?;
         let (previous_instance, cwd) = {
             let manager = self.pty_manager.read();
@@ -25858,6 +25861,15 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         assert_eq!(variables["has_global_wiki"], "true");
         drop(restore);
     }
+    #[test]
+    fn managed_cursor_launch_validation_uses_guard_capability() {
+        let expected = crate::adapters::validate_guard_cli("cursor", crate::guard::launch_mode());
+        assert_eq!(SessionController::validate_launch_cli("cursor"), expected);
+        assert!(SessionController::validate_launch_cli("claude").is_ok());
+        assert!(SessionController::validate_launch_cli("unsupported-fixture").unwrap_err()
+            .starts_with("Unsupported CLI 'unsupported-fixture'"));
+    }
+
     #[test]
     fn cursor_commands_forward_argon_model_and_trust() {
         let config = AgentConfig {

@@ -86,13 +86,17 @@ pub(super) fn append_until(
 }
 
 #[derive(Debug)]
-pub(super) struct AdmissionLock {
+pub(crate) struct AdmissionLock {
     state_dir: PathBuf,
     directory: PathBuf,
     _lock: File,
 }
 
 impl AdmissionLock {
+    pub(crate) fn acquire_for_spawn(state_dir: &Path) -> io::Result<Self> {
+        Self::acquire(state_dir, Instant::now() + LOCK_WAIT)
+    }
+
     pub fn acquire(state_dir: &Path, deadline: Instant) -> io::Result<Self> {
         let directory = state_dir.join(JUDGMENTS);
         fs::create_dir_all(&directory)?;
