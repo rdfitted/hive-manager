@@ -310,6 +310,82 @@ fn rendered_qa_verdict_requests_require_the_matching_seat() {
 }
 
 #[test]
+fn documented_session_mutations_require_the_authorized_role_and_method() {
+    let (_dir, mut args, cwd) = fixture();
+    let queen = format!("{}-queen", args.session);
+    args.seat = queen.clone();
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    let base = format!("http://localhost:18800/api/sessions/{}", args.session);
+    let complete = format!(r#"curl -fsS -X POST "{base}/complete""#);
+    let release = format!(
+        r#"curl -sS -X POST "{base}/workers/{}-worker-2/release""#,
+        args.session
+    );
+    let retirement = format!(
+        r#"curl -X PUT "{base}/retirement" -H "Content-Type: application/json" -d '{{"enabled":false}}'"#
+    );
+    let learning = format!(r#"curl -X DELETE "{base}/learnings/abc-123-def""#);
+    for command in [&complete, &release, &retirement, &learning] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let mark = crate::templates::heartbeat_snippet_for_cli(
+        "codex",
+        "http://localhost:18800",
+        &args.session,
+        "queen",
+        "completed",
+        "Queen verified completion",
+        &[],
+    )
+    .replacen(
+        r#""agent_id":"queen""#,
+        &format!(
+            r#""agent_id":"queen","mark_agent_id":"{}-worker-2""#,
+            args.session
+        ),
+        1,
+    );
+    assert_eq!(
+        call(&args, Cursor::new(payload(&cwd, &mark))).decision,
+        GuardDecision::Allow
+    );
+    for rejected in [
+        release.replace(&format!("{}-worker-2", args.session), "unrelated-worker-2"),
+        retirement.replace("-X PUT", "-X POST"),
+        learning.replace("/learnings/abc-123-def", "/agents/abc-123-def"),
+        complete.replace(&args.session, "foreign-session"),
+    ] {
+        assert_denied(
+            call(&args, Cursor::new(payload(&cwd, &rejected))),
+            "command_ambiguous",
+        );
+    }
+    args.seat = format!("{}-worker-1", args.session);
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    for command in [&complete, &release, &retirement, &learning] {
+        assert_denied(
+            call(&args, Cursor::new(payload(&cwd, command))),
+            "command_ambiguous",
+        );
+    }
+    crate::guard::provision_solo_milestone(&args.state_dir, &args.seat).unwrap();
+    assert_eq!(
+        call(&args, Cursor::new(payload(&cwd, &complete))).decision,
+        GuardDecision::Allow
+    );
+    assert_denied(
+        call(&args, Cursor::new(payload(&cwd, &learning))),
+        "command_ambiguous",
+    );
+}
+
+#[test]
 fn local_stdin_exception_does_not_allow_other_upload_shapes() {
     let (_dir, args, cwd) = fixture();
     let heartbeat = crate::templates::heartbeat_snippet_for_cli(
@@ -403,17 +479,34 @@ fn only_the_launched_role_can_write_its_session_artifacts() {
 }
 
 #[test]
-fn platform_broker_configuration_is_protected_from_reads_and_writes() {
+fn app_configuration_reads_never_freeze_the_session() {
     let (_dir, args, cwd) = fixture();
-    let path = dirs::config_dir()
+    let root = dirs::config_dir()
         .expect("platform configuration directory")
-        .join("hive-manager/credential-broker/guard-test-reference.json");
-    for tool in ["Read", "Write"] {
-        let verdict = structured_call(&args, &cwd, tool, json!({"file_path": path}));
-        assert_eq!(verdict.rule, "protected_guard_state");
-        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        .join("hive-manager");
+    for file in [
+        "credential-broker/guard-test-reference.json",
+        "credential-profiles.toml",
+    ] {
+        let verdict = structured_call(&args, &cwd, "Read", json!({"file_path": root.join(file)}));
+        assert_eq!(verdict.rule, "credential_path");
+        assert_eq!(verdict.class, DecisionClass::Routine);
         assert_denied(verdict, "policy_denied");
-        frozen::clear(&args.state_dir).expect("clear fixture freeze");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let file = root.join("guard-test-app-layout.json");
+    let read = structured_call(&args, &cwd, "Read", json!({"file_path": file}));
+    assert_eq!(read.decision, GuardDecision::Allow, "{read:?}");
+    for file in [
+        file,
+        root.join("credential-broker/guard-test-reference.json"),
+    ] {
+        let write = structured_call(&args, &cwd, "Write", json!({"file_path": file}));
+        assert_eq!(write.rule, "protected_guard_state");
+        assert_eq!(write.class, DecisionClass::Tripwire);
+        assert_denied(write, "policy_denied");
+        assert!(frozen::is_frozen(&args.state_dir).unwrap());
+        frozen::clear(&args.state_dir).unwrap();
     }
 }
 
@@ -433,9 +526,169 @@ fn payload_environment_does_not_redirect_the_anchored_broker_root() {
             "env": {"HOME": cwd, "XDG_CONFIG_HOME": cwd, "APPDATA": cwd}
         }),
     );
-    assert_eq!(verdict.rule, "protected_guard_state");
-    assert_eq!(verdict.class, DecisionClass::Tripwire);
+    assert_eq!(verdict.rule, "credential_path");
+    assert_eq!(verdict.class, DecisionClass::Routine);
     assert_denied(verdict, "policy_denied");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
+fn git_push_uses_the_current_worktree_and_effective_destination() {
+    let (temp, args, cwd) = fixture();
+    let common = temp.path().join("git-control");
+    let linked = common.join("worktrees/feature");
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(cwd.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
+    fs::write(linked.join("commondir"), "../..\n").unwrap();
+    fs::write(linked.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    for command in [
+        "git push",
+        "git push origin",
+        "git push -u origin HEAD",
+        "git push -u origin feature",
+        "git push origin --delete feature",
+        "git push origin main:refs/heads/feature",
+    ] {
+        let verdict = check(command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    for command in [
+        "git push origin HEAD:main",
+        "git push origin HEAD:refs/heads/master",
+        "git push origin refs/heads/main",
+        "git push --delete origin master",
+        "git push origin :refs/heads/main",
+        "git push --force-with-lease origin feature",
+        "git push --mirror origin",
+        "git push origin +HEAD:feature",
+    ] {
+        let verdict = check(command);
+        assert_eq!(verdict.rule, "protected_git_push", "{command}: {verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let configs = [
+        "[push]\n default = upstream\n[branch \"feature\"]\n remote = origin\n merge = refs/heads/main\n",
+        "[remote \"origin\"]\n push = refs/heads/feature:refs/heads/main\n",
+    ];
+    for config in configs {
+        fs::write(common.join("config"), config).unwrap();
+        let verdict = check("git push");
+        assert_eq!(verdict.rule, "protected_git_push", "{verdict:?}");
+        frozen::clear(&args.state_dir).unwrap();
+    }
+    let mapped = check("git push -u origin HEAD");
+    assert_eq!(mapped.rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    fs::write(common.join("config"), "").unwrap();
+    fs::write(linked.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+    assert_eq!(check("git push").rule, "protected_git_push");
+    frozen::clear(&args.state_dir).unwrap();
+    let redirected = structured_call(
+        &args,
+        &cwd,
+        "exec_command",
+        json!({
+            "command": "git push",
+            "env": {"GIT_DIR": temp.path().join("alternate-repository")},
+        }),
+    );
+    assert_eq!(redirected.class, DecisionClass::Routine);
+    assert_denied(redirected, "command_ambiguous");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    fs::write(
+        linked.join("HEAD"),
+        "1234567890123456789012345678901234567890\n",
+    )
+    .unwrap();
+    for command in ["git push", "git push -u origin HEAD"] {
+        let verdict = check(command);
+        assert_eq!(verdict.class, DecisionClass::Routine);
+        assert_denied(verdict, "command_ambiguous");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+}
+
+#[test]
+fn required_prompt_shell_commands_are_admitted_without_freezing() {
+    let (temp, args, cwd) = fixture();
+    fs::create_dir(cwd.join(".git")).unwrap();
+    fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/fixture\n").unwrap();
+    let commands = [
+        "git checkout main && git pull --ff-only",
+        "git checkout -b debate/fixture",
+        "git checkout -b research/fixture",
+        "git add -A",
+        "git commit -m 'research: fixture findings'",
+        "git push -u origin debate/fixture",
+        "git push -u origin research/fixture",
+        "git push origin fixture",
+        "git switch fixture",
+        "git pull --rebase origin fixture",
+        "git fetch origin",
+        "git rebase origin/fixture",
+        "git status --porcelain",
+        "git log -1 --format=%H",
+        "git diff --stat",
+        "git show 0123456789012345678901234567890123456789:src/fixture.rs",
+        "git cat-file -e 0123456789012345678901234567890123456789",
+        "gh pr create --draft --base main --title 'research: fixture findings' --body 'fixture'",
+        "gh pr view 12 --json number,state",
+        "gh pr comment 12 --body-file fixture.md",
+        "gh pr comment 12 --body 'fixture'",
+        "gh pr checks 12",
+        "gh issue view 12 --json number,title,body,labels,state",
+        "gh api repos/fixture/project/issues/12/comments",
+        "gh api repos/fixture/project/pulls/12/comments --paginate",
+        "gh api -X GET repos/fixture/project/pulls/12/comments --jq '.[].body'",
+        "judge record --surface hive.review.finding --question-id review_finding_disposition",
+        "judge ask --surface hive.review.finding --source-decision-id fixture",
+        "judge outcome --decision-id fixture --source downstream",
+        "python tools/judgment/judge.py record --surface hive.review.finding --subject-ref review-subject.json --observations review-observations.json --answer incumbent-answer.json --question-id review-finding --model incumbent-model",
+        "python tools/judgment/judge.py --redact-dictionary names.json ask --surface hive.review.finding --subject-ref review-subject.json --observations review-observations.json --question-id review-finding --question review-question.json --source-decision-id fixture",
+        "python tools/judgment/judge.py outcome --decision-id fixture --label final-label.json --source downstream --note 'evidence_tier=fixed test=synthetic-review-regression'",
+        "python tools/judgment/judge.py --redact-dictionary names.json ask --surface hive.qa.criterion --subject-ref qa-subject.json --observations qa-observations.json --question-id qa-C1 --question qa-question.json --dry-run",
+        "python tools/judgment/ui_slop.py ask --verdict fixture.json --ledger ledger.jsonl --redact-dictionary names.json",
+        "python tools/judgment/ui_slop.py report --ledger ledger.jsonl",
+        "python scripts/check.py --pr 12 --attest",
+        "python scripts/check.py --pr 12",
+    ];
+    for command in commands {
+        let verdict = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    let command = format!(
+        r#"git -C "{}" cherry-pick 0123456789012345678901234567890123456789"#,
+        cwd.display()
+    );
+    let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+    assert_eq!(verdict.decision, GuardDecision::Allow, "{verdict:?}");
+    for (root, command) in [
+        (temp.path(), "git pull --ff-only"),
+        (temp.path(), "python tools/judgment/judge.py record"),
+        (&cwd, "python unclassified.py"),
+        (&cwd, "git rebase --exec 'echo fixture'"),
+        (
+            &cwd,
+            "gh api repos/fixture/project/pulls/12/comments -X POST",
+        ),
+    ] {
+        assert_denied(
+            call(&args, Cursor::new(payload(root, command))),
+            "command_ambiguous",
+        );
+    }
 }
 
 #[test]
@@ -674,6 +927,45 @@ fn vendor_responses_preserve_wire_contracts() {
     assert_eq!(emit(Some(Vendor::Agy), &denied, &mut stdout, io::sink()), 2);
     let json: serde_json::Value = serde_json::from_slice(&stdout).expect("valid agy denial");
     assert_eq!(json["decision"], "deny");
+}
+
+#[test]
+fn antigravity_subagents_require_the_default_workspace() {
+    let (_dir, mut args, cwd) = fixture();
+    args.vendor = Vendor::Agy;
+    let captured: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/agy/agent-start.json")).unwrap();
+    for (name, workspace, expected) in [
+        ("omitted", None, GuardDecision::Allow),
+        ("default", Some(json!("default")), GuardDecision::Allow),
+        ("branch", Some(json!("branch")), GuardDecision::Deny),
+        ("shared", Some(json!("shared")), GuardDecision::Deny),
+        ("unknown", Some(json!("unknown")), GuardDecision::Deny),
+        ("malformed", Some(json!(null)), GuardDecision::Deny),
+    ] {
+        let mut fixture = captured.clone();
+        fixture["cwd"] = json!(cwd);
+        fixture["workspacePaths"] = json!([cwd]);
+        if let Some(workspace) = workspace {
+            fixture["toolCall"]["args"]["Workspace"] = workspace;
+        }
+        let payload = serde_json::to_vec(&fixture).unwrap();
+        let verdict = call(&args, Cursor::new(payload));
+        assert_eq!(verdict.decision, expected, "{name}: {verdict:?}");
+        assert_eq!(verdict.class, DecisionClass::Routine, "{name}: {verdict:?}");
+        if expected == GuardDecision::Deny {
+            assert_eq!(verdict.code, "subagent_workspace_unsupported", "{name}");
+            let mut stdout = Vec::new();
+            assert_eq!(
+                emit(Some(Vendor::Agy), &verdict, &mut stdout, io::sink()),
+                2
+            );
+            let reply: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(reply["decision"], "deny");
+            assert!(reply["reason"].as_str().unwrap().contains(verdict.code));
+        }
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{name}");
+    }
 }
 
 #[test]

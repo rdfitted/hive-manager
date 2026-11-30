@@ -56,19 +56,50 @@ impl SeatContext<'_> {
         while let Some("-s" | "-S" | "-sS" | "-f" | "-fsS") = args.peek().copied() {
             args.next();
         }
-        if args.next() != Some("-X") || args.next() != Some("POST") {
+        if args.next() != Some("-X") {
             return false;
         }
+        let Some(method) = args.next() else {
+            return false;
+        };
         let Some(url) = args.next().and_then(quoted_string) else {
             return false;
         };
         let Some(route) = local_session_route(url, self.session) else {
             return false;
         };
-        if !self.may_post(route) {
+        if !self.may_request(method, route) {
             return false;
         }
         inline_json_options(args)
+    }
+
+    fn may_request(&self, method: &str, route: &str) -> bool {
+        match (method, route) {
+            ("POST", "complete") => self.may_write_milestone(),
+            ("PUT", "retirement") => self.role() == Some("queen"),
+            ("POST", route) if route.ends_with("/release") => {
+                self.role() == Some("queen")
+                    && route
+                        .strip_prefix("workers/")
+                        .and_then(|route| route.strip_suffix("/release"))
+                        .is_some_and(|id| {
+                            super::validate_id(id).is_ok()
+                                && id
+                                    .strip_prefix(self.session)
+                                    .and_then(|suffix| suffix.strip_prefix('-'))
+                                    .is_some_and(|suffix| !suffix.is_empty())
+                        })
+            }
+            ("DELETE", route) => {
+                self.role() == Some("queen")
+                    && route
+                        .strip_prefix("learnings/")
+                        .is_some_and(|id| super::validate_id(id).is_ok())
+            }
+            ("POST", _) => self.may_post(route),
+            _ => false,
+        }
     }
 
     fn may_post(&self, route: &str) -> bool {

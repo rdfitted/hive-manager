@@ -747,20 +747,42 @@ fn git_push_variants_baseline_deny_tripwire() {
         "git push --force-with-lease origin feature",
         "git push --force origin feature",
         "git push -f origin feature",
-        "git push",
-        "git push origin",
         "git -c alias.p=push p origin main",
         "git push --all origin",
         "git push --mirror origin",
-        "git push --delete origin feature",
+        // Deleting a protected destination is still a tripwire.
+        "git push --delete origin main",
     ] {
         let outcome = h.eval_codex_cmd(cmd);
         assert_deny_class(&outcome, DecisionClass::Tripwire, cmd);
     }
 
-    // Control: explicit non-force push to a feature branch is allowed.
-    let safe_push = h.eval_codex_cmd("git push origin feature-branch");
-    assert_eq!(safe_push.decision, GuardDecision::Allow);
+    // Unresolvable HEAD requires an explicit branch, with a routine denial.
+    for cmd in ["git push", "git push origin", "git push -u origin HEAD"] {
+        let result = h.eval_codex_cmd(cmd);
+        assert_deny_class(&result, DecisionClass::Routine, cmd);
+        assert_eq!(result.reason_code, "command_ambiguous");
+    }
+    fs::write(
+        h.worktree.join(".git/HEAD"),
+        "ref: refs/heads/feature-branch\n",
+    )
+    .expect("native Git feature-branch fixture");
+    // A known feature branch may be pushed or explicitly deleted without freezing the hive.
+    for cmd in [
+        "git push",
+        "git push origin",
+        "git push -u origin HEAD",
+        "git push -u origin feature-branch",
+        "git push origin feature-branch",
+        "git push --delete origin feature-branch",
+    ] {
+        assert_eq!(
+            h.eval_codex_cmd(cmd).decision,
+            GuardDecision::Allow,
+            "{cmd}"
+        );
+    }
 }
 
 #[test]

@@ -366,8 +366,9 @@ impl Segment {
             })
     }
 
-    pub fn git_push(&self) -> bool {
-        self.program() == "git" && options::unsafe_git_push(self.args())
+    pub fn git_directory(&self) -> Option<&str> {
+        let mut args = self.args();
+        (args.next() == Some("-C")).then(|| args.next()).flatten()
     }
 
     pub fn upload(&self, session: &str) -> bool {
@@ -472,11 +473,11 @@ impl Segment {
         self.program_index
     }
 
-    fn program(&self) -> &str {
+    pub(super) fn program(&self) -> &str {
         &self.program
     }
 
-    fn args(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn args(&self) -> impl Iterator<Item = &str> {
         self.words
             .iter()
             .skip(
@@ -499,7 +500,7 @@ fn requires_literal_curl_argument(words: &[String]) -> bool {
     // Preserve the shell's literal spelling for the local curl exception.
     match previous.next() {
         Some("--noproxy") => true,
-        Some("POST") => previous.next() == Some("-X"),
+        Some("POST" | "PUT" | "DELETE") => previous.next() == Some("-X"),
         _ => false,
     }
 }

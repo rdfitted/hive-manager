@@ -59,6 +59,9 @@ impl Verdict {
             }
             "path_unresolved" => "Hive guard could not resolve a tool target.",
             "command_ambiguous" => "Hive guard could not classify the shell operation.",
+            "subagent_workspace_unsupported" => {
+                "Antigravity native subagents must use the default workspace."
+            }
             _ => "Hive guard could not validate the tool call.",
         };
         Self {
