@@ -237,6 +237,7 @@ pub async fn send_agent_input(
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
     let receipt = injection_result.map_err(|error| match error {
+        InjectionError::HiveFrozen => super::inject::frozen_injection_error(),
         InjectionError::SessionNotFound(id) => {
             ApiError::not_found(format!("Session {} not found", id))
         }

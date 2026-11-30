@@ -605,6 +605,8 @@ mod tests {
 
     #[test]
     fn guard_agy_keeps_one_overlay_and_checks_hook_file_on_restart() {
+        use sha2::{Digest, Sha256};
+
         let temp = tempfile::tempdir().unwrap();
         let spec = guard_spec(temp.path(), &|_| None);
         let (project, cwd) = crate::cli::folder_trust::managed_worktree_fixture(
@@ -622,10 +624,16 @@ mod tests {
         assert_eq!(settings["verbosity"], "normal");
         assert_eq!(settings["trustedWorkspaces"], serde_json::json!([attached[3], cwd]));
         let hook_path = Path::new(&attached[3]).join(".agents").join("hooks.json");
+        let ownership_path = hook_path.with_file_name("hooks.sha256");
         let metadata = hook_path.metadata().unwrap();
         assert!(metadata.permissions().readonly());
-        let original: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&hook_path).unwrap()).unwrap();
+        let original_bytes = std::fs::read(&hook_path).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
         assert_eq!(original["hive-tool-guard"]["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            std::fs::read_to_string(&ownership_path).unwrap(),
+            format!("{:x}", Sha256::digest(&original_bytes))
+        );
         let (_, without_caller_settings) = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap();
         assert_eq!(without_caller_settings, attached);
         let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&attached[1]).unwrap()).unwrap();
@@ -633,15 +641,49 @@ mod tests {
         assert!(written.get("verbosity").is_none());
         let mut changed_hook = fixture_hook();
         changed_hook.executable = "different tool";
-        assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
+        let (restarted_args, restarted_attachment) =
+            antigravity::guard_args(&caller, &spec, &changed_hook).unwrap();
+        assert_eq!(restarted_args, args);
+        assert_eq!(restarted_attachment, attached);
+        let mut expected = original;
+        let command = &mut expected["hive-tool-guard"]["PreToolUse"][0]["hooks"][0]["command"];
+        *command = serde_json::json!(command
+            .as_str()
+            .unwrap()
+            .replace(fixture_hook().executable, changed_hook.executable));
+        let rotated = std::fs::read(&hook_path).unwrap();
+        assert_ne!(rotated, original_bytes);
+        assert_eq!(rotated, serde_json::to_vec(&expected).unwrap());
+        assert!(hook_path.metadata().unwrap().permissions().readonly());
+        let rotated_digest = format!("{:x}", Sha256::digest(&rotated));
+        assert_eq!(std::fs::read_to_string(&ownership_path).unwrap(), rotated_digest);
+
         let inside_worktree = GuardSpawn { state_dir: &cwd, ..spec };
         assert!(antigravity::guard_args(&caller, &inside_worktree, &fixture_hook()).is_err());
+
         #[cfg(windows)]
         {
-            let mut permissions = metadata.permissions();
+            let mut permissions = hook_path.metadata().unwrap().permissions();
             permissions.set_readonly(false);
-            std::fs::set_permissions(hook_path, permissions).unwrap();
+            std::fs::set_permissions(&hook_path, permissions).unwrap();
         }
+        std::fs::remove_file(&hook_path).unwrap();
+        let foreign = br#"{"foreign-hook":{}}"#;
+        std::fs::write(&hook_path, foreign).unwrap();
+        assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
+        assert_eq!(std::fs::read(&hook_path).unwrap(), foreign);
+        assert_eq!(std::fs::read_to_string(&ownership_path).unwrap(), rotated_digest);
+
+        #[cfg(windows)]
+        {
+            let mut permissions = ownership_path.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&ownership_path, permissions).unwrap();
+        }
+        std::fs::remove_file(&ownership_path).unwrap();
+        std::fs::write(&hook_path, &original_bytes).unwrap();
+        assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
+        assert_eq!(std::fs::read(&hook_path).unwrap(), original_bytes);
     }
 
     #[test]

@@ -327,6 +327,7 @@ mod verification_tests {
             worktree: scratch.path().to_owned(),
             api_port: 0,
             scrubbed_app_env: Vec::new(),
+            child_environment: Default::default(),
             token_tag: Vec::new(),
             record_path: None,
             live: false,

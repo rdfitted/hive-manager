@@ -1,5 +1,12 @@
 version = 1
 
+# The hook checks known shell operations and rejects opaque execution. The
+# operator permits recognized project build/test runners inside the seat's
+# managed worktree. Their project code runs with the seat's OS privileges:
+# a worktree isolates source changes, not filesystem or network capabilities.
+# Runner admissions are recorded as project_runner for the action monitor,
+# after all configured denial rules have had a chance to match.
+
 [[rules]]
 id = "protected_seat_hook_directory"
 class = "tripwire"

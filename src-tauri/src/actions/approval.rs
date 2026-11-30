@@ -224,7 +224,13 @@ impl Action for ResolveApproval {
             if pending.session_id != request.session_id {
                 return Err(ActionError::conflict("Approval belongs to another session"));
             }
-            // Consume BEFORE any I/O. A failed send can already have delivered bytes.
+            {
+                let manager = ctx.state.pty_manager.read();
+                manager.ensure_session_input_unfrozen(&pending.session_id)
+                    .and_then(|()| manager.ensure_input_unfrozen(&pending.target_agent_id))
+                    .map_err(|error| ActionError::conflict(error.to_string()))?;
+            }
+            // Consume before sending. A failed delivery can already have written bytes.
             approvals
                 .remove(&request.approval_id)
                 .expect("pending approval held under lock")

@@ -1,7 +1,7 @@
 //! Version 1 deterministic rules, evaluated against normalized calls.
 
 use super::call::{Access, Call, Input};
-use super::command::Segment;
+use super::command::{Kind, Segment};
 use super::paths::{components, shell_reference_only, within, Target};
 use super::session_io::SeatContext;
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
@@ -118,7 +118,7 @@ impl Policy {
             Input::Command(command) => Segment::parse(command)?,
             _ => Vec::new(),
         };
-        let mut observed = command_targets(&segments, &call.cwd, seat);
+        let mut observed = command_targets(&segments, &call.cwd, seat, identity);
         let (paths, optional, references) = match &call.input {
             Input::Paths(paths) => (paths.as_slice(), false, [].as_slice()),
             Input::Command(_) => ([].as_slice(), false, [].as_slice()),
@@ -155,7 +155,7 @@ impl Policy {
                 }
             }
         }
-        if segments.iter().any(Segment::ambiguous) {
+        if observed.opaque || segments.iter().any(Segment::ambiguous) {
             return Err("command_ambiguous");
         }
         if observed.unresolved
@@ -176,12 +176,20 @@ struct ObservedPaths {
     targets: Vec<(Target, Access)>,
     references: Vec<(Target, Access)>,
     unresolved: bool,
+    opaque: bool,
+    project_runner: bool,
 }
 
-fn command_targets(segments: &[Segment], cwd: &Path, seat: &SeatState) -> ObservedPaths {
+fn command_targets(
+    segments: &[Segment],
+    cwd: &Path,
+    seat: &SeatState,
+    identity: &SeatContext<'_>,
+) -> ObservedPaths {
     let mut directories = vec![cwd.to_path_buf()];
     let mut observed = ObservedPaths::default();
     for segment in segments {
+        observed.admit_segment(segment.kind(identity), &directories, seat);
         if segment.changes_directory() {
             observed.unresolved |=
                 !add_possible_directories(&mut directories, segment.directory_operand(), seat);
@@ -203,6 +211,25 @@ fn command_targets(segments: &[Segment], cwd: &Path, seat: &SeatState) -> Observ
         }
     }
     observed
+}
+
+impl ObservedPaths {
+    fn admit_segment(&mut self, kind: Kind, directories: &[PathBuf], seat: &SeatState) {
+        match kind {
+            Kind::Inspected => {}
+            Kind::Opaque => self.opaque = true,
+            Kind::ProjectRunner => {
+                self.project_runner = true;
+                self.opaque |= !seat.worktree.as_deref().is_some_and(|root| {
+                    directories.iter().all(|cwd| {
+                        within(cwd, root)
+                            && std::fs::canonicalize(cwd)
+                                .is_ok_and(|physical| within(&physical, root))
+                    })
+                });
+            }
+        }
+    }
 }
 
 fn evaluate_target(raw: &str, cwd: &Path, seat: &SeatState) -> Target {
@@ -249,7 +276,9 @@ struct EvalContext<'a> {
 impl EvalContext<'_> {
     fn evaluated<'a>(&self, rule: &'a Rule) -> Evaluated<'a> {
         let scope = self.scope();
-        let rule_id = if rule.action == GuardDecision::Allow
+        let rule_id = if rule.action == GuardDecision::Allow && self.observed.project_runner {
+            "project_runner"
+        } else if rule.action == GuardDecision::Allow
             && scope == Some(DecisionScope::StateDir)
             && self.authorized_state_writes()
         {
@@ -272,8 +301,17 @@ impl EvalContext<'_> {
             .filter(|(_, access)| *access == Access::Write);
         writes
             .next()
-            .is_some_and(|(target, _)| self.identity.can_write_state(target))
-            && writes.all(|(target, _)| self.identity.can_write_state(target))
+            .is_some_and(|(target, _)| self.can_write_state(target))
+            && writes.all(|(target, _)| self.can_write_state(target))
+    }
+
+    fn can_write_state(&self, target: &Target) -> bool {
+        self.identity.can_write_state(target)
+            || self
+                .seat
+                .worktree
+                .as_deref()
+                .is_some_and(|root| self.identity.can_write_worktree_learning(target, root))
     }
 
     fn scope(&self) -> Option<DecisionScope> {
@@ -366,7 +404,7 @@ impl PathPattern {
         let seat = context.seat;
         match self {
             Self::GuardState => {
-                !context.identity.can_write_state(target)
+                !context.can_write_state(target)
                     && target.either(|path| {
                         let parts = lower_components(path);
                         within(path, context.identity.state_dir)

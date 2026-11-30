@@ -18,15 +18,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub use entry::run_cli;
 #[cfg(test)]
 pub(crate) use entry::run_fixture;
+pub use entry::{run_cli, run_cli_and_exit};
 pub use ledger::{DecisionClass, DecisionRow, DecisionScope, GuardDecision};
 
 pub const DEFAULT_POLICY: &str = include_str!("policy.default.toml");
 pub const POLICY_FILE: &str = "guard-policy.toml";
 pub const HOOK_DIR: &str = "guard-hooks";
 const SEAT_DIR: &str = "guard-seats";
+const SOLO_MILESTONE_SEAT: &str = "solo-milestone-seat";
 const MODE_ENV: &str = "HIVE_TOOL_GUARD";
 const MAX_STATE_BYTES: usize = 256 * 1024;
 
@@ -70,6 +71,9 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     validate_id(seat)?;
     let seats = state_dir.join(SEAT_DIR);
     std::fs::create_dir_all(&seats)?;
+    if seat.ends_with("-queen") {
+        create_milestone_directories(state_dir)?;
+    }
     let policy = state_dir.join(POLICY_FILE);
     persist_if_new(&policy, DEFAULT_POLICY.as_bytes())?;
     validate_policy(&policy)?;
@@ -86,6 +90,21 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
         &seats.join(format!("{seat}.json")),
         &serde_json::to_vec(&state)?,
     )
+}
+
+pub(crate) fn provision_solo_milestone(state_dir: &Path, seat: &str) -> io::Result<()> {
+    validate_id(seat)?;
+    create_milestone_directories(state_dir)?;
+    let seats = state_dir.join(SEAT_DIR);
+    std::fs::create_dir_all(&seats)?;
+    persist(&seats.join(SOLO_MILESTONE_SEAT), seat.as_bytes())
+}
+
+fn create_milestone_directories(state_dir: &Path) -> io::Result<()> {
+    for directory in ["contracts", "peer"] {
+        std::fs::create_dir_all(state_dir.join(directory))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_policy(path: &Path) -> io::Result<()> {

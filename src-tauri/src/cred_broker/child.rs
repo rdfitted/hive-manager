@@ -1,7 +1,8 @@
 use super::stream::Patterns;
 use super::{Failure, Result};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::Path;
 #[cfg(unix)]
@@ -24,29 +25,102 @@ pub(crate) struct Output {
     pub(super) stderr: String,
 }
 
+const HOST_NAMES: &[&str] = &[
+    "APPDATA",
+    "COMSPEC",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LOCALAPPDATA",
+    "PATH",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+/// The app captures these values when assigning the seat. Its broker can use
+/// the same snapshot online and offline without inheriting the caller's environment.
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub(super) struct HostEnvironment(BTreeMap<String, OsString>);
+
+impl HostEnvironment {
+    pub(super) fn capture(project: &Path, worktree: &Path) -> Self {
+        let mut values: BTreeMap<_, _> = HOST_NAMES
+            .iter()
+            .filter_map(|&name| std::env::var_os(name).map(|value| (name.to_owned(), value)))
+            .collect();
+        if let Some(path) = values.remove("PATH") {
+            if let Some(path) = trusted_path(&path, project, worktree) {
+                values.insert("PATH".into(), path);
+            }
+        }
+        Self(values)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &OsStr)> {
+        self.0
+            .iter()
+            .filter(|(name, _)| HOST_NAMES.contains(&name.as_str()))
+            .map(|(name, value)| (name.as_str(), value.as_os_str()))
+    }
+}
+
+fn trusted_path(path: &OsStr, project: &Path, worktree: &Path) -> Option<OsString> {
+    let trusted = std::env::split_paths(path)
+        .filter(|entry| entry.is_absolute())
+        .filter_map(|entry| entry.canonicalize().ok())
+        .filter(|entry| entry.is_dir() && !within(entry, project) && !within(entry, worktree));
+    std::env::join_paths(trusted)
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+#[cfg(windows)]
+fn within(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|expected| {
+        parts
+            .next()
+            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case(expected.as_os_str()))
+    })
+}
+
+#[cfg(not(windows))]
+fn within(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
 pub(super) fn reserved_env(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name.starts_with("HIVE_")
-        && matches!(
+    HOST_NAMES.contains(&name.as_str())
+        || matches!(
             name.as_str(),
             "HIVE_AGENT_TOKEN"
                 | "HIVE_AGENT_ID"
                 | "HIVE_SESSION_ID"
                 | "HIVE_ROLE"
                 | "HIVE_TOOL_GUARD"
+                | "BASH_ENV"
+                | "ENV"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "PYTHONHOME"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "PERL5OPT"
         )
-        || matches!(
-            name.as_str(),
-            "PATH"
-                | "PATHEXT"
-                | "SYSTEMROOT"
-                | "COMSPEC"
-                | "WINDIR"
-                | "HOME"
-                | "USERPROFILE"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
-        )
+        || name.starts_with("LD_")
         || name.starts_with("DYLD_")
 }
 
@@ -55,6 +129,7 @@ pub(super) fn run(
     executable: &Path,
     cwd: &Path,
     args: &[OsString],
+    host: &HostEnvironment,
     env: &str,
     secret: &str,
     patterns: Patterns,
@@ -67,6 +142,7 @@ pub(super) fn run(
         .args(args)
         .current_dir(cwd)
         .env_clear()
+        .envs(host.iter())
         .env(env, secret)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -97,12 +173,13 @@ pub(super) fn run(
     executable: &Path,
     cwd: &Path,
     args: &[OsString],
+    host: &HostEnvironment,
     env: &str,
     secret: &str,
     patterns: Patterns,
 ) -> Result<Output> {
-    let (child, stdout, stderr) =
-        windows::spawn(executable, cwd, args, env, secret).map_err(|_| Failure::ChildStart)?;
+    let (child, stdout, stderr) = windows::spawn(executable, cwd, args, host, env, secret)
+        .map_err(|_| Failure::ChildStart)?;
     collect(stdout, stderr, patterns, |deadline| child.wait(deadline))
 }
 
@@ -205,5 +282,60 @@ pub(super) fn verify_native_executable(path: &Path) -> Result<()> {
     match magic {
         [0x7f, b'E', b'L', b'F'] | [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] => Ok(()),
         _ => Err(Failure::CommandDenied),
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn child_path_keeps_only_existing_absolute_directories_outside_seat_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let worktree = temp.path().join("worktree");
+        let host_tool = temp.path().join("host-tool");
+        let relative = Path::new("relative-tools");
+        for dir in [&project, &worktree, &host_tool] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let (project, worktree, host_tool) = (
+            project.canonicalize().unwrap(),
+            worktree.canonicalize().unwrap(),
+            host_tool.canonicalize().unwrap(),
+        );
+        let input = std::env::join_paths([relative, &project, &host_tool, &worktree]).unwrap();
+        let clean = trusted_path(&input, &project, &worktree).unwrap();
+        assert_eq!(
+            std::env::split_paths(&clean).collect::<Vec<_>>(),
+            [host_tool]
+        );
+        let input = std::env::join_paths([relative, &project, &worktree]).unwrap();
+        assert!(trusted_path(&input, &project, &worktree).is_none());
+    }
+
+    #[test]
+    fn child_environment_revalidates_snapshot_names_and_reserves_loader_controls() {
+        let snapshot = HostEnvironment(BTreeMap::from([
+            ("SYSTEMROOT".into(), "system-fixture".into()),
+            ("UNRELATED_SECRET".into(), "private-fixture".into()),
+            ("LD_AUDIT".into(), "private-fixture".into()),
+            ("HIVE_AGENT_TOKEN".into(), "private-fixture".into()),
+        ]));
+        assert_eq!(
+            snapshot.iter().collect::<Vec<_>>(),
+            [("SYSTEMROOT", OsStr::new("system-fixture"))]
+        );
+        for name in [
+            "SystemRoot",
+            "Path",
+            "Temp",
+            "LD_AUDIT",
+            "Node_Options",
+            "HIVE_AGENT_TOKEN",
+        ] {
+            assert!(reserved_env(name), "{name}");
+        }
+        assert!(!reserved_env("HIVE_FIXTURE_TOKEN"));
     }
 }

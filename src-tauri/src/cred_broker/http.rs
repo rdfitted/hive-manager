@@ -311,18 +311,24 @@ pub(crate) async fn run(
         }
         WireRequest::Execute(sealed) => sealed,
     };
-    let payload = channel::open(&session, sealed).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if payload.len() > REQUEST_LIMIT {
+    let opened = channel::open(&session, sealed).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if opened.payload.len() > REQUEST_LIMIT {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let request: AuthenticatedRequest =
-        serde_json::from_slice(&payload).map_err(|_| StatusCode::BAD_REQUEST)?;
+        serde_json::from_slice(&opened.payload).map_err(|_| StatusCode::BAD_REQUEST)?;
     let seat = state
         .pty_manager
         .read()
         .authenticate_heartbeat(&session, &request.token)
         .map(|(seat, _)| seat)
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    opened
+        .claim_after_authentication(&session, &seat)
+        .map_err(|error| match error {
+            Failure::ContextInvalid => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::TOO_MANY_REQUESTS,
+        })?;
     let nonce = request.request.nonce;
     let result = tokio::task::spawn_blocking(move || execute(&state, &session, &seat, request))
         .await

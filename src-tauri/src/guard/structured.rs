@@ -24,6 +24,7 @@ const PATH_KEYS: &[&str] = &[
     "destination",
     "paths",
     "TargetFiles",
+    "ImagePaths",
 ];
 const MCP_PATH_KEYS: &[&str] = &["file", "filename", "target", "dir"];
 

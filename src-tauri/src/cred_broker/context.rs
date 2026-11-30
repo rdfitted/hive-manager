@@ -1,4 +1,4 @@
-use super::{profile, Failure, Result};
+use super::{child::HostEnvironment, profile, Failure, Result};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -34,6 +34,8 @@ pub(super) struct Context {
     pub(super) worktree: PathBuf,
     pub(super) api_port: u16,
     pub(super) scrubbed_app_env: Vec<String>,
+    #[serde(default)]
+    pub(super) child_environment: HostEnvironment,
     pub(super) token_tag: Vec<u8>,
     #[serde(skip)]
     pub(super) record_path: Option<PathBuf>,
@@ -142,15 +144,18 @@ fn launch_context(launch: Launch<'_>) -> io::Result<Context> {
     if launch.state_dir.canonicalize()? != state_dir {
         return Err(io::Error::other("invalid broker launch state directory"));
     }
+    let worktree = launch.worktree.canonicalize()?;
+    let child_environment = HostEnvironment::capture(&project_root, &worktree);
     let mut context = Context {
         session: launch.session.to_owned(),
         seat: launch.seat.to_owned(),
         vendor: launch.vendor.to_owned(),
         state_dir,
         project_root,
-        worktree: fs::canonicalize(launch.worktree)?,
+        worktree,
         api_port: launch.api_port,
         scrubbed_app_env: launch.scrubbed_app_env.to_vec(),
+        child_environment,
         token_tag: Vec::new(),
         record_path: None,
         live: true,

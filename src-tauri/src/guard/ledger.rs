@@ -79,23 +79,48 @@ pub(super) fn append_until(
     row: &DecisionRow,
     deadline: Instant,
 ) -> io::Result<()> {
-    if row.surface != SURFACE {
-        return Err(invalid("unexpected guard ledger surface"));
+    AdmissionLock::acquire(state_dir, deadline)?.append(row)
+}
+
+#[derive(Debug)]
+pub(super) struct AdmissionLock {
+    state_dir: PathBuf,
+    directory: PathBuf,
+    _lock: File,
+}
+
+impl AdmissionLock {
+    pub fn acquire(state_dir: &Path, deadline: Instant) -> io::Result<Self> {
+        let directory = state_dir.join(JUDGMENTS);
+        fs::create_dir_all(&directory)?;
+        let lock = acquire_lock(&directory.join("tool-guard.jsonl.lock"), deadline)?;
+        Ok(Self {
+            state_dir: state_dir.to_owned(),
+            directory,
+            _lock: lock,
+        })
     }
-    let directory = state_dir.join(JUDGMENTS);
-    fs::create_dir_all(&directory)?;
-    let mut line = serde_json::to_vec(row)?;
-    if line.len() > 16 * 1024 {
-        return Err(invalid("guard ledger row exceeds size limit"));
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
-    line.push(b'\n');
-    let _lock = acquire_lock(&directory.join("tool-guard.jsonl.lock"), deadline)?;
-    let mut ledger = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join(LEDGER_FILE))?;
-    ledger.write_all(&line)?;
-    ledger.sync_data()
+
+    pub fn append(&self, row: &DecisionRow) -> io::Result<()> {
+        if row.surface != SURFACE {
+            return Err(invalid("unexpected guard ledger surface"));
+        }
+        let mut line = serde_json::to_vec(row)?;
+        if line.len() > 16 * 1024 {
+            return Err(invalid("guard ledger row exceeds size limit"));
+        }
+        line.push(b'\n');
+        let mut ledger = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.directory.join(LEDGER_FILE))?;
+        ledger.write_all(&line)?;
+        ledger.sync_data()
+    }
 }
 
 fn acquire_lock(path: &Path, deadline: Instant) -> io::Result<File> {

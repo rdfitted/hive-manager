@@ -142,7 +142,7 @@ pub(crate) fn guard_external_stop(state: &AppState, session_id: &str) -> Result<
             }
         },
     };
-    tripwire::ensure_unfrozen(&tripwire::state_dir(&project, session_id))
+    tripwire::ensure_unfrozen(&tripwire::state_dir(&project, session_id)).map_err(|error| error.to_string())
 }
 
 fn review_status(state: &AppState, session_id: &str) -> Result<OperatorReview, String> {
@@ -190,7 +190,7 @@ fn decide_credential(
     let session = session(state, session_id).map_err(|e| e.message)?;
     let dir = tripwire::state_dir(&session.project_path, session_id);
     if approved {
-        tripwire::ensure_unfrozen(&dir)?;
+        tripwire::ensure_unfrozen(&dir).map_err(|error| error.to_string())?;
     }
     if !tripwire::can_review(&session.state)
         || !list_approvals(&dir, &session)?
@@ -503,6 +503,86 @@ mod tests {
         assert!(!review_status(&state, SESSION).unwrap().tripwire.frozen);
     }
 
+    #[test]
+    fn review_round_two_abort_reports_partial_stop_and_preserves_the_incident() {
+        let (temp, state, _) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        let scratch_id = format!("scratch:{SESSION}:abort-test");
+        let controller = state.session_controller.read();
+        controller.insert_test_session(crate::http::tests::make_test_session_with_agents(
+            SESSION, temp.path().to_str().unwrap(), &[WORKER, QUEEN],
+        ));
+        controller.insert_scratch_pty_ownership_for_test(SESSION, &scratch_id);
+        {
+            let manager = state.pty_manager.read();
+            manager.create_session(
+                WORKER.into(), AgentRole::Worker { index: 1, parent: None },
+                "claude", &["--stub-tree-kill-fails-once"], None, 80, 24,
+            ).unwrap();
+            manager.create_session(QUEEN.into(), AgentRole::Queen, "claude", &[], None, 80, 24)
+                .unwrap();
+            manager.create_session(
+                scratch_id.clone(), AgentRole::ScratchShell, "powershell",
+                &["--stub-tree-kill-fails-once"], None, 80, 24,
+            ).unwrap();
+        }
+        drop(controller);
+        freeze(&dir, "2026-11-29T19:14:00Z");
+        let current = review_status(&state, SESSION).unwrap();
+        let incident = current.tripwire.incident.unwrap().id;
+
+        let error = resolve(&state, SESSION, Some(&incident), TripwireDecision::Abort).unwrap_err();
+        assert!(error.contains(&format!("{WORKER}: failed to stop")), "{error}");
+        assert!(error.contains(&format!("{scratch_id}: failed to stop")), "{error}");
+        assert!(error.contains(&format!("{QUEEN}: stopped")), "{error}");
+        assert!(review_status(&state, SESSION).unwrap().tripwire.frozen);
+        assert!(state.pty_manager.read().instance_id(WORKER).is_some());
+        assert!(state.pty_manager.read().instance_id(QUEEN).is_none());
+        assert!(state.session_controller.read().owns_scratch_pty_for_test(SESSION, &scratch_id));
+
+        resolve(&state, SESSION, Some(&incident), TripwireDecision::Abort).unwrap();
+        assert!(state.session_controller.read().get_session(SESSION).unwrap().state.is_terminal());
+        assert!(!state.session_controller.read().owns_scratch_pty_for_test(SESSION, &scratch_id));
+        assert!(frozen::is_frozen(&dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn review_round_two_frozen_approval_keeps_the_pending_prompt() {
+        use crate::actions::{ActionContext, Caller};
+        use serde_json::json;
+
+        let (temp, state, _) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        {
+            let manager = state.pty_manager.read();
+            manager.create_session(
+                WORKER.into(), AgentRole::Worker { index: 1, parent: None },
+                "claude", &[], None, 80, 24,
+            ).unwrap();
+            manager.attach_managed_guard();
+        }
+        let mut requester = ActionContext::new(Caller::Http, state.clone());
+        requester.requester_agent_id = Some(WORKER.into());
+        let issued = state.registry().dispatch("approval.request", &requester, json!({
+            "session_id": SESSION, "target_agent_id": WORKER, "title": "Fixture approval"
+        })).await.unwrap();
+        let approval_id = issued["data"]["approvalId"].as_str().unwrap();
+        let context = ActionContext::new(Caller::Frontend, state.clone());
+        let decision = json!({"session_id": SESSION, "approval_id": approval_id, "decision": "approved"});
+
+        freeze(&dir, "2026-11-29T19:14:00Z");
+        let error = state.registry().dispatch("approval.resolve", &context, decision.clone())
+            .await.unwrap_err();
+        assert!(error.message.starts_with("hive_frozen:"), "{}", error.message);
+        assert!(state.pending_approvals.lock().contains_key(approval_id));
+
+        frozen::clear(&dir).unwrap();
+        let delivered = state.registry().dispatch("approval.resolve", &context, decision)
+            .await.unwrap();
+        assert_eq!(delivered["delivered"], true);
+        assert!(!state.pending_approvals.lock().contains_key(approval_id));
+    }
+
     #[tokio::test]
     async fn tripwire_refuses_external_terminal_transitions() {
         let (temp, state, router) = fixture();
@@ -656,6 +736,34 @@ mod tests {
             state.storage.load_session(SESSION).unwrap().state,
             "Running"
         );
+    }
+
+    #[test]
+    fn review_round_two_close_reports_a_stop_failure_and_can_retry() {
+        let (temp, state, _) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        let mut session = state.session_controller.read().get_session(SESSION).unwrap();
+        session.no_git = true;
+        let original_state = session.state.clone();
+        state.session_controller.read().insert_test_session(session);
+        state.pty_manager.read().create_session(
+            WORKER.into(), AgentRole::Worker { index: 1, parent: None },
+            "claude", &["--stub-tree-kill-fails-once"], None, 80, 24,
+        ).unwrap();
+        freeze(&dir, "2026-11-29T19:14:00Z");
+
+        let controller = state.session_controller.read();
+        let error = controller.close_session(SESSION).unwrap_err();
+        assert!(error.contains(WORKER), "{error}");
+        assert_eq!(controller.get_session(SESSION).unwrap().state, original_state);
+        assert!(state.pty_manager.read().instance_id(WORKER).is_some());
+        drop(controller);
+        assert!(review_status(&state, SESSION).unwrap().tripwire.frozen);
+
+        state.session_controller.read().close_session(SESSION).unwrap();
+        assert!(matches!(state.session_controller.read().get_session(SESSION).unwrap().state,
+            crate::session::SessionState::Closed));
+        assert!(frozen::is_frozen(&dir).unwrap());
     }
 
     #[test]

@@ -1,9 +1,13 @@
 //! Conservative shell spelling inspection for the v1 policy.
 
 use super::call::Access;
+use super::session_io::SeatContext;
 
+#[path = "command_admission.rs"]
+mod admission;
 #[path = "command_options.rs"]
 mod options;
+pub(super) use admission::Kind;
 
 pub(super) struct Segment {
     words: Vec<String>,
@@ -11,6 +15,7 @@ pub(super) struct Segment {
     program_index: Option<usize>,
     program: String,
     opaque_wrapper: bool,
+    live_expansion: bool,
 }
 
 pub(super) struct PathOperand<'a> {
@@ -31,10 +36,12 @@ impl Segment {
             program_index,
             program,
             opaque_wrapper: false,
+            live_expansion: false,
         }
     }
 
     pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
+        let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
         let mut expanded = Vec::new();
         for segment in Self::tokenize(command)? {
             segment.expand(0, &mut expanded)?;
@@ -64,17 +71,38 @@ impl Segment {
                 let mut children = Self::tokenize(&command)?;
                 if let Some(first) = children.first_mut() {
                     first.piped |= self.piped;
+                    first.live_expansion |= self.live_expansion;
+                    first.opaque_wrapper |= self.unsafe_wrapper();
                 }
                 for child in children {
                     child.expand(depth + 1, expanded)?;
                 }
             }
             Some(Wrapped::Words(words)) => {
-                Self::new(words, self.piped).expand(depth + 1, expanded)?;
+                let mut child = Self::new(words, self.piped);
+                child.live_expansion = self.live_expansion;
+                child.opaque_wrapper = self.unsafe_wrapper();
+                child.expand(depth + 1, expanded)?;
             }
             None => expanded.push(self),
         }
         Ok(())
+    }
+
+    fn unsafe_wrapper(&self) -> bool {
+        self.opaque_wrapper
+            || self.program_index != Some(0)
+            || self.has_program_path()
+            || matches!(
+                self.program(),
+                "env" | "sudo" | "start-process" | "saps" | "invoke-expression" | "iex"
+            )
+    }
+
+    fn has_program_path(&self) -> bool {
+        self.program_index
+            .and_then(|index| self.words.get(index))
+            .is_some_and(|word| word.contains(['/', '\\', ':']))
     }
 
     fn wrapper(&self) -> Result<Option<Wrapped>, &'static str> {
@@ -110,7 +138,9 @@ impl Segment {
         let mut chars = command.chars().peekable();
         let mut quote = None;
         let mut piped = false;
+        let mut live_expansion = false;
         while let Some(ch) = chars.next() {
+            live_expansion |= sees_expansion(ch, chars.peek().copied(), quote);
             if let Some((delimiter, keep)) = quote {
                 if append_quoted_character(&mut chars, &mut word, delimiter, keep, ch) {
                     quote = None;
@@ -136,7 +166,7 @@ impl Segment {
                 ';' | '|' | '&' | '\n' => {
                     finish_word(&mut word, &mut words);
                     if !words.is_empty() {
-                        segments.push(Self::new(std::mem::take(&mut words), piped));
+                        segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
                     }
                     let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if doubled {
@@ -160,12 +190,18 @@ impl Segment {
         }
         finish_word(&mut word, &mut words);
         if !words.is_empty() {
-            segments.push(Self::new(words, piped));
+            segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
         }
         if quote.is_some() || segments.is_empty() || segments.len() > 96 {
             return Err("command_ambiguous");
         }
         Ok(segments)
+    }
+
+    fn from_tokens(words: &mut Vec<String>, piped: bool, live_expansion: &mut bool) -> Self {
+        let mut segment = Self::new(std::mem::take(words), piped);
+        segment.live_expansion = std::mem::take(live_expansion);
+        segment
     }
 
     pub fn paths(&self) -> impl Iterator<Item = PathOperand<'_>> {
@@ -193,6 +229,11 @@ impl Segment {
                 }
                 let word = argument.unwrap_or(word);
                 let word = word.trim_start_matches('@');
+                let word = if self.program() == "go" && word.starts_with("./") {
+                    word.strip_suffix("/...").unwrap_or(word)
+                } else {
+                    word
+                };
                 let plain_operand =
                     file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
                 let candidate = (redirected.is_some() || path_like(word) || plain_operand)
@@ -219,10 +260,7 @@ impl Segment {
                 let name = &self.words[index];
                 name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}'])
             })
-            || self
-                .words
-                .iter()
-                .any(|word| word.contains("$(") || word.contains('\u{0060}'))
+            || self.live_expansion
             || self.stops_processes()
                 && (self.piped
                     || self.args().any(|word| {
@@ -347,6 +385,23 @@ impl Segment {
         }
     }
 
+    pub fn kind(&self, identity: &SeatContext<'_>) -> Kind {
+        let Some(executable) = self.words.first() else {
+            return Kind::Opaque;
+        };
+        if self.program_index != Some(0) || executable.contains(['/', '\\', ':']) {
+            return Kind::Opaque;
+        }
+        let args: Vec<_> = self.args().collect();
+        let local_http = self.program() == "curl" && identity.local_request(&args);
+        let kind = admission::classify(self.program(), &args, local_http);
+        if self.piped && kind == Kind::ProjectRunner {
+            Kind::Opaque
+        } else {
+            kind
+        }
+    }
+
     fn uses_file_operands(&self) -> bool {
         matches!(
             self.program(),
@@ -418,6 +473,10 @@ impl Segment {
             )
             .map(String::as_str)
     }
+}
+
+fn sees_expansion(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {
+    !matches!(quote, Some(('\'', _))) && (ch == '\u{0060}' || ch == '$' && next == Some('('))
 }
 
 fn requires_literal_curl_argument(words: &[String]) -> bool {

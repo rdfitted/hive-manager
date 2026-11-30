@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use thiserror::Error;
 
-use crate::pty::PtyManager;
+use crate::pty::{PtyError, PtyManager};
 use crate::storage::SessionStorage;
 use crate::tauri_shim::{AppHandle, Emitter};
 
@@ -61,6 +61,8 @@ pub struct InjectionReceipt {
 
 #[derive(Debug, Error)]
 pub enum InjectionError {
+    #[error("hive_frozen: review the tripwire in Hive Manager")]
+    HiveFrozen,
     #[allow(dead_code)]
     #[error("Session not found: {0}")]
     SessionNotFound(String),
@@ -73,6 +75,15 @@ pub enum InjectionError {
     PtyError(String),
     #[error("Storage error: {0}")]
     StorageError(String),
+}
+
+impl From<PtyError> for InjectionError {
+    fn from(error: PtyError) -> Self {
+        match error {
+            PtyError::HiveFrozen => Self::HiveFrozen,
+            other => Self::PtyError(other.to_string()),
+        }
+    }
 }
 
 /// Manages Queen injection and coordination
@@ -95,6 +106,17 @@ impl InjectionManager {
     /// Set the app handle for event emission
     pub fn set_app_handle(&mut self, handle: AppHandle) {
         self.app_handle = Some(handle);
+    }
+
+    fn record_delivered_message(&self, session_id: &str, message: &CoordinationMessage) {
+        if let Err(error) = self.storage.append_coordination_log(session_id, message) {
+            // Deliveries cannot safely be repeated just because their log write failed.
+            tracing::warn!(session_id, %error, "Input delivered but coordination log write failed");
+            return;
+        }
+        if let Some(app_handle) = &self.app_handle {
+            let _ = app_handle.emit("coordination-message", &CoordinationMessageEvent::new(session_id, message));
+        }
     }
 
     /// Queen injects a message to a worker
@@ -133,22 +155,14 @@ impl InjectionManager {
             )
         };
 
-        self.storage
-            .append_coordination_log(session_id, &coord_message)
-            .map_err(|e| InjectionError::StorageError(e.to_string()))?;
-
-        // Only persist watcher-visible state after PTY delivery succeeds.
+        self.pty_manager.read().ensure_session_input_unfrozen(session_id)?;
         let receipt = self.write_to_agent(target_worker_id, message, submit)?;
+        self.record_delivered_message(session_id, &coord_message);
 
         if target_worker_id.ends_with("-evaluator") {
             self.write_session_peer_message(session_id, |state| {
                 state.write_milestone_ready(queen_id, target_worker_id, message)
             })?;
-        }
-
-        // Emit event for UI
-        if let Some(ref app_handle) = self.app_handle {
-            let _ = app_handle.emit("coordination-message", &CoordinationMessageEvent::new(session_id, &coord_message));
         }
 
         Ok(receipt)
@@ -195,12 +209,9 @@ impl InjectionManager {
             )
         };
 
-        self.storage
-            .append_coordination_log(session_id, &coord_message)
-            .map_err(|e| InjectionError::StorageError(e.to_string()))?;
-
-        // Only persist watcher-visible state after PTY delivery succeeds.
+        self.pty_manager.read().ensure_session_input_unfrozen(session_id)?;
         let receipt = self.write_to_agent(target_agent_id, message, submit)?;
+        self.record_delivered_message(session_id, &coord_message);
 
         if target_is_queen {
             self.write_session_peer_message(session_id, |state| {
@@ -210,10 +221,6 @@ impl InjectionManager {
             self.write_session_peer_message(session_id, |state| {
                 state.write_evaluator_feedback(evaluator_id, target_agent_id, message)
             })?;
-        }
-
-        if let Some(ref app_handle) = self.app_handle {
-            let _ = app_handle.emit("coordination-message", &CoordinationMessageEvent::new(session_id, &coord_message));
         }
 
         Ok(receipt)
@@ -234,8 +241,10 @@ impl InjectionManager {
             ));
         }
 
-        let message = format!("[BRANCH SWITCH] Switching all workers to branch: {}", branch);
-        self.log_system_message(session_id, "ALL", &message)?;
+        self.pty_manager.read().ensure_session_input_unfrozen(session_id)?;
+        for worker_id in worker_ids {
+            self.pty_manager.read().ensure_input_unfrozen(worker_id)?;
+        }
 
         // Ctrl+C first to interrupt any running command
         let git_command = format!("\x03git switch {}", branch);
@@ -248,7 +257,11 @@ impl InjectionManager {
                 .read()
                 .submit(worker_id, git_command.as_bytes())
                 .map(|_| ())
-                .map_err(|e| InjectionError::PtyError(format!("Failed to write: {}", e)));
+                .map_err(InjectionError::from);
+
+            if matches!(result, Err(InjectionError::HiveFrozen)) {
+                return Err(InjectionError::HiveFrozen);
+            }
 
             let status = if result.is_ok() { "initiated" } else { "failed" };
             let log_msg = format!(
@@ -262,6 +275,8 @@ impl InjectionManager {
             results.push((worker_id.clone(), result));
         }
 
+        let message = format!("[BRANCH SWITCH] Switching all workers to branch: {}", branch);
+        self.record_delivered_message(session_id, &CoordinationMessage::system("ALL", &message));
         Ok(results)
     }
 
@@ -273,13 +288,14 @@ impl InjectionManager {
         submit: bool,
     ) -> Result<InjectionReceipt, InjectionError> {
         let pty_manager = self.pty_manager.read();
+        pty_manager.ensure_input_unfrozen(agent_id)?;
         let instance_id = pty_manager.instance_id(agent_id)
             .ok_or_else(|| InjectionError::AgentNotFound(agent_id.to_owned()))?;
         let write_started_at = Utc::now();
         let protocol = pty_manager.with_current_instance(agent_id, instance_id, |_| pty_manager.protocol_agent(agent_id))
             .ok_or_else(|| InjectionError::AgentNotFound(agent_id.to_owned()))?;
         if let Some(entry)=protocol {
-            pty_manager.ensure_input_unfrozen(agent_id).map_err(|e| InjectionError::PtyError(e.to_string()))?;
+            pty_manager.ensure_input_unfrozen(agent_id)?;
             let text=message.trim_end_matches(&['\r','\n'][..]);
             let started=std::time::Instant::now();
             let delivery=entry.transport.send_input(text,submit).map_err(InjectionError::PtyError)?;
@@ -301,19 +317,13 @@ impl InjectionManager {
         let submitted_message = nonce.as_ref().map(|nonce| format!("{clean_message}\n{nonce}"));
         let clean_message = submitted_message.as_deref().unwrap_or(clean_message);
 
-        tracing::info!("=== INJECTION START ===");
-        tracing::info!("Target agent: {}", agent_id);
-        tracing::info!("Message: {:?}", clean_message);
-        tracing::info!("Message bytes: {:?}", clean_message.as_bytes());
-        tracing::info!("Submit: {}", submit);
-
         // Byte counts are measured from the actual PTY writes (#256): the payload count
         // is what survived bracketed-paste sanitization, and the submit count is the
         // discrete Enter write itself — not echoes of the request flags.
         let (payload_bytes_written, submit_bytes_written) = if submit {
             let submit_result = pty_manager
                 .submit_instance(agent_id, instance_id, clean_message.as_bytes())
-                .map_err(|e| InjectionError::PtyError(format!("Failed to write: {}", e)))?;
+                .map_err(InjectionError::from)?;
             (
                 submit_result.payload_bytes_written,
                 submit_result.submit_bytes_written,
@@ -321,7 +331,7 @@ impl InjectionManager {
         } else {
             pty_manager
                 .write_instance(agent_id, instance_id, clean_message.as_bytes())
-                .map_err(|e| InjectionError::PtyError(format!("Failed to write: {}", e)))?;
+                .map_err(InjectionError::from)?;
             (clean_message.len(), 0)
         };
         let submit_keystroke_issued = submit_bytes_written > 0;
@@ -377,17 +387,9 @@ impl InjectionManager {
             &format!("[OPERATOR] {}", message),
         );
 
-        self.storage
-            .append_coordination_log(session_id, &coord_message)
-            .map_err(|e| InjectionError::StorageError(e.to_string()))?;
-
-        // Write to agent's PTY stdin
+        self.pty_manager.read().ensure_session_input_unfrozen(session_id)?;
         let receipt = self.write_to_agent(target_agent_id, message, submit)?;
-
-        // Emit event for UI
-        if let Some(ref app_handle) = self.app_handle {
-            let _ = app_handle.emit("coordination-message", &CoordinationMessageEvent::new(session_id, &coord_message));
-        }
+        self.record_delivered_message(session_id, &coord_message);
 
         Ok(receipt)
     }

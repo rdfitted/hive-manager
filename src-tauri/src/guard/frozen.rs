@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const FLAG_FILE: &str = "guard-frozen.json";
 
@@ -26,13 +27,29 @@ pub fn is_frozen(state_dir: &Path) -> io::Result<bool> {
 }
 
 pub fn freeze(state_dir: &Path, record: &FreezeRecord) -> io::Result<()> {
-    super::persist_if_new(&state_dir.join(FLAG_FILE), &serde_json::to_vec(record)?)
+    let lock = super::ledger::AdmissionLock::acquire(state_dir, freeze_deadline())?;
+    freeze_locked(&lock, record)
+}
+
+pub(super) fn freeze_locked(
+    lock: &super::ledger::AdmissionLock,
+    record: &FreezeRecord,
+) -> io::Result<()> {
+    super::persist_if_new(
+        &lock.state_dir().join(FLAG_FILE),
+        &serde_json::to_vec(record)?,
+    )
 }
 
 pub fn clear(state_dir: &Path) -> io::Result<()> {
-    match std::fs::remove_file(state_dir.join(FLAG_FILE)) {
+    let lock = super::ledger::AdmissionLock::acquire(state_dir, freeze_deadline())?;
+    match std::fs::remove_file(lock.state_dir().join(FLAG_FILE)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn freeze_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(80)
 }

@@ -186,7 +186,10 @@ where
     tokio::task::spawn_blocking(operation)
         .await
         .map_err(|error| ActionError::internal(format!("Injection task failed: {error}")))?
-        .map_err(|error| ActionError::internal(error.to_string()))
+        .map_err(|error| match error {
+            InjectionError::HiveFrozen => ActionError::conflict(error.to_string()),
+            other => ActionError::internal(other.to_string()),
+        })
 }
 
 struct QueenInject;

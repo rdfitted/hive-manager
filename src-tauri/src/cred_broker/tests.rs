@@ -57,6 +57,7 @@ impl Fixture {
             vendor: "codex".into(),
             state_dir: state,
             project_root: project.clone(),
+            child_environment: child::HostEnvironment::capture(&project, &project),
             worktree: project,
             api_port: 0,
             scrubbed_app_env: Vec::new(),
@@ -170,6 +171,28 @@ pub(crate) fn run_prod_write_fixture(
 #[test]
 #[ignore = "launched by the broker fixture"]
 fn fixture_child() {
+    #[cfg(windows)]
+    {
+        let root = PathBuf::from(
+            std::env::var_os("SystemRoot").expect("missing SystemRoot in broker child"),
+        );
+        assert!(
+            root.join("System32").is_dir(),
+            "broker child needs SystemRoot to locate Windows system tools"
+        );
+    }
+    for forbidden in [
+        "HIVE_AGENT_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "UNRELATED_BROKER_FIXTURE_SECRET",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+    ] {
+        assert!(
+            std::env::var_os(forbidden).is_none(),
+            "unexpected inherited {forbidden}"
+        );
+    }
     let secret =
         std::env::var("BROKER_TEST_SECRET").expect("child did not receive the fixture credential");
     assert_eq!(secret, SECRET);

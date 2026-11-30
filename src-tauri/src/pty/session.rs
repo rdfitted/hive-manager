@@ -125,6 +125,8 @@ impl Default for AgentConfig {
 
 #[derive(Debug, Error)]
 pub enum PtyError {
+    #[error("hive_frozen: review the tripwire in Hive Manager")]
+    HiveFrozen,
     #[error("Failed to create PTY: {0}")]
     CreateError(String),
     #[error("Failed to spawn command: {0}")]

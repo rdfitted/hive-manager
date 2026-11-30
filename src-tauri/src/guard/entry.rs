@@ -36,6 +36,13 @@ struct Verdict {
     class: DecisionClass,
     scope: Option<DecisionScope>,
     message: String,
+    pending_allow: Option<PendingAllow>,
+}
+
+#[derive(Debug)]
+struct PendingAllow {
+    lock: ledger::AdmissionLock,
+    row: DecisionRow,
 }
 
 impl Verdict {
@@ -60,6 +67,7 @@ impl Verdict {
             class: DecisionClass::Routine,
             scope: None,
             message: message.into(),
+            pending_allow: None,
         }
     }
 }
@@ -114,19 +122,30 @@ fn vendor_from_args(args: &[OsString]) -> Option<Vendor> {
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> i32 {
+    run_cli_with_completion(args, std::convert::identity)
+}
+
+pub fn run_cli_and_exit(args: impl IntoIterator<Item = OsString>) {
+    run_cli_with_completion(args, |status| std::process::exit(status));
+}
+
+fn run_cli_with_completion<T>(
+    args: impl IntoIterator<Item = OsString>,
+    complete: impl FnOnce(i32) -> T,
+) -> T {
     let start = Instant::now();
     let all: Vec<_> = args.into_iter().collect();
     let Some((command, args)) = all.split_first() else {
-        return 2;
+        return complete(2);
     };
     if command == "self-test" && args.is_empty() {
-        return i32::from(!self_test());
+        return complete(i32::from(!self_test()));
     }
     if command == "cred" {
-        return crate::cred_broker::run_cli(args.iter().cloned());
+        return complete(crate::cred_broker::run_cli(args.iter().cloned()));
     }
     if command != "hook" {
-        return 2;
+        return complete(2);
     }
     std::panic::set_hook(Box::new(|_| {}));
     let vendor = vendor_from_args(args);
@@ -158,7 +177,10 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> i32 {
         )
     }))
     .unwrap_or_else(|_| Verdict::failure("guard_panic"));
-    emit(vendor, &verdict, io::stdout().lock(), io::stderr().lock())
+    let status = emit(vendor, &verdict, io::stdout().lock(), io::stderr().lock());
+    // For silent vendor allows, process exit itself delivers the decision.
+    // Keep the OS-owned admission lock alive until that exit begins.
+    complete(status)
 }
 
 fn self_test() -> bool {
@@ -205,6 +227,7 @@ fn supervise(
         Ok(verdict) => verdict,
         Err(_) => {
             cancelled.store(true, Ordering::Release);
+            drop(receive);
             let verdict = Verdict::failure("guard_deadline");
             let (done, finished) = mpsc::sync_channel(1);
             let _ = std::thread::Builder::new()
@@ -236,45 +259,47 @@ fn process(
         Ok(Err(code)) => Verdict::failure(code),
         Err(_) => Verdict::failure("guard_panic"),
     };
-    if cancelled.load(Ordering::Acquire) {
-        return Verdict::failure("guard_deadline");
-    }
-    let mut entry = row(args, call.as_ref(), &verdict);
-    let mut verdict = verdict;
-    if verdict.class == DecisionClass::Tripwire {
-        let record = FreezeRecord {
-            ts: entry.ts.clone(),
-            seat: entry.seat.clone(),
-            vendor: entry.vendor.clone(),
-            tool: entry.tool.clone(),
-            reason_code: entry.reason_code.clone(),
-            rule_id: entry.rule_id.clone(),
-            input_summary: entry.input_summary.clone(),
-        };
-        if frozen::freeze(&args.state_dir, &record).is_err() {
-            verdict = Verdict::failure("freeze_unavailable");
-            verdict.class = DecisionClass::Tripwire;
-            entry.reason_code = verdict.code.into();
-        }
-    }
-    if entry.decision == GuardDecision::Allow {
-        match frozen::is_frozen(&args.state_dir) {
-            Ok(false) => (),
-            Ok(true) => {
-                verdict = Verdict::failure("hive_frozen");
-                entry = row(args, call.as_ref(), &verdict);
-            }
-            Err(_) => {
-                verdict = Verdict::failure("freeze_unavailable");
-                entry = row(args, call.as_ref(), &verdict);
-            }
-        }
-    }
+    commit_decision(args, call.as_ref(), verdict, cancelled, receipt, deadline)
+}
+
+fn commit_decision(
+    args: &Args,
+    call: Option<&Call>,
+    mut verdict: Verdict,
+    cancelled: &AtomicBool,
+    receipt: &Receipt,
+    deadline: Instant,
+) -> Verdict {
     if cancelled.load(Ordering::Acquire) {
         return Verdict::failure("guard_deadline");
     }
     let lock_deadline = deadline.checked_sub(AUDIT_GRACE).unwrap_or(deadline);
-    if ledger::append_until(&args.state_dir, &entry, lock_deadline).is_err() {
+    let Ok(lock) = ledger::AdmissionLock::acquire(&args.state_dir, lock_deadline) else {
+        return match verdict.class {
+            DecisionClass::Tripwire => freeze_failure(),
+            _ if verdict.decision == GuardDecision::Allow => Verdict::failure("ledger_unavailable"),
+            _ => verdict,
+        };
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Verdict::failure("guard_deadline");
+    }
+    if verdict.decision == GuardDecision::Allow {
+        if let Some(refusal) = frozen_refusal(lock.state_dir()) {
+            verdict = refusal;
+        }
+    }
+    let mut entry = row(args, call, &verdict);
+    if verdict.class == DecisionClass::Tripwire {
+        if frozen::freeze_locked(&lock, &freeze_record(&entry)).is_err() {
+            verdict = freeze_failure();
+            entry.reason_code = verdict.code.into();
+        }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Verdict::failure("guard_deadline");
+    }
+    if lock.append(&entry).is_err() {
         return if verdict.decision == GuardDecision::Allow {
             Verdict::failure("ledger_unavailable")
         } else {
@@ -282,7 +307,48 @@ fn process(
         };
     }
     let _ = receipt.finish();
+    if verdict.decision == GuardDecision::Allow {
+        verdict.pending_allow = Some(PendingAllow { lock, row: entry });
+    }
     verdict
+}
+
+fn freeze_record(entry: &DecisionRow) -> FreezeRecord {
+    FreezeRecord {
+        ts: entry.ts.clone(),
+        seat: entry.seat.clone(),
+        vendor: entry.vendor.clone(),
+        tool: entry.tool.clone(),
+        reason_code: entry.reason_code.clone(),
+        rule_id: entry.rule_id.clone(),
+        input_summary: entry.input_summary.clone(),
+    }
+}
+
+fn freeze_failure() -> Verdict {
+    let mut verdict = Verdict::failure("freeze_unavailable");
+    verdict.class = DecisionClass::Tripwire;
+    verdict
+}
+
+fn frozen_refusal(state_dir: &std::path::Path) -> Option<Verdict> {
+    match frozen::is_frozen(state_dir) {
+        Ok(false) => None,
+        Ok(true) => Some(Verdict::failure("hive_frozen")),
+        Err(_) => Some(Verdict::failure("freeze_unavailable")),
+    }
+}
+
+fn recheck_allow(verdict: &Verdict) -> Option<Verdict> {
+    let pending = verdict.pending_allow.as_ref()?;
+    let refusal = frozen_refusal(pending.lock.state_dir())?;
+    let mut correction = pending.row.clone();
+    correction.ts = ledger::timestamp();
+    correction.decision = refusal.decision;
+    correction.reason_code = refusal.code.into();
+    correction.rule_id = refusal.rule.clone();
+    let _ = pending.lock.append(&correction);
+    Some(refusal)
 }
 
 #[cfg(test)]
@@ -349,15 +415,16 @@ fn evaluate(
     let rule = evaluated.rule;
     Ok(Verdict {
         decision: rule.action,
-        code: if rule.action == GuardDecision::Allow {
-            "allowed"
-        } else {
-            "policy_denied"
+        code: match (rule.action, evaluated.rule_id) {
+            (GuardDecision::Allow, "project_runner") => "project_runner",
+            (GuardDecision::Allow, _) => "allowed",
+            (GuardDecision::Deny, _) => "policy_denied",
         },
         rule: evaluated.rule_id.to_owned(),
         class: rule.class,
         scope: evaluated.scope,
         message: rule.message.clone(),
+        pending_allow: None,
     })
 }
 
@@ -390,6 +457,9 @@ fn emit(
     mut stdout: impl Write,
     mut stderr: impl Write,
 ) -> i32 {
+    // Keep the admission lock through the final check and the vendor reply.
+    let refusal = recheck_allow(verdict);
+    let verdict = refusal.as_ref().unwrap_or(verdict);
     if verdict.decision == GuardDecision::Allow {
         if matches!(vendor, Some(Vendor::Agy)) {
             let _ = writeln!(stdout, "{{\"decision\":\"allow\"}}");

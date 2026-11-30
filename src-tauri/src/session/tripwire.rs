@@ -156,13 +156,21 @@ pub(crate) fn can_review(state: &SessionState) -> bool {
     !matches!(state, SessionState::Completed | SessionState::Closed)
 }
 
-pub(crate) fn ensure_unfrozen(dir: &Path) -> Result<(), String> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdmissionError {
+    #[error("hive_frozen: review the tripwire in Hive Manager")]
+    Frozen,
+    #[error("tripwire_state_unavailable: could not check the freeze marker")]
+    Unavailable,
+}
+
+pub(crate) fn ensure_unfrozen(dir: &Path) -> Result<(), AdmissionError> {
     match frozen::is_frozen(dir) {
         Ok(false) => Ok(()),
-        Ok(true) => Err("hive_frozen: review the tripwire in Hive Manager".into()),
+        Ok(true) => Err(AdmissionError::Frozen),
         Err(error) => {
             tracing::warn!(%error, "Tripwire marker could not be checked");
-            Err("hive_frozen: tripwire state is unavailable".into())
+            Err(AdmissionError::Unavailable)
         }
     }
 }

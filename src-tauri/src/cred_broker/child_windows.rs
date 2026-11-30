@@ -1,6 +1,6 @@
 //! Native console child with explicit hidden startup and a three-handle inherit list.
 
-use super::{Failure, Result};
+use super::{Failure, HostEnvironment, Result};
 use crate::transport::process::ProcessTree;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -49,6 +49,7 @@ pub(super) fn spawn(
     exe: &Path,
     cwd: &Path,
     args: &[OsString],
+    host: &HostEnvironment,
     env: &str,
     secret: &str,
 ) -> io::Result<(Child, File, File)> {
@@ -66,8 +67,7 @@ pub(super) fn spawn(
     let exe_name = nul_terminated(exe.as_os_str())?;
     let cwd = nul_terminated(cwd.as_os_str())?;
     let mut line = command_line(exe.as_os_str(), args)?;
-    let mut environment = nul_terminated(OsStr::new(&format!("{env}={secret}")))?;
-    environment.push(0);
+    let environment = environment_block(host, env, secret)?;
 
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -109,6 +109,23 @@ pub(super) fn spawn(
         }
         Ok((Child { process, tree }, stdout, stderr))
     }
+}
+
+fn environment_block(host: &HostEnvironment, name: &str, secret: &str) -> io::Result<Vec<u16>> {
+    let mut vars: Vec<_> = host
+        .iter()
+        .chain(std::iter::once((name, OsStr::new(secret))))
+        .collect();
+    vars.sort_unstable_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in vars {
+        let mut assignment = OsString::from(name);
+        assignment.push("=");
+        assignment.push(value);
+        block.extend(nul_terminated(&assignment)?);
+    }
+    block.push(0);
+    Ok(block)
 }
 
 fn pipe(parent_reads: bool) -> io::Result<(File, File)> {

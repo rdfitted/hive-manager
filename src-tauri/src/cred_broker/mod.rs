@@ -9,6 +9,7 @@ mod profile;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod ticket;
 #[cfg(test)]
 pub(crate) use tests::run_prod_write_fixture;
 
@@ -310,6 +311,7 @@ impl<'a> Broker<'a> {
             &matched.executable,
             &matched.cwd,
             &invocation.args,
+            &self.context.child_environment,
             &matched.profile.child_env,
             &secret,
             patterns,

@@ -1,20 +1,13 @@
 //! Authenticated, single-use encryption for the loopback credential request.
 
-use super::{approval, Failure, Result};
+use super::{approval, ticket, Failure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ring::{aead, agreement, hkdf, rand::SystemRandom, signature};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const HANDSHAKE_TTL: Duration = Duration::from_secs(15);
-const MAX_HANDSHAKES: usize = 128;
-const DOMAIN: &str = "hive.credential-broker.channel.v1";
+const DOMAIN: &str = "hive.credential-broker.channel.v2";
 const MAX_SEALED_BYTES: usize = 128 * 1024 + 1024;
-
-static PENDING: LazyLock<Mutex<HashMap<Uuid, Pending>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +21,7 @@ pub(crate) struct Hello {
 pub(crate) struct Challenge {
     id: Uuid,
     server_key: [u8; 32],
+    ticket: String,
     signature: Vec<u8>,
 }
 
@@ -36,12 +30,18 @@ pub(crate) struct Challenge {
 pub(crate) struct Sealed {
     id: Uuid,
     encoded: String,
+    ticket: String,
 }
 
-struct Pending {
-    session: String,
-    key: aead::LessSafeKey,
-    expires: Instant,
+pub(super) struct Opened {
+    pub(super) payload: Vec<u8>,
+    proof: ticket::Proof,
+}
+
+impl Opened {
+    pub(super) fn claim_after_authentication(&self, session: &str, seat: &str) -> Result<()> {
+        ticket::claim_authenticated(session, seat, self.proof)
+    }
 }
 
 pub(super) struct Client {
@@ -74,15 +74,19 @@ impl Client {
     ) -> Result<Sealed> {
         let material = transcript(session, &self.hello, &challenge)?;
         signature::UnparsedPublicKey::new(&signature::ED25519, pinned_key)
-            .verify(&material, &challenge.signature)
+            .verify(
+                &signed_material(&material, &challenge.ticket)?,
+                &challenge.signature,
+            )
             .map_err(|_| Failure::AppUnavailable)?;
 
-        let key = derive_key(self.private, &challenge.server_key, &material)?;
+        let key = aead_key(&derive_key(self.private, &challenge.server_key, &material)?)?;
         key.seal_in_place_append_tag(nonce(), aad(challenge.id), &mut payload)
             .map_err(|_| Failure::AppUnavailable)?;
         Ok(Sealed {
             id: challenge.id,
             encoded: STANDARD.encode(payload),
+            ticket: challenge.ticket,
         })
     }
 }
@@ -92,49 +96,40 @@ pub(super) fn challenge(session: &str, hello: &Hello) -> Result<Challenge> {
     let mut challenge = Challenge {
         id: Uuid::new_v4(),
         server_key,
+        ticket: String::new(),
         signature: Vec::new(),
     };
     let material = transcript(session, hello, &challenge)?;
     let key = derive_key(private, &hello.client_key, &material)?;
-    challenge.signature = approval::sign_response(&material)?;
-    let now = Instant::now();
-    let mut pending = PENDING.lock().map_err(|_| Failure::AppUnavailable)?;
-    pending.retain(|_, entry| entry.expires > now);
-    if pending.len() >= MAX_HANDSHAKES {
-        return Err(Failure::AppUnavailable);
-    }
-    pending.insert(
-        challenge.id,
-        Pending {
-            session: session.to_owned(),
-            key,
-            expires: now + HANDSHAKE_TTL,
-        },
-    );
+    challenge.ticket = ticket::issue(session, challenge.id, key)?;
+    challenge.signature = approval::sign_response(&signed_material(&material, &challenge.ticket)?)?;
     Ok(challenge)
 }
 
-pub(super) fn open(session: &str, sealed: Sealed) -> Result<Vec<u8>> {
+pub(super) fn open(session: &str, sealed: Sealed) -> Result<Opened> {
     if sealed.encoded.len() > MAX_SEALED_BYTES.div_ceil(3) * 4 {
         return Err(Failure::Usage);
     }
+    let (key, proof) = ticket::open(session, sealed.id, &sealed.ticket)?;
     let mut payload = STANDARD
         .decode(sealed.encoded)
         .map_err(|_| Failure::ContextInvalid)?;
-    let mut pending = PENDING.lock().map_err(|_| Failure::AppUnavailable)?;
-    let entry = pending
-        .get(&sealed.id)
-        .filter(|entry| entry.session == session && entry.expires > Instant::now())
-        .ok_or(Failure::ContextInvalid)?;
-    let length = entry
-        .key
+    let length = aead_key(&key)?
         .open_in_place(nonce(), aad(sealed.id), &mut payload)
         .map_err(|_| Failure::ContextInvalid)?
         .len();
-    // Consume only a correctly authenticated message, before it can reach the broker.
-    pending.remove(&sealed.id);
     payload.truncate(length);
-    Ok(payload)
+    Ok(Opened { payload, proof })
+}
+
+fn signed_material(transcript: &[u8], ticket: &str) -> Result<Vec<u8>> {
+    serde_json::to_vec(&(transcript, ticket)).map_err(|_| Failure::AppUnavailable)
+}
+
+fn aead_key(bytes: &[u8; 32]) -> Result<aead::LessSafeKey> {
+    aead::UnboundKey::new(&aead::AES_256_GCM, bytes)
+        .map(aead::LessSafeKey::new)
+        .map_err(|_| Failure::AppUnavailable)
 }
 
 fn transcript(session: &str, hello: &Hello, challenge: &Challenge) -> Result<Vec<u8>> {
@@ -160,7 +155,7 @@ fn derive_key(
     private: agreement::EphemeralPrivateKey,
     public: &[u8; 32],
     transcript: &[u8],
-) -> Result<aead::LessSafeKey> {
+) -> Result<[u8; 32]> {
     let public = agreement::UnparsedPublicKey::new(&agreement::X25519, public);
     agreement::agree_ephemeral(private, &public, |secret| {
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, transcript);
@@ -169,7 +164,9 @@ fn derive_key(
         let key = key
             .expand(&info, &aead::AES_256_GCM)
             .map_err(|_| Failure::AppUnavailable)?;
-        Ok(aead::LessSafeKey::new(aead::UnboundKey::from(key)))
+        let mut bytes = [0; 32];
+        key.fill(&mut bytes).map_err(|_| Failure::AppUnavailable)?;
+        Ok(bytes)
     })
     .map_err(|_| Failure::AppUnavailable)?
 }
@@ -203,8 +200,38 @@ mod tests {
         let encoded = serde_json::to_string(&sealed).unwrap();
         assert!(!encoded.contains(std::str::from_utf8(marker).unwrap()));
         assert!(open("different-session", serde_json::from_str(&encoded).unwrap()).is_err());
-        assert_eq!(open("fixture-session", sealed).unwrap(), marker);
-        assert!(open("fixture-session", serde_json::from_str(&encoded).unwrap()).is_err());
+        let request = open("fixture-session", sealed).unwrap();
+        assert_eq!(request.payload, marker);
+        assert!(request
+            .claim_after_authentication("fixture-session", "fixture-seat")
+            .is_ok());
+        let replay = open("fixture-session", serde_json::from_str(&encoded).unwrap()).unwrap();
+        assert!(replay
+            .claim_after_authentication("fixture-session", "fixture-seat")
+            .is_err());
+    }
+
+    #[test]
+    fn abandoned_public_challenges_do_not_consume_broker_capacity() {
+        for _ in 0..192 {
+            let abandoned = Client::start().unwrap();
+            assert!(challenge("capacity-fixture", abandoned.hello()).is_ok());
+        }
+        let client = Client::start().unwrap();
+        let reply = challenge("capacity-fixture", client.hello()).unwrap();
+        let sealed = client
+            .seal(
+                "capacity-fixture",
+                reply,
+                &approval::public_key().unwrap(),
+                vec![0],
+            )
+            .unwrap();
+        let request = open("capacity-fixture", sealed).unwrap();
+        assert_eq!(request.payload, [0]);
+        assert!(request
+            .claim_after_authentication("capacity-fixture", "fixture-seat")
+            .is_ok());
     }
 
     #[test]

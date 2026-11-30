@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use self::manager_launch::LaunchPreparation;
 use super::output_ring::{clamp_replay_capacity, OutputSnapshot, DEFAULT_REPLAY_CAPACITY};
 use super::session::{AgentRole, AgentStatus, PtyError, PtySession, read_from_reader};
 use crate::adapters::{pty_submit_policy, PtySubmitResult};
@@ -441,6 +442,7 @@ pub struct PtyManager {
     transports: RwLock<Option<Arc<crate::transport::TransportRegistry>>>,
     agent_transports: RwLock<HashMap<String, crate::domain::agent_transport::AgentTransports>>,
     starting_transports: RwLock<HashMap<String, Arc<dyn crate::transport::AgentTransport>>>,
+    preparing_launches: Mutex<HashSet<String>>,
     transport_shutdown: AtomicBool,
     heartbeat_credentials: RwLock<HashMap<String, HeartbeatCredential>>,
     heartbeat_verify_when_present: RwLock<HashMap<String, bool>>,
@@ -483,6 +485,7 @@ impl PtyManager {
             transports: RwLock::new(None),
             agent_transports: RwLock::new(HashMap::new()),
             starting_transports: RwLock::new(HashMap::new()),
+            preparing_launches: Mutex::new(HashSet::new()),
             transport_shutdown: AtomicBool::new(false),
             heartbeat_credentials: RwLock::new(HashMap::new()),
             heartbeat_verify_when_present: RwLock::new(HashMap::new()),
@@ -700,6 +703,7 @@ impl PtyManager {
         args: &[&str],
         launch: Option<&ManagedSeatLaunch<'_>>,
         cwd: Option<&str>,
+        preparation: LaunchPreparation<'_>,
     ) -> Result<String, PtyError> {
         use crate::transport::AgentTransport;
         let registry = self.transport_registry().ok_or_else(|| {
@@ -725,6 +729,7 @@ impl PtyManager {
         let transport = crate::transport::codex::CodexTransport::new(options, &registry);
         self.begin_transport_start(&id, transport.clone(), &registry)
             .map_err(PtyError::CreateError)?;
+        drop(preparation);
         let result = (|| {
             // Protocol initialize and initial input never hold the global PTY guard.
             self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
@@ -775,6 +780,7 @@ impl PtyManager {
         args: &[&str],
         launch: Option<&ManagedSeatLaunch<'_>>,
         cwd: Option<&str>,
+        preparation: LaunchPreparation<'_>,
     ) -> Result<String, PtyError> {
         use crate::transport::AgentTransport;
         let registry = self.transport_registry().ok_or_else(|| {
@@ -800,6 +806,7 @@ impl PtyManager {
         let transport = crate::transport::claude::ClaudeTransport::new(options, &registry);
         self.begin_transport_start(&id, transport.clone(), &registry)
             .map_err(PtyError::CreateError)?;
+        drop(preparation);
         let result = (|| {
             // Protocol initialize and initial input never hold the global PTY guard.
             self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
@@ -1009,34 +1016,21 @@ impl PtyManager {
     }
 
     fn check_input_state(dir: Option<&Path>) -> Result<(), PtyError> {
-        dir.map_or(Ok(()), tripwire::ensure_unfrozen).map_err(PtyError::CreateError)
+        dir.map_or(Ok(()), tripwire::ensure_unfrozen).map_err(|error| match error {
+            tripwire::AdmissionError::Frozen => PtyError::HiveFrozen,
+            tripwire::AdmissionError::Unavailable => PtyError::CreateError(error.to_string()),
+        })
     }
 
     pub(crate) fn ensure_input_unfrozen(&self, id: &str) -> Result<(), PtyError> {
         Self::check_input_state(self.input_state_dir(id)?.as_deref())
     }
 
-    fn launch_protocol(
-        &self,
-        id: &str,
-        role: &AgentRole,
-        command: &str,
-        args: &[&str],
-        cwd: Option<&str>,
-        launch: Option<&ManagedSeatLaunch<'_>>,
-    ) -> Option<Result<String, PtyError>> {
-        use crate::domain::agent_transport::{selected_transport, AgentTransportKind};
-        let session_id = managed_session_id(id)?;
-        let enabled = self.agent_transports.read().get(session_id).cloned().unwrap_or_default();
-        let args = launch.map_or(args, |launch| launch.attachment.caller_args.as_slice());
-        Some(match selected_transport(&enabled, command, role)? {
-            AgentTransportKind::CodexAppServer => {
-                self.create_codex_session(id.to_owned(), role.clone(), command, args, launch, cwd)
-            }
-            AgentTransportKind::ClaudeStreamJson => {
-                self.create_claude_session(id.to_owned(), role.clone(), command, args, launch, cwd)
-            }
-        })
+    pub(crate) fn ensure_session_input_unfrozen(&self, session_id: &str) -> Result<(), PtyError> {
+        let Some(projects) = self.guarded_projects.get() else { return Ok(()) };
+        let project = projects(session_id)
+            .ok_or_else(|| PtyError::CreateError("Cannot resolve the session's tripwire state".into()))?;
+        Self::check_input_state(Some(&tripwire::state_dir(&project, session_id)))
     }
 
     pub fn create_session(
@@ -1052,9 +1046,20 @@ impl PtyManager {
         crate::instance::refuse("agent spawn").map_err(PtyError::CreateError)?;
         let state_dir = self.input_state_dir(&id)?;
         Self::check_input_state(state_dir.as_deref())?;
+        let protocol = self.selected_protocol(&id, &role, command);
+        let preparation = self.reserve_launch(&id, protocol.is_some())?;
+        Self::check_input_state(state_dir.as_deref())?;
         let attachment = self.guard_launch_attachment(&id, command, args, cwd)?;
-        if let Some(result) = self.launch_protocol(&id, &role, command, args, cwd, attachment.as_ref()) {
-            return result;
+        if let Some(protocol) = protocol {
+            use crate::domain::agent_transport::AgentTransportKind;
+            let launch = attachment.as_ref();
+            let args = launch.map_or(args, |launch| launch.attachment.caller_args.as_slice());
+            return match protocol {
+                AgentTransportKind::CodexAppServer =>
+                    self.create_codex_session(id, role, command, args, launch, cwd, preparation),
+                AgentTransportKind::ClaudeStreamJson =>
+                    self.create_claude_session(id, role, command, args, launch, cwd, preparation),
+            };
         }
         let guard_pty_args = attachment.as_ref().map(|launch| launch.attachment.pty_args());
         let args = guard_pty_args.as_deref().unwrap_or(args);
@@ -1087,37 +1092,7 @@ impl PtyManager {
         // #466: file and roster reads, before the lifecycle lock other spawns wait on.
         let trust_flags = self.spawn_trust_args(command, &id, cwd, &agent_store::store_dir_for(&id), args);
         let mut construction_cleanup = None;
-        let mut lifecycle_guard = self.lifecycle.lock();
-        loop {
-            if self.starting_transports.read().contains_key(&id) || self.protocol_agent(&id).is_some() {
-                return Err(PtyError::CreateError(format!("Agent runtime already exists: {id}")));
-            }
-            let existing = { self.sessions.read().get(&id).cloned() };
-            let Some(existing) = existing else { break; };
-            if existing.is_alive() {
-                return Err(PtyError::CreateError(format!(
-                    "PTY session already exists: {id}"
-                )));
-            }
-
-            // Evaluator/prince respawns intentionally reuse their stable ID after exit.
-            // Reap that dead handle, while still rejecting a live same-ID replacement.
-            existing.kill()?;
-            {
-                let mut sessions = self.sessions.write();
-                if sessions.get(&id).is_some_and(|current| Arc::ptr_eq(current, &existing)) {
-                    sessions.remove(&id);
-                    self.revoke_seat_credentials(&id);
-                    self.instances.write().remove(&id);
-                }
-            }
-            drop(lifecycle_guard);
-            self.release_session_master(&existing);
-            drop(existing);
-            lifecycle_guard = self.lifecycle.lock();
-            // A concurrent creator may have published while the old reader
-            // drained. Recheck admission rather than overwriting its instance.
-        }
+        let lifecycle_guard = self.lifecycle.lock();
 
         // #207: give this agent its own CLI state store before spawning. Codex keeps its
         // SQLite state in one directory shared by every process that inherits the
@@ -1207,6 +1182,7 @@ impl PtyManager {
             self.record_spawn_cwd(&id, cwd);
             self.pty_sizes.write().insert(id.clone(), (cols, rows));
         }
+        drop(preparation);
 
         // Start the output reader thread.
         //
@@ -1485,6 +1461,9 @@ impl PtyManager {
                 || expected_input.is_some_and(|revision| self.input_fence(id).is_none_or(|(_, current)| current != revision)) {
                 return Ok(false);
             }
+            if self.preparing_launches.lock().contains(id) {
+                return Err(PtyError::CreateError("Seat launch is being prepared; retry stop".into()));
+            }
             self.starting_transports.read().get(id).cloned()
         };
         if let Some(starting) = &starting { starting.stop_sync().map_err(PtyError::CreateError)?; }
@@ -1494,6 +1473,9 @@ impl PtyManager {
         if expected.is_some_and(|instance| self.instance_id(id) != Some(instance))
                 || expected_input.is_some_and(|revision| self.input_fence(id).is_none_or(|(_, current)| current != revision)) {
             return Ok(false);
+        }
+        if self.preparing_launches.lock().contains(id) {
+            return Err(PtyError::CreateError("Seat launch is being prepared; retry stop".into()));
         }
         if let Some(registry)=self.transport_registry() {
             if let Some((session_id,_))=registry.get_agent(id) {
@@ -1662,6 +1644,8 @@ impl Default for PtyManager {
     }
 }
 
+#[path = "manager_launch.rs"]
+mod manager_launch;
 #[path = "manager_trust.rs"]
 pub mod manager_trust; // #466 accessors for the trust-prompt sweep
 
@@ -1670,6 +1654,35 @@ mod cross_platform_spawn_tests {
     use super::{AgentRole, PtyManager};
     #[cfg(windows)]
     use std::{sync::{mpsc, Arc}, thread, time::Duration};
+
+    #[test]
+    fn review_round_two_duplicate_spawn_stops_before_guard_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = PtyManager::new();
+        let session = "3dc17391-88d6-46c7-93ba-037f37d36894";
+        let id = format!("{session}-worker-1");
+        let role = AgentRole::Worker { index: 1, parent: None };
+        manager.create_session(id.clone(), role.clone(), "claude", &[], None, 80, 24).unwrap();
+        let instance = manager.instance_id(&id);
+        let project = temp.path().to_path_buf();
+        manager.set_session_projects(std::sync::Arc::new(move |id| (id == session).then(|| project.clone())));
+        manager.attach_managed_guard();
+
+        let pty_duplicate = manager.create_session(
+            id.clone(), role.clone(), "unsupported-fixture", &[], None, 80, 24,
+        ).unwrap_err();
+        assert!(pty_duplicate.to_string().contains("PTY session already exists"), "{pty_duplicate}");
+        manager.configure_transports(session, [
+            crate::domain::agent_transport::AgentTransportKind::CodexAppServer,
+        ].into_iter().collect());
+        let protocol_duplicate = manager.create_session(
+            id.clone(), role, "codex", &[], None, 80, 24,
+        ).unwrap_err();
+        assert!(protocol_duplicate.to_string().contains("PTY session already exists"), "{protocol_duplicate}");
+        assert_eq!(manager.instance_id(&id), instance);
+        assert!(!crate::session::tripwire::state_dir(temp.path(), session).exists());
+        manager.kill(&id).unwrap();
+    }
 
     #[test]
     fn seat_uses_managed_guard_requires_mode_attachment_and_managed_id() {

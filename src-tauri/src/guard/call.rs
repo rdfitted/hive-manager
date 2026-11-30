@@ -95,14 +95,17 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or("payload_invalid")?;
-    let (access, input) = if matches!(tool, "Bash" | "exec_command" | "run_command") {
+    let (access, input) = if matches!(
+        tool,
+        "Bash" | "PowerShell" | "Monitor" | "exec_command" | "run_command"
+    ) {
         let command = field(args, &["command", "CommandLine"]).ok_or("payload_invalid")?;
         (Access::Write, Input::Command(command.into()))
     } else if tool == "apply_patch" {
         let patch = field(args, &["command", "patch", "input"]).ok_or("payload_invalid")?;
         (Access::Write, Input::Paths(patch_paths(patch)?))
     } else {
-        normalize_action(tool, args)?
+        normalize_action(vendor, tool, args)?
     };
     Ok(Call {
         tool: tool.into(),
@@ -122,6 +125,7 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
 }
 
 fn normalize_action(
+    vendor: Vendor,
     tool: &str,
     args: &Map<String, Value>,
 ) -> Result<(Access, Input), &'static str> {
@@ -136,6 +140,7 @@ fn normalize_action(
         | "view_file"
         | "view_file_outline"
         | "view_code_item"
+        | "ls"
         | "list_dir"
         | "list_directory"
         | "list_directory_with_sizes"
@@ -145,6 +150,8 @@ fn normalize_action(
         | "grep"
         | "grep_search"
         | "find_by_name"
+        | "search_directory"
+        | "find_file"
         | "search_files"
         | "notebookread" => (Access::Read, false),
         "edit"
@@ -171,18 +178,89 @@ fn normalize_action(
         {
             (Access::Read, true)
         }
+        name if !mcp => vendor_action(vendor, name, args)?,
         _ => return Err("tool_unsupported"),
     };
     let scan_references = mcp || path_optional || access == Access::Read;
     let mut input = structured::scan(args, mcp, scan_references)?;
     if input.paths.is_empty() && !path_optional && !mcp {
-        if matches!(name, "glob" | "grep") {
+        if matches!(name, "glob" | "grep" | "ls") {
             input.paths.push(".".into());
         } else {
             return Err("payload_invalid");
         }
     }
     Ok((access, Input::Structured(input)))
+}
+
+fn vendor_action(
+    vendor: Vendor,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<(Access, bool), &'static str> {
+    let access = match vendor {
+        Vendor::Claude => match name {
+            "webfetch"
+            | "websearch"
+            | "lsp"
+            | "listagents"
+            | "listmcpresourcestool"
+            | "readmcpresourcetool"
+            | "listplugins"
+            | "listskills"
+            | "searchplugins"
+            | "searchskills"
+            | "waitformcpservers"
+            | "taskoutput" => Access::Read,
+            "enterplanmode"
+            | "exitplanmode"
+            | "reportfindings"
+            | "sendmessage"
+            | "askuserquestion"
+            | "subagenthandback"
+            | "suggestplugininstall" => Access::Write,
+            "workflow" | "repl" | "enterworktree" | "exitworktree" | "taskstop" | "skill"
+            | "remotetrigger" | "croncreate" | "crondelete" | "schedulewakeup" => {
+                return Err("command_ambiguous");
+            }
+            "cronlist" => Access::Read,
+            _ => return Err("tool_unsupported"),
+        },
+        Vendor::Codex => match name {
+            "websearch"
+            | "web_search"
+            | "view_image"
+            | "list_mcp_resources"
+            | "list_mcp_resource_templates"
+            | "read_mcp_resource"
+            | "list_agents"
+            | "search_tool_bm25" => Access::Read,
+            "request_user_input" | "send_input" | "resume_agent" | "close_agent" => Access::Write,
+            "write_stdin" => {
+                if args
+                    .get("chars")
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty)
+                {
+                    Access::Read
+                } else {
+                    return Err("command_ambiguous");
+                }
+            }
+            _ => return Err("tool_unsupported"),
+        },
+        Vendor::Agy => match name {
+            "search_web" | "read_url_content" | "list_permissions" => Access::Read,
+            "ask_question" | "ask_permission" | "send_message" | "generate_image" => Access::Write,
+            "manage_task" | "manage_subagents" => match field(args, &["Action", "action"]) {
+                Some("list" | "status") => Access::Read,
+                _ => return Err("command_ambiguous"),
+            },
+            "schedule" | "define_subagent" => return Err("command_ambiguous"),
+            _ => return Err("tool_unsupported"),
+        },
+    };
+    Ok((access, true))
 }
 
 fn patch_paths(patch: &str) -> Result<Vec<String>, &'static str> {
