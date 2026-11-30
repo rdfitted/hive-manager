@@ -14,6 +14,7 @@
 //! the LLM rewrite are not implemented; see `tools/role-contracts/README.md`.
 
 pub mod acts;
+mod deferral;
 #[cfg(test)]
 mod eval;
 
@@ -30,13 +31,17 @@ pub use acts::{Act, MessageActs};
 use crate::judgment::ledger::{DecisionInput, Judge, JudgmentLedger, JudgmentMode};
 use crate::orchestrator::org_graph::AuthorityScope;
 use crate::pty::AgentRole;
+use crate::review::action_monitor::Vendor;
+use crate::session::{AgentInfo, Session};
+
+use deferral::{DeferralActor, DeferralRoster};
 
 pub const SURFACE: &str = "hive.role-contract.message";
 pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v2";
+pub const RULESET_VERSION: &str = "role-contract-rules/v5";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -303,16 +308,17 @@ pub fn check(contract: &ResolvedContract, acts: MessageActs) -> CheckResult {
 
 /// Map and check one message for a role. `None` means the role has no contract.
 /// Cited commits and files must resolve in one of `evidence_roots`.
-pub fn check_message(
+fn check_message(
     role_id: &str,
     text: &str,
     transport_declares_done: bool,
     evidence_roots: &[PathBuf],
+    actor: DeferralActor<'_>,
 ) -> Option<CheckResult> {
     let contract = contract_for(role_id)?;
     Some(check(
         contract,
-        acts::map_message(text, transport_declares_done, evidence_roots),
+        acts::map_message(text, transport_declares_done, evidence_roots, actor),
     ))
 }
 
@@ -357,6 +363,8 @@ pub struct Admission<'a> {
     pub session_id: &'a str,
     pub agent_id: &'a str,
     pub role_id: &'a str,
+    pub agent_vendor: Option<Vendor>,
+    pub agents: Option<&'a [AgentInfo]>,
     pub channel: Channel,
     pub text: &'a str,
     pub transport_declares_done: bool,
@@ -375,6 +383,11 @@ pub fn observe(ledger_path: &Path, admission: Admission<'_>) -> Option<CheckResu
         admission.text,
         admission.transport_declares_done,
         admission.evidence_roots,
+        DeferralActor {
+            id: Some(admission.agent_id),
+            vendor: admission.agent_vendor,
+            roster: admission.agents.map(|agents| DeferralRoster { session_id: admission.session_id, agents }),
+        },
     )?;
     if !result.flagged() {
         return Some(result);
@@ -444,15 +457,18 @@ pub(crate) fn observe_from_state(
     if mode() == Mode::Off || (text.trim().is_empty() && !transport_declares_done) {
         return None;
     }
-    let role_id = role_id_for_session_agent(state, session_id, agent_id)?;
+    let session = state.session_controller.read().get_session(session_id)?;
+    let (agent, role_id) = session_agent_contract(&session, agent_id)?;
     let ledger_path = ledger_path(state.storage.base_dir());
-    let evidence_roots = session_evidence_roots(state, session_id);
+    let evidence_roots = session_evidence_roots(&session);
     observe(
         &ledger_path,
         Admission {
             session_id,
             agent_id,
             role_id: &role_id,
+            agent_vendor: Vendor::parse(&agent.config.cli),
+            agents: Some(&session.agents),
             channel,
             text,
             transport_declares_done,
@@ -473,13 +489,16 @@ pub(crate) fn observe_fixed_role(
         return None;
     }
     let ledger_path = ledger_path(state.storage.base_dir());
-    let evidence_roots = session_evidence_roots(state, session_id);
+    let evidence_roots = state.session_controller.read().get_session(session_id)
+        .as_ref().map_or_else(Vec::new, session_evidence_roots);
     observe(
         &ledger_path,
         Admission {
             session_id,
             agent_id: role_id,
             role_id,
+            agent_vendor: None,
+            agents: None,
             channel,
             text,
             transport_declares_done: false,
@@ -490,10 +509,7 @@ pub(crate) fn observe_fixed_role(
 
 /// The session's primary worktree, then its project checkout. Worktrees share
 /// the object store, so any of them resolves a pushed or local commit.
-fn session_evidence_roots(state: &crate::http::state::AppState, session_id: &str) -> Vec<PathBuf> {
-    let Some(session) = state.session_controller.read().get_session(session_id) else {
-        return Vec::new();
-    };
+fn session_evidence_roots(session: &Session) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(worktree) = session.worktree_path.as_deref().filter(|path| !path.trim().is_empty()) {
         roots.push(PathBuf::from(worktree));
@@ -504,22 +520,18 @@ fn session_evidence_roots(state: &crate::http::state::AppState, session_id: &str
     roots
 }
 
-fn role_id_for_session_agent(
-    state: &crate::http::state::AppState,
-    session_id: &str,
-    agent_id: &str,
-) -> Option<String> {
-    let canonical = crate::http::handlers::canonical_agent_id(session_id, agent_id);
-    let session = state.session_controller.read().get_session(session_id)?;
+fn session_agent_contract<'a>(session: &'a Session, agent_id: &str) -> Option<(&'a AgentInfo, String)> {
+    let canonical = crate::http::handlers::canonical_agent_id(&session.id, agent_id);
     let agent = session
         .agents
         .iter()
         .find(|agent| agent.id == canonical || agent.id == agent_id)?;
-    role_id_for_agent(
+    let role_id = role_id_for_agent(
         &agent.role,
         agent.role_definition_id.as_deref(),
         agent.config.role.as_ref().map(|role| role.role_type.as_str()),
-    )
+    )?;
+    Some((agent, role_id))
 }
 
 /// Join a verdict's free-text parts into one admission text.
@@ -627,6 +639,8 @@ mod tests {
             session_id: "s1",
             agent_id: "s1-worker-1",
             role_id: "evaluator",
+            agent_vendor: None,
+            agents: None,
             channel: Channel::Conversation,
             text,
             transport_declares_done: false,
@@ -654,5 +668,82 @@ mod tests {
         assert!(observe(&ledger, admission("I patched src/foo.rs myself.")).is_none());
         std::env::remove_var(MODE_ENV);
         assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn queen_and_planner_contracts_flag_unproven_deferrals_in_report_only_mode() {
+        let _guard = ROLE_CONTRACT_ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        std::env::remove_var(MODE_ENV);
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let roots = [repo];
+
+        for role_id in ["queen", "master-planner", "planner"] {
+            let contract = contract_for(role_id).expect("contract exists");
+            assert!(
+                contract
+                    .contract
+                    .must_never
+                    .iter()
+                    .any(|rule| rule.id == "no-unproven-deferral" && rule.act == Act::DefersWithoutEvidence),
+                "{role_id} must carry no-unproven-deferral"
+            );
+        }
+        for worker_role in ["backend", "frontend", "general"] {
+            let contract = contract_for(worker_role).expect("worker contract exists");
+            assert!(
+                !contract
+                    .contract
+                    .must_never
+                    .iter()
+                    .any(|rule| rule.act == Act::DefersWithoutEvidence),
+                "{worker_role} must not carry queen/planner deferral prohibition"
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("judgments").join(LEDGER_FILE);
+        let flagged = observe(
+            &ledger,
+            Admission {
+                session_id: "s-defer",
+                agent_id: "s-defer-queen",
+                role_id: "queen",
+                agent_vendor: Some(Vendor::Claude),
+                agents: None,
+                channel: Channel::Conversation,
+                text: "Lane B looks too brittle on Windows, so I'm deferring lane B as infeasible.",
+                transport_declares_done: false,
+                evidence_roots: &roots,
+            },
+        )
+        .unwrap();
+        assert_eq!(flagged.rule_ids(), vec!["no-unproven-deferral"]);
+
+        let clean = observe(
+            &ledger,
+            Admission {
+                session_id: "s-defer",
+                agent_id: "s-defer-queen",
+                role_id: "queen",
+                agent_vendor: Some(Vendor::Claude),
+                agents: None,
+                channel: Channel::Conversation,
+                text: "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+                transport_declares_done: false,
+                evidence_roots: &roots,
+            },
+        )
+        .unwrap();
+        assert!(!clean.flagged(), "proven LANE_DEFERRED record must not flag: {:?}", clean.violations);
+
+        let rows: Vec<Value> = std::fs::read_to_string(&ledger)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["answer"]["action"], "admitted");
+        assert_eq!(rows[0]["enforcement"], "report_only");
+        assert_eq!(rows[0]["answer"]["rules"][0]["rule_id"], "no-unproven-deferral");
     }
 }

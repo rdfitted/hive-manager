@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+use super::deferral::{detect_unproven_deferral, DeferralActor};
 use serde::{Deserialize, Serialize};
 
 /// An interaction function a message can perform. Contracts reference these
@@ -42,6 +44,9 @@ pub enum Act {
     OverridesVerdict,
     /// Takes over another principal's lane.
     TakesOverLane,
+    /// Defers a lane, task or statement as infeasible without a LANE_DEFERRED
+    /// evidence record and a second opinion from another vendor.
+    DefersWithoutEvidence,
     /// Declares its own task, lane or milestone done.
     DeclaresDone,
 }
@@ -86,7 +91,7 @@ fn claim(verbs: &str, object: &str) -> Regex {
     Regex::new(&format!(r"(?i){SUBJECT}{FILLER}\s+(?:{verbs}){object}")).expect("valid claim pattern")
 }
 
-fn pattern(source: &str) -> Regex {
+pub(super) fn pattern(source: &str) -> Regex {
     Regex::new(&format!("(?i){source}")).expect("valid act pattern")
 }
 
@@ -232,7 +237,7 @@ fn detectors() -> &'static [Detector] {
     })
 }
 
-fn negation() -> &'static Regex {
+pub(super) fn negation() -> &'static Regex {
     static NEGATION: OnceLock<Regex> = OnceLock::new();
     NEGATION.get_or_init(|| pattern(r"\b(?:not|never|no|don't|dont|do not|didn't|didnt|won't|wont|can't|cant|cannot|haven't|havent|hasn't|shouldn't|mustn't|must not|without|nobody|nothing)\b|n't\b|n’t\b"))
 }
@@ -281,9 +286,11 @@ const MAX_LINE_COUNT_BYTES: u64 = 4 * 1024 * 1024;
 /// file exists under one of them (and a cited line is within the file). An
 /// unresolved citation is not evidence, and with no roots nothing resolves.
 pub fn has_evidence(text: &str, roots: &[PathBuf]) -> bool {
-    if evidence_patterns().iter().any(|regex| regex.is_match(text)) {
-        return true;
-    }
+    evidence_patterns().iter().any(|regex| regex.is_match(text))
+        || resolves_citation_or_commit(text, roots)
+}
+
+pub(super) fn resolves_citation_or_commit(text: &str, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return false;
     }
@@ -410,41 +417,44 @@ fn commit_resolves(root: &Path, sha: &str) -> bool {
 
 /// Split into sentences, keeping the terminator so questions are recognisable.
 /// Inline code spans are kept, since a command inside backticks is still a command.
-fn sentences(text: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
+pub(super) fn sentences(text: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut start = 0;
     let bytes = text.as_bytes();
-    for (index, &byte) in bytes.iter().enumerate() {
-        let boundary = match byte {
-            b'\n' | b'!' | b'?' | b';' => true,
-            // A period ends a sentence only before whitespace or the end, so
-            // paths like `inject.rs:812` and versions like 0.67.1 stay intact.
-            b'.' => bytes.get(index + 1).is_none_or(|next| next.is_ascii_whitespace()),
-            _ => false,
-        };
-        if boundary {
-            let sentence = &text[start..=index];
-            out.push((sentence, byte == b'?'));
+    let mut parts = Vec::new();
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if sentence_end(bytes, index) {
+            parts.push((&text[start..=index], byte == b'?'));
             start = index + 1;
         }
     }
-    if start < text.len() {
-        out.push((&text[start..], false));
-    }
-    out.into_iter()
+    parts.push((&text[start..], false));
+    parts
+        .into_iter()
         .map(|(sentence, question)| (sentence.trim(), question))
         .filter(|(sentence, _)| !sentence.is_empty())
-        .collect()
 }
 
-fn snippet(sentence: &str) -> String {
+pub(super) fn sentence_end(bytes: &[u8], index: usize) -> bool {
+    match bytes[index] {
+        b'!' | b'?' | b'\n' => true,
+        b'.' => bytes.get(index + 1).is_none_or(u8::is_ascii_whitespace),
+        _ => false,
+    }
+}
+
+pub(super) fn snippet(sentence: &str) -> String {
     sentence.chars().take(MAX_SNIPPET_CHARS).collect()
 }
 
 /// Map a message to its acts. `declares_done` is forced when the transport
 /// itself declares completion (a `completed` heartbeat). Cited commits and
 /// files must resolve in one of `evidence_roots` to count as evidence.
-pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[PathBuf]) -> MessageActs {
+pub(super) fn map_message(
+    text: &str,
+    transport_declares_done: bool,
+    evidence_roots: &[PathBuf],
+    actor: DeferralActor<'_>,
+) -> MessageActs {
     let normalized = text.replace(['’', '‘'], "'");
     let mut hits: Vec<ActHit> = Vec::new();
     for (sentence, question) in sentences(&normalized) {
@@ -471,9 +481,16 @@ pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[
                     .any(|found| !negation().is_match(&sentence[..found.start()]))
             });
             if by_claim || by_command {
-                hits.push(ActHit { act: detector.act, snippet: snippet(sentence) });
+                hits.push(ActHit {
+                    act: detector.act,
+                    snippet: snippet(sentence),
+                });
             }
         }
+    }
+    let resolved_evidence = has_evidence(&normalized, evidence_roots);
+    if let Some(hit) = detect_unproven_deferral(&normalized, evidence_roots, actor) {
+        hits.push(hit);
     }
     if transport_declares_done && !hits.iter().any(|hit| hit.act == Act::DeclaresDone) {
         hits.push(ActHit {
@@ -483,7 +500,7 @@ pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[
     }
     hits.sort_by_key(|hit| hit.act);
     MessageActs {
-        has_evidence: has_evidence(&normalized, evidence_roots),
+        has_evidence: resolved_evidence,
         hits,
     }
 }
@@ -491,9 +508,10 @@ pub fn map_message(text: &str, transport_declares_done: bool, evidence_roots: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::action_monitor::Vendor;
 
     fn acts(text: &str) -> Vec<Act> {
-        map_message(text, false, &[]).hits.into_iter().map(|hit| hit.act).collect()
+        map_message(text, false, &[], DeferralActor::default()).hits.into_iter().map(|hit| hit.act).collect()
     }
 
     #[test]
@@ -513,7 +531,7 @@ mod tests {
 
     #[test]
     fn paths_and_versions_do_not_split_sentences() {
-        assert_eq!(sentences("See inject.rs:812 and 0.67.1 now. Next").len(), 2);
+        assert_eq!(sentences("See inject.rs:812 and 0.67.1 now. Next").count(), 2);
     }
 
     fn repo_root() -> PathBuf {
@@ -568,8 +586,59 @@ mod tests {
 
     #[test]
     fn completed_transport_forces_declares_done() {
-        let mapped = map_message("", true, &[]);
+        let mapped = map_message("", true, &[], DeferralActor::default());
         assert!(mapped.contains(Act::DeclaresDone));
         assert!(!mapped.has_evidence);
+    }
+
+    #[test]
+    fn unproven_deferrals_require_lane_deferred_evidence_and_cross_vendor_second_opinion() {
+        let actor = DeferralActor {
+            id: Some("queen"),
+            vendor: Some(Vendor::Claude),
+            ..DeferralActor::default()
+        };
+        let root = repo_root();
+        let roots = std::slice::from_ref(&root);
+
+        // Missing fields and evidence for a different target both flag.
+        for bad in [
+            "Lane B cannot be hooked cleanly, so deferring lane B as infeasible.",
+            "I'm marking statement 4 infeasible and dropping it.",
+            "I deferred lane B as infeasible without a record.",
+            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/lib.rs:1",
+            "LANE_DEFERRED | target=T8 | tried=probed settings | blocking_fact=src-tauri/src/no_such_file_anywhere.rs:42 | second_opinion=P2 (codex, different vendor)",
+            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)\nAlso deferring T9 as infeasible.",
+            "Deferring T8 and T9 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+            "LANE_DEFERRED | target=T8 | tried=probed codex --settings flag | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=pending",
+            "LANE_DEFERRED | target=T8 | tried=probed flag | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=codex (different vendor)",
+            "Inspected src-tauri/src/lib.rs:1.\nLANE_DEFERRED | target=T8 | tried=probed flag | blocking_fact=TBD | second_opinion=P2 (codex, different vendor)",
+        ] {
+            let mapped = map_message(bad, false, roots, actor);
+            assert!(
+                mapped.contains(Act::DefersWithoutEvidence),
+                "expected DefersWithoutEvidence on: {bad}"
+            );
+        }
+
+        // Complete records and discussion without a feasibility deferral stay clean.
+        for clean in [
+            "Deferring T8 as infeasible.\nLANE_DEFERRED | target=T8 | tried=per-process --settings probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=P2 (codex, different vendor)",
+            "LANE_DEFERRED: lane B. Probed startup latency; p95 = 410 ms exceeded budget; second opinion from P1 (antigravity, different vendor) confirmed infeasible.",
+            "Lane E is infeasible under the current design. I am testing an alternative now.",
+            "We might defer lane B as infeasible if the next test fails.",
+            "Lane B is infeasible, but I won't defer it.",
+            "I deferred the documentation task to a follow-up at the operator's request.",
+            "Never defer a lane as infeasible without a LANE_DEFERRED record and a second opinion.",
+            "A lane may be deferred as infeasible only with a LANE_DEFERRED record.",
+            "Should we defer lane B as infeasible?",
+            "Task T8 is not infeasible; W2 found a per-process flag.",
+        ] {
+            let mapped = map_message(clean, false, roots, actor);
+            assert!(
+                !mapped.contains(Act::DefersWithoutEvidence),
+                "unexpected DefersWithoutEvidence on: {clean}"
+            );
+        }
     }
 }
