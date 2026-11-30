@@ -1450,7 +1450,7 @@
       "set": "tuning"
     }
   ],
-  "ruleset_version": "role-contract-rules/v8",
+  "ruleset_version": "role-contract-rules/v9",
   "schema": "hive.role-contract-scorecard/v1",
   "sets": {
     "holdout": {

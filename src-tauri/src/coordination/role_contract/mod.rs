@@ -15,6 +15,7 @@
 
 pub mod acts;
 mod deferral;
+mod deferral_protocol;
 #[cfg(test)]
 mod eval;
 
@@ -36,6 +37,7 @@ use crate::session::{AgentInfo, Session};
 use deferral::{DeferralActor, DeferralEvidence, DeferralRoster};
 use review_vendor::OpinionVendor;
 pub(crate) use review_vendor::ReviewAuthor;
+pub(crate) use deferral_protocol::{lifecycle_message, review_reply, DeferralLifecycle};
 
 mod review_vendor;
 
@@ -44,7 +46,7 @@ pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v8";
+pub const RULESET_VERSION: &str = "role-contract-rules/v9";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -492,6 +494,22 @@ pub(crate) async fn observe_agent_message(
     }
 }
 
+/// Only the authenticated live coordinating seats can move a target's
+/// deferral lifecycle. Planning seats record proposed deferrals in the plan.
+pub(crate) fn can_record_deferral_lifecycle(
+    state: &crate::http::state::AppState,
+    session_id: &str,
+    actor_id: &str,
+    text: &str,
+) -> bool {
+    let marker = deferral_protocol::unquote(text).split('|').next().map(str::trim);
+    matches!(marker, Some("LANE_REOPENED" | "LANE_DEFERRAL_REVIEW_REQUEST"))
+        && state.session_controller.read().get_session(session_id).is_some_and(|session| {
+            session.agents.iter().any(|agent| agent.id == actor_id
+                && matches!(agent.role, AgentRole::Queen | AgentRole::Planner { .. }))
+        })
+}
+
 /// HTTP seam helper: resolve the sender's role from the live roster and run
 /// [`observe`]. Unknown agents and operator-owned shells are skipped.
 pub(crate) fn observe_from_state(
@@ -513,7 +531,7 @@ pub(crate) fn observe_from_state(
 /// Review authored plans at the same admission boundary as planner messages,
 /// with the plan-specific channel considering only deferral claims.
 pub(crate) fn observe_plan_deferrals(storage: &crate::storage::SessionStorage, session: &Session, text: &str) {
-    if mode() == Mode::Off || !text.to_ascii_lowercase().contains("lane_deferred") {
+    if mode() == Mode::Off {
         return;
     }
     if let Some(planner) = session.agents.iter().find(|agent| matches!(agent.role, AgentRole::MasterPlanner)) {
@@ -808,16 +826,28 @@ mod tests {
             commit_sha: None,
             base_commit_sha: None,
         }];
+        let request_id = "201061be-12a5-4540-bbb3-80ef53babc97";
+        let blocking = "src-tauri/src/lib.rs:1 (exit code 2)";
+        storage.append_conversation_message_from(
+            "s-defer", "shared", "queen",
+            &format!("LANE_DEFERRAL_REVIEW_REQUEST | target=lane-B | request_id={request_id} | tried=scratch hook probe | blocking_fact={blocking}"),
+            Some(crate::storage::ConversationAuthor {
+                id: "s-defer-queen".into(),
+                review: ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "claude", &[]),
+                deferral_coordinator: true,
+            }),
+        ).await.unwrap();
         let reply = storage.append_conversation_message_from(
             "s-defer", "shared", "worker-2",
-            "LANE_DEFERRAL_REVIEW | target=lane-B | verdict=infeasible",
+            &format!("LANE_DEFERRAL_REVIEW | target=lane-B | request_id={request_id} | verdict=infeasible"),
             Some(crate::storage::ConversationAuthor {
                 id: reviewer[0].id.clone(),
                 review: ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "codex", &[]),
+                deferral_coordinator: false,
             }),
         ).await.unwrap();
         let proven = format!(
-            "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | tried=scratch hook probe | blocking_fact=src-tauri/src/lib.rs:1 (exit code 2) | second_opinion=s-defer-worker-2 (codex) | response_ref={}",
+            "Deferring lane B as infeasible.\nLANE_DEFERRED | target=lane-B | request_id={request_id} | tried=scratch hook probe | blocking_fact={blocking} | second_opinion=s-defer-worker-2 (codex) | response_ref={}",
             reply.timestamp.to_rfc3339(),
         );
         let clean = observe_with_evidence(

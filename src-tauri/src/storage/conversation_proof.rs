@@ -5,11 +5,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 
-use crate::coordination::role_contract::ReviewAuthor;
+use crate::coordination::role_contract::{lifecycle_message, review_reply, DeferralLifecycle, ReviewAuthor};
 use super::{ConversationMessage, SessionStorage, StorageError};
 
 const MAX_REVIEW_BYTES: u64 = 4096;
+static LIFECYCLE_WRITE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 /// App-owned transcript entry. The authentication marker is not part of the
 /// public conversation message or its user-controlled renderer payload.
@@ -24,6 +26,7 @@ pub(crate) struct StoredConversationEntry {
 pub(crate) struct ConversationAuthor {
     pub id: String,
     pub review: Option<ReviewAuthor>,
+    pub deferral_coordinator: bool,
 }
 
 impl SessionStorage {
@@ -95,25 +98,34 @@ impl SessionStorage {
             metadata,
             message.content
         );
-        let indexed_review = if agent_id == "shared"
-            && message.content.split_once('|')
-                .is_some_and(|(header, _)| header.trim() == "LANE_DEFERRAL_REVIEW")
-        {
-            authenticated_actor
-                .and_then(|actor| self.review_path(session_id, &actor.id, message.timestamp)
-                    .map(|path| (path, StoredConversationEntry {
-                        message: message.clone(),
-                        authenticated_actor: Some(actor.id),
-                        review_author: actor.review,
-                    })))
-        } else {
-            None
-        };
+        let shared_author = authenticated_actor.filter(|_| agent_id == "shared");
+        let lifecycle = shared_author.as_ref()
+            .filter(|actor| actor.deferral_coordinator)
+            .and_then(|_| lifecycle_message(&message.content, message.timestamp))
+            .map(|(target, event)| (self.lifecycle_path(session_id, &target), event));
+        let indexed_review = shared_author
+            .filter(|actor| actor.review.is_some() && review_reply(&message.content).is_some())
+            .and_then(|actor| self.review_path(session_id, &actor.id, message.timestamp)
+                .map(|path| (path, StoredConversationEntry {
+                    message: message.clone(),
+                    authenticated_actor: Some(actor.id),
+                    review_author: actor.review,
+                })));
 
         tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
             let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
             if let Some((review_path, review)) = &indexed_review {
-                write_review(review_path, review)?;
+                let bytes = serde_json::to_vec(review)?;
+                if bytes.len() as u64 <= MAX_REVIEW_BYTES {
+                    write_record(review_path, &bytes, false)?;
+                }
+            }
+            if let Some((lifecycle_path, event)) = lifecycle {
+                let _guard = LIFECYCLE_WRITE.lock();
+                let current: Option<DeferralLifecycle> = read_record(&lifecycle_path)?;
+                if current.is_none_or(|current| current.at < event.at) {
+                    write_record(&lifecycle_path, &serde_json::to_vec(&event)?, true)?;
+                }
             }
             // Even an incomplete transcript write must leave its proof intact:
             // a concurrent reader may already have received a complete frame.
@@ -139,19 +151,16 @@ impl SessionStorage {
         let Some(path) = self.review_path(session_id, actor, timestamp) else {
             return Ok(None);
         };
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let mut content = Vec::new();
-        file.take(MAX_REVIEW_BYTES + 1).read_to_end(&mut content)?;
-        if content.len() as u64 > MAX_REVIEW_BYTES {
-            return Err(StorageError::InvalidPath(
-                "Indexed reviewer evidence exceeds its read budget".into(),
-            ));
-        }
-        Ok(Some(serde_json::from_slice(&content)?))
+        read_record(&path)
+    }
+
+    pub(crate) fn deferral_lifecycle(&self, session_id: &str, target: &str) -> Result<Option<DeferralLifecycle>, StorageError> {
+        read_record(&self.lifecycle_path(session_id, target))
+    }
+
+    fn lifecycle_path(&self, session_id: &str, target: &str) -> PathBuf {
+        self.session_dir(session_id).join("conversations").join("deferral-lifecycle")
+            .join(format!("{:x}.json", Sha256::digest(target.as_bytes())))
     }
 
     fn review_path(
@@ -168,15 +177,26 @@ impl SessionStorage {
     }
 }
 
-fn write_review(path: &Path, review: &StoredConversationEntry) -> Result<(), StorageError> {
-    let dir = path.parent().expect("review index path has an actor directory");
-    let bytes = serde_json::to_vec(review)?;
-    if bytes.len() as u64 > MAX_REVIEW_BYTES {
-        return Err(StorageError::InvalidPath("Deferral review exceeds its index budget".into()));
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, StorageError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut content = Vec::new();
+    file.take(MAX_REVIEW_BYTES + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > MAX_REVIEW_BYTES {
+        return Err(StorageError::InvalidPath("Indexed reviewer evidence exceeds its read budget".into()));
     }
+    Ok(Some(serde_json::from_slice(&content)?))
+}
+
+fn write_record(path: &Path, bytes: &[u8], replace: bool) -> Result<(), StorageError> {
+    let dir = path.parent().expect("review index path has an actor directory");
     fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(&bytes)?;
-    temp.persist_noclobber(path).map_err(|error| StorageError::Io(error.error))?;
+    temp.write_all(bytes)?;
+    if replace { temp.persist(path) } else { temp.persist_noclobber(path) }
+        .map_err(|error| StorageError::Io(error.error))?;
     Ok(())
 }

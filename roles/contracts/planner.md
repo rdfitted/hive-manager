@@ -7,6 +7,6 @@ Sub-planner in a swarm: decomposes its domain and spawns its workers. It never i
 
 This role has no `roles/planner.md` definition yet, so only its contract and authority live here. Promote it to a full definition in `org_graph::definitions` once the context-scope hotfix has merged.
 
-Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` to the shared conversation with their seat credential. Cite their exact managed agent ID and vendor in `second_opinion` and the recorded reply timestamp in `response_ref`.
+Post `LANE_DEFERRAL_REVIEW_REQUEST | target=<target-id> | request_id=<fresh-UUID> | tried=<attempt> | blocking_fact=<evidence>` in the authenticated shared conversation. Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<target-id> | request_id=<same-UUID> | verdict=infeasible` with their seat credential. Repeat the request ID, target, attempt and blocking fact in the final record, with their exact managed agent ID and vendor in `second_opinion` and the reply timestamp in `response_ref`.
 
-Use the same complete target identifier in the request, reply, and record. If either model vendor is unknown or no eligible reviewer is available, keep the requirement blocked and escalate to the Queen before claiming a deferral or reporting the affected work complete.
+Post `LANE_REOPENED | target=<target-id>` before reopening and create a fresh request for a renewed attempt. If either model vendor is unknown or no eligible reviewer is available, keep the requirement blocked and escalate to the Queen before claiming a deferral or reporting the work complete.

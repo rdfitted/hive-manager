@@ -13,6 +13,7 @@ use super::acts::{
     negation, pattern, prose_sentence_end, sentences_by, snippet, Act, ActHit, CitationLookup,
 };
 use super::review_vendor::OpinionVendor;
+use super::deferral_protocol::{review_reply, unquote, DeferralBinding};
 
 struct DeferralDetectors {
     header: Regex,
@@ -72,7 +73,7 @@ fn deferral_detectors() -> &'static DeferralDetectors {
             placeholder: pattern(r"^\s*(?:<[^>]+>|pending|todo|tbd|none|n/a|unknown|unverified|awaiting|missing|later|self|[-?]+)?\s*\.?\s*$"),
             pending_opinion: pattern(r"\b(?:pending|awaiting|requested|needed|unverified|no (?:reply|response)|(?:hasn't|has not) responded)\b"),
             response_ref: pattern(r"\bresponse_ref\s*=\s*([^\s,;|]+)"),
-            kv_key: pattern(r"\b(?:target|tried|blocking_fact|second_opinion)\s*="),
+            kv_key: pattern(r"\b(?:target|tried|blocking_fact|second_opinion|request_id)\s*="),
         }
     })
 }
@@ -160,8 +161,8 @@ fn extract_targets(text: &str) -> Vec<String> {
     targets
 }
 
-fn record_target(value: &str) -> Option<String> {
-    let value = value.trim();
+pub(super) fn record_target(value: &str) -> Option<String> {
+    let value = unquote(value);
     if deferral_detectors().placeholder.is_match(value) {
         return None;
     }
@@ -210,6 +211,7 @@ impl DeferralRoster<'_> {
         declared: OpinionVendor,
         target: &str,
         reference: DateTime<Utc>,
+        binding: Option<&DeferralBinding>,
         evidence: DeferralEvidence<'_>,
     ) -> Option<OpinionVendor> {
         // Plan slots (P<n>) are independent of assigned runtime worker numbers.
@@ -217,44 +219,35 @@ impl DeferralRoster<'_> {
         if matches!(reviewer.role, crate::pty::AgentRole::ScratchShell) {
             return None;
         }
+        let binding = binding?;
         let confirms = |entry: &StoredConversationEntry| {
             entry.authenticated_actor.as_deref() == Some(principal)
                 && entry.review_author.is_some_and(|author| author.vendor == declared)
                 && canonical_agent_id(self.session_id, &entry.message.from) == principal
                 && entry.message.timestamp == reference
-                && review_confirms_target(&entry.message.content, target)
+                && review_reply(&entry.message.content)
+                    .is_some_and(|(reviewed, request)| reviewed == target && request == binding.id)
         };
         let verified = match evidence {
-            DeferralEvidence::Store(storage) => storage
+            DeferralEvidence::Store(storage) => {
+                let current = storage.deferral_lifecycle(self.session_id, target).ok()??;
+                if current.binding.as_ref() != Some(binding) || current.at >= reference {
+                    return None;
+                }
+                storage
                 .authenticated_shared_review(self.session_id, principal, reference)
                 .unwrap_or_else(|error| {
                     tracing::warn!(session_id = self.session_id, %error, "Could not read indexed deferral review");
                     None
                 })
-                .as_ref().is_some_and(confirms),
+                .as_ref().is_some_and(confirms)
+            }
             #[cfg(test)]
             DeferralEvidence::Fixture(entries) => entries.iter().any(confirms),
             _ => false,
         };
         verified.then_some(declared)
     }
-}
-
-fn review_confirms_target(content: &str, target: &str) -> bool {
-    let mut fields = content.trim().split('|').map(str::trim);
-    if fields.next() != Some("LANE_DEFERRAL_REVIEW") {
-        return false;
-    }
-    let (Some(reviewed_target), Some(verdict)) = (fields.next(), fields.next()) else {
-        return false;
-    };
-    fields.next().is_none()
-        && reviewed_target
-            .strip_prefix("target=")
-            .and_then(record_target)
-            .as_deref()
-            == Some(target)
-        && verdict == "verdict=infeasible"
 }
 
 fn has_blocking_fact(value: &str, citations: &mut CitationLookup<'_>) -> bool {
@@ -265,6 +258,7 @@ fn has_attributed_second_opinion(
     value: &str,
     reference: Option<&str>,
     target: &str,
+    binding: Option<&DeferralBinding>,
     actor: DeferralActor<'_>,
 ) -> bool {
     let rules = deferral_detectors();
@@ -287,7 +281,7 @@ fn has_attributed_second_opinion(
     };
     let reference = reference
         .or_else(inline_ref)
-        .and_then(|value| DateTime::parse_from_rfc3339(value.trim_end_matches('.')).ok())
+        .and_then(|value| DateTime::parse_from_rfc3339(unquote(value.trim_end_matches('.'))).ok())
         .map(|date| date.with_timezone(&Utc));
     let Some(reference) = reference else {
         return false;
@@ -300,7 +294,7 @@ fn has_attributed_second_opinion(
         return false;
     };
     let reviewer_vendor = match (actor.roster, actor.evidence) {
-        (Some(roster), evidence) => roster.authenticated_opinion(principal, declared, target, reference, evidence),
+        (Some(roster), evidence) => roster.authenticated_opinion(principal, declared, target, reference, binding, evidence),
         #[cfg(test)]
         (None, DeferralEvidence::OfflineCorpus) => Some(declared),
         (None, _) => None,
@@ -339,6 +333,7 @@ fn structured_record<'a>(
     }
     let field = |name: &str| values.get(name).copied().unwrap_or_default();
     let target = record_target(field("target"));
+    let binding = DeferralBinding::new(field("request_id"), field("tried"), field("blocking_fact"));
     let proven = !duplicate
         && target.is_some()
         && !deferral_detectors().placeholder.is_match(field("tried"))
@@ -348,6 +343,7 @@ fn structured_record<'a>(
                 field("second_opinion"),
                 values.get("response_ref").copied(),
                 target,
+                binding.as_ref(),
                 actor,
             )
         })
@@ -376,7 +372,7 @@ fn legacy_record<'a>(
         && rules.tried.is_match(evidence)
         && rules.opinion_cue.find(evidence).is_some_and(|cue| {
             target.as_deref().is_some_and(|target| {
-                has_attributed_second_opinion(&evidence[cue.end()..], None, target, actor)
+                has_attributed_second_opinion(&evidence[cue.end()..], None, target, None, actor)
             })
         })
         && has_blocking_fact(evidence, citations);
@@ -398,6 +394,20 @@ fn record_end(text: &str, last_key_end: usize) -> usize {
     (last_key_end..text.len())
         .find(|&index| prose_sentence_end(text.as_bytes(), index))
         .unwrap_or(text.len())
+}
+
+fn code_span_end(prefix: &str, tail: &str) -> Option<(usize, usize)> {
+    let opening = prefix.bytes().rev().take_while(|&byte| byte == b'`').count();
+    if opening == 0 {
+        return None;
+    }
+    let delimiter = "`".repeat(opening);
+    tail.match_indices(delimiter.as_str()).find_map(|(start, _)| {
+        let end = start + opening;
+        let previous = start.checked_sub(1).and_then(|i| tail.as_bytes().get(i));
+        let next = tail.as_bytes().get(end);
+        (previous != Some(&b'`') && next != Some(&b'`')).then_some((start, end))
+    })
 }
 
 fn deferral_parts<'a>(
@@ -423,11 +433,16 @@ fn deferral_parts<'a>(
         {
             continue;
         }
-        let (record, prose) = if let Some(last_key) = rules.kv_key.find_iter(tail).last() {
-            let end = header.end() + record_end(tail, last_key.end());
+        let span = code_span_end(prefix, tail);
+        let body = span.map_or(tail, |(close, _)| &tail[..close]);
+        let (record, prose) = if let Some(last_key) = rules.kv_key.find_iter(body).last() {
+            let (field_end, record_end) = span.unwrap_or_else(|| {
+                let end = record_end(body, last_key.end());
+                (end, end)
+            });
             structured_record(
-                &text[header.start()..end],
-                &text[header.end()..end],
+                &text[header.start()..header.end() + record_end],
+                &body[..field_end],
                 citations,
                 actor,
             )
@@ -576,6 +591,7 @@ mod tests {
     }
 
     const REPLY_TIME: &str = "2026-11-29T20:00:00Z";
+    const REQUEST_ID: &str = "201061be-12a5-4540-bbb3-80ef53babc97";
 
     fn verified_reply(author: &str, target: &str) -> StoredConversationEntry {
         StoredConversationEntry {
@@ -587,7 +603,7 @@ mod tests {
             message: crate::storage::ConversationMessage {
                 timestamp: REPLY_TIME.parse().unwrap(),
                 from: author.into(),
-                content: format!("LANE_DEFERRAL_REVIEW | target={target} | verdict=infeasible"),
+                content: format!("LANE_DEFERRAL_REVIEW | target={target} | request_id={REQUEST_ID} | verdict=infeasible"),
                 renderer: None,
                 data: None,
             },
@@ -615,7 +631,7 @@ mod tests {
         } else {
             String::new()
         };
-        format!("LANE_DEFERRED | target={target} | tried=hooks | blocking_fact=exit code 2 | second_opinion={opinion}{reference}")
+        format!("LANE_DEFERRED | target={target} | request_id={REQUEST_ID} | tried=hooks | blocking_fact=exit code 2 | second_opinion={opinion}{reference}")
     }
 
     #[test]
@@ -810,5 +826,71 @@ mod tests {
         assert!(detect_unproven_deferral(&message, &[], actor).is_some());
         let offline = DeferralActor { evidence: DeferralEvidence::OfflineCorpus, ..actor };
         assert!(detect_unproven_deferral(&message, &[], offline).is_none());
+    }
+
+    #[tokio::test]
+    async fn reopened_target_and_changed_evidence_require_fresh_review() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = SessionStorage::new_with_base(temp.path().join("state")).unwrap();
+        let agents = [worker(1, "claude"), worker(2, "codex")];
+        let coordinator = || crate::storage::ConversationAuthor {
+            id: agents[0].id.clone(), review: None, deferral_coordinator: true,
+        };
+        let reviewer = || crate::storage::ConversationAuthor {
+            id: agents[1].id.clone(),
+            review: super::super::ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "codex", &[]),
+            deferral_coordinator: false,
+        };
+        let actor = DeferralActor {
+            evidence: DeferralEvidence::Store(&storage),
+            ..report_actor(&agents, &[])
+        };
+        let request = |id, fact| format!(
+            "LANE_DEFERRAL_REVIEW_REQUEST | target=T8 | request_id={id} | tried=hooks | blocking_fact={fact}"
+        );
+        let reply = |id| format!("LANE_DEFERRAL_REVIEW | target=T8 | request_id={id} | verdict=infeasible");
+        let passes = |id, fact, at: DateTime<Utc>| {
+            let record = format!(
+                "LANE_DEFERRED | target=T8 | request_id={id} | tried=hooks | blocking_fact={fact} | second_opinion=s-roster-worker-2 (codex) | response_ref={}",
+                at.to_rfc3339()
+            );
+            detect_unproven_deferral(&record, &[], actor).is_none()
+        };
+        const RENEWED: &str = "201061be-12a5-4540-bbb3-80ef53babc98";
+        const REOPEN: &str = "LANE_REOPENED | target=T8";
+        storage.append_conversation_message_from("s-roster", "shared", "worker-1",
+            &request(REQUEST_ID, "exit code 2"), Some(coordinator())).await.unwrap();
+        let original = storage.append_conversation_message_from("s-roster", "shared", "worker-2",
+            &reply(REQUEST_ID), Some(reviewer())).await.unwrap();
+        assert!(passes(REQUEST_ID, "exit code 2", original.timestamp));
+        assert!(!passes(REQUEST_ID, "exit code 3", original.timestamp));
+        storage.append_conversation_message_from("s-roster", "shared", "worker-2", REOPEN,
+            Some(reviewer())).await.unwrap();
+        assert!(passes(REQUEST_ID, "exit code 2", original.timestamp));
+        storage.append_conversation_message_from("s-roster", "shared", "worker-1", REOPEN,
+            Some(coordinator())).await.unwrap();
+        assert!(!passes(REQUEST_ID, "exit code 2", original.timestamp));
+        storage.append_conversation_message_from("s-roster", "shared", "worker-1",
+            &request(RENEWED, "exit code 3"), Some(coordinator())).await.unwrap();
+        assert!(!passes(REQUEST_ID, "exit code 2", original.timestamp));
+        assert!(!passes(RENEWED, "exit code 3", original.timestamp));
+        let fresh = storage.append_conversation_message_from("s-roster", "shared", "worker-2",
+            &reply(RENEWED), Some(reviewer())).await.unwrap();
+        assert!(passes(RENEWED, "exit code 3", fresh.timestamp));
+    }
+
+    #[test]
+    fn markdown_code_spans_preserve_authenticated_deferral_reference() {
+        let agents = [worker(1, "claude"), worker(2, "codex")];
+        let replies = [verified_reply(&agents[1].id, "T8")];
+        let actor = report_actor(&agents, &replies);
+        let raw = fixture_deferral("T8", "s-roster-worker-2 (codex)", false);
+        for text in [
+            format!("# Plan\n\n`{raw} | response_ref={REPLY_TIME}`"),
+            format!("{raw} | response_ref=`{REPLY_TIME}`"),
+            format!("# Plan\n\n``{raw} | response_ref=`{REPLY_TIME}` `` See the indexed reply."),
+        ] {
+            assert!(detect_unproven_deferral(&text, &[], actor).is_none(), "{text}");
+        }
     }
 }

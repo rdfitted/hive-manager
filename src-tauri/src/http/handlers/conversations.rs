@@ -221,7 +221,10 @@ pub async fn append_conversation(
                 "X-Hive-Agent-Token may send only as its owning agent",
             ));
         }
-        Some(ConversationAuthor { id: canonical_agent_id(&session_id, &caller_id), review })
+        let id = canonical_agent_id(&session_id, &caller_id);
+        let deferral_coordinator = agent_id == "shared"
+            && crate::coordination::role_contract::can_record_deferral_lifecycle(&state, &session_id, &id, &content);
+        Some(ConversationAuthor { id, review, deferral_coordinator })
     } else {
         if !state
             .pty_manager
