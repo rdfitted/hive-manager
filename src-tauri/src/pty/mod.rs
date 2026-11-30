@@ -15,4 +15,5 @@ mod session;
 mod real_session;
 
 pub use manager::{manager_trust, PtyManager, PtySnapshot};
+pub(crate) use session::PtyError;
 pub use session::{AgentConfig, AgentRole, AgentStatus, RoleDefinitionRef, WorkerRole};

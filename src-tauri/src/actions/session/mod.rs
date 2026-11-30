@@ -84,12 +84,23 @@ pub(crate) fn is_valid_hex_session_color(color: &str) -> bool {
         && color.chars().skip(1).all(|c| c.is_ascii_hexdigit())
 }
 
+fn validate_managed_launch_cli(cli: &str) -> Result<(), ActionError> {
+    validate_cli(cli)?;
+    crate::adapters::validate_guard_cli(cli, crate::guard::launch_mode())
+        .map_err(ActionError::bad_request)
+}
+
 /// Validate a `HiveLaunchConfig` (consolidated from session_commands.rs).
 pub(crate) fn validate_hive_launch_config(config: &HiveLaunchConfig) -> Result<(), ActionError> {
     validate_project_path(&config.project_path)?;
     validate_session_name(config.name.as_deref())?;
     validate_session_color(config.color.as_deref())?;
-    validate_cli(&config.queen_config.cli)?;
+    validate_managed_launch_cli(&config.queen_config.cli)?;
+    if let Some(planner) = config.planner_config.as_ref().filter(|_| config.with_planning) {
+        if planner.cli == "cursor" {
+            validate_managed_launch_cli(&planner.cli)?;
+        }
+    }
 
     if config.execution_policy.workspace_strategy == WorkspaceStrategy::None {
         return Err(ActionError::bad_request(
@@ -110,18 +121,18 @@ pub(crate) fn validate_hive_launch_config(config: &HiveLaunchConfig) -> Result<(
     }
 
     for worker in &config.workers {
-        validate_cli(&worker.cli)?;
+        validate_managed_launch_cli(&worker.cli)?;
     }
 
     if let Some(evaluator_config) = &config.evaluator_config {
         if !evaluator_config.cli.trim().is_empty() {
-            validate_cli(&evaluator_config.cli)?;
+            validate_managed_launch_cli(&evaluator_config.cli)?;
         }
     }
 
     if let Some(qa_workers) = &config.qa_workers {
         for qa_worker in qa_workers {
-            validate_cli(&qa_worker.cli)?;
+            validate_managed_launch_cli(&qa_worker.cli)?;
             validate_qa_specialization(&qa_worker.specialization)?;
         }
     }
@@ -148,13 +159,13 @@ fn validate_debate_launch_config(config: &DebateLaunchConfig) -> Result<(), Acti
             "Debate launch requires at least one round",
         ));
     }
-    validate_cli(&config.judge_config.cli)?;
-    validate_cli(&config.default_cli)?;
+    validate_managed_launch_cli(&config.judge_config.cli)?;
+    validate_managed_launch_cli(&config.default_cli)?;
     if let Some(queen_config) = &config.queen_config {
-        validate_cli(&queen_config.cli)?;
+        validate_managed_launch_cli(&queen_config.cli)?;
     }
     for debater in &config.debaters {
-        validate_cli(&debater.cli)?;
+        validate_managed_launch_cli(&debater.cli)?;
     }
     Ok(())
 }
@@ -163,7 +174,7 @@ fn validate_research_launch_config(config: &ResearchLaunchConfig) -> Result<(), 
     validate_project_path(&config.project_path)?;
     validate_session_name(config.name.as_deref())?;
     validate_session_color(config.color.as_deref())?;
-    validate_cli(&config.queen_config.cli)?;
+    validate_managed_launch_cli(&config.queen_config.cli)?;
 
     if !(1..=6).contains(&config.workers.len()) {
         return Err(ActionError::bad_request(format!(
@@ -173,7 +184,7 @@ fn validate_research_launch_config(config: &ResearchLaunchConfig) -> Result<(), 
     }
 
     for worker in &config.workers {
-        validate_cli(&worker.cli)?;
+        validate_managed_launch_cli(&worker.cli)?;
     }
 
     Ok(())
@@ -183,30 +194,30 @@ fn validate_swarm_launch_config(config: &SwarmLaunchConfig) -> Result<(), Action
     validate_project_path(&config.project_path)?;
     validate_session_name(config.name.as_deref())?;
     validate_session_color(config.color.as_deref())?;
-    validate_cli(&config.default_cli)?;
-    validate_cli(&config.queen_config.cli)?;
-    validate_cli(&config.planner_config.cli)?;
+    validate_managed_launch_cli(&config.default_cli)?;
+    validate_managed_launch_cli(&config.queen_config.cli)?;
+    validate_managed_launch_cli(&config.planner_config.cli)?;
 
     for worker in &config.workers_per_planner {
-        validate_cli(&worker.cli)?;
+        validate_managed_launch_cli(&worker.cli)?;
     }
 
     for planner in &config.planners {
-        validate_cli(&planner.config.cli)?;
+        validate_managed_launch_cli(&planner.config.cli)?;
         for worker in &planner.workers {
-            validate_cli(&worker.cli)?;
+            validate_managed_launch_cli(&worker.cli)?;
         }
     }
 
     if let Some(evaluator_config) = &config.evaluator_config {
         if !evaluator_config.cli.trim().is_empty() {
-            validate_cli(&evaluator_config.cli)?;
+            validate_managed_launch_cli(&evaluator_config.cli)?;
         }
     }
 
     if let Some(qa_workers) = &config.qa_workers {
         for qa_worker in qa_workers {
-            validate_cli(&qa_worker.cli)?;
+            validate_managed_launch_cli(&qa_worker.cli)?;
             validate_qa_specialization(&qa_worker.specialization)?;
         }
     }
@@ -227,18 +238,18 @@ fn validate_fusion_launch_config(config: &FusionLaunchConfig) -> Result<(), Acti
     validate_project_path(&config.project_path)?;
     validate_session_name(config.name.as_deref())?;
     validate_session_color(config.color.as_deref())?;
-    validate_cli(&config.default_cli)?;
-    validate_cli(&config.judge_config.cli)?;
+    validate_managed_launch_cli(&config.default_cli)?;
+    validate_managed_launch_cli(&config.judge_config.cli)?;
 
     if let Some(queen_config) = &config.queen_config {
-        validate_cli(&queen_config.cli)?;
+        validate_managed_launch_cli(&queen_config.cli)?;
     }
 
     for variant in &config.variants {
         if variant.name.trim().is_empty() {
             return Err(ActionError::bad_request("variant name cannot be empty"));
         }
-        validate_cli(&variant.cli)?;
+        validate_managed_launch_cli(&variant.cli)?;
     }
 
     Ok(())
@@ -503,6 +514,10 @@ impl Action for StopSession {
 
     async fn run(&self, ctx: &ActionContext, input: Value) -> Result<Value, ActionError> {
         let parsed: SessionIdInput = deserialize_input(input)?;
+        if ctx.caller != crate::actions::Caller::Frontend {
+            crate::http::handlers::tripwire::guard_external_stop(&ctx.state, &parsed.id)
+                .map_err(ActionError::conflict)?;
+        }
         {
             let controller = ctx.state.session_controller.read();
             controller
@@ -536,6 +551,10 @@ impl Action for CloseSession {
 
     async fn run(&self, ctx: &ActionContext, input: Value) -> Result<Value, ActionError> {
         let parsed: SessionIdInput = deserialize_input(input)?;
+        if ctx.caller != crate::actions::Caller::Frontend {
+            crate::http::handlers::tripwire::guard_external_stop(&ctx.state, &parsed.id)
+                .map_err(ActionError::conflict)?;
+        }
         {
             let controller = ctx.state.session_controller.read();
             controller.close_session(&parsed.id).map_err(|e| {
@@ -588,6 +607,10 @@ impl Action for ContinueAfterPlanning {
 
     async fn run(&self, ctx: &ActionContext, input: Value) -> Result<Value, ActionError> {
         let parsed: SessionIdInput = deserialize_input(input)?;
+        if ctx.caller != crate::actions::Caller::Frontend {
+            crate::http::handlers::tripwire::guard_external_stop(&ctx.state, &parsed.id)
+                .map_err(ActionError::conflict)?;
+        }
         let session = {
             let controller = ctx.state.session_controller.read();
             controller
@@ -1026,7 +1049,32 @@ pub fn register(registry: &mut ActionRegistry) {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_qa_specialization;
+    use super::{validate_qa_specialization, Action, LaunchHiveV2, LaunchSolo};
+    use serde_json::json;
+
+    #[test]
+    fn managed_launch_actions_use_the_cursor_guard_capability() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut input = json!({
+            "project_path": temp.path(),
+            "queen_config": {"cli": "cursor"},
+            "workers": [],
+            "prompt": null,
+        });
+        let expected = crate::adapters::validate_guard_cli("cursor", crate::guard::launch_mode());
+        for action in [&LaunchHiveV2 as &dyn Action, &LaunchSolo] {
+            assert_eq!(action.validate_input(&input).map_err(|err| err.to_string()), expected);
+        }
+        input["queen_config"]["cli"] = json!("claude");
+        assert!(LaunchHiveV2.validate_input(&input).is_ok());
+
+        input["with_planning"] = json!(true);
+        input["planner_config"] = json!({"cli": "cursor"});
+        assert_eq!(
+            LaunchHiveV2.validate_input(&input).map_err(|err| err.to_string()),
+            expected
+        );
+    }
 
     #[test]
     fn adversarial_qa_specialization_matches_the_launch_ui() {

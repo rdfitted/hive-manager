@@ -53,6 +53,8 @@ pub async fn launch_resolver(
 ) -> Result<Json<crate::domain::ResolverOutput>, ApiError> {
     validate_session_id(&session_id)?;
     validate_candidate_ids(&body.candidate_ids)?;
+    crate::http::handlers::tripwire::guard_external_stop(&state, &session_id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
     if body.candidate_ids.is_empty() {
         return Err(ApiError::bad_request("candidate_ids must not be empty"));
@@ -119,20 +121,23 @@ pub async fn launch_resolver(
     // Wait for candidates if timeout specified
     if let Some(timeout_secs) = body.timeout_secs {
         let timeout = std::time::Duration::from_secs(timeout_secs);
-        let session_id = session_id.clone();
+        let waiting_session = session_id.clone();
         let candidate_ids = body.candidate_ids.clone();
         let wait_storage =
             crate::storage::SessionStorage::new_with_base(state.storage.base_dir().clone())
                 .map_err(|err| {
                     ApiError::internal(format!("Failed to initialize resolver storage: {}", err))
                 })?;
-        tokio::task::spawn_blocking(move || {
+        let wait_result = tokio::task::spawn_blocking(move || {
             let resolver = Resolver::new(wait_storage);
-            resolver.wait_for_candidates(&session_id, &candidate_ids, timeout)
+            resolver.wait_for_candidates(&waiting_session, &candidate_ids, timeout)
         })
         .await
-        .map_err(|err| ApiError::internal(format!("Resolver wait task failed: {}", err)))?
-        .map_err(|err| match err {
+        .map_err(|err| ApiError::internal(format!("Resolver wait task failed: {}", err)))?;
+
+        crate::http::handlers::tripwire::guard_external_stop(&state, &session_id)
+            .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
+        wait_result.map_err(|err| match err {
             ResolverError::Timeout => ApiError::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "Timed out waiting for candidate artifacts",

@@ -1287,6 +1287,8 @@ pub async fn select_fusion_winner(
     if req.variant.trim().is_empty() {
         return Err(ApiError::bad_request("variant cannot be empty"));
     }
+    crate::http::handlers::tripwire::guard_external_stop(&state, &id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
     let controller = state.session_controller.write();
     controller
@@ -1462,6 +1464,8 @@ pub async fn complete_session(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_session_id(&id)?;
+    crate::http::handlers::tripwire::guard_external_stop(&state, &id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
     state
         .session_controller

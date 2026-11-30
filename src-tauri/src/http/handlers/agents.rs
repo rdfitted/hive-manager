@@ -104,6 +104,8 @@ pub async fn stop_agent(
 ) -> Result<StatusCode, ApiError> {
     validate_session_id(&session_id)?;
     validate_agent_id(&agent_id)?;
+    crate::http::handlers::tripwire::guard_external_stop(&state, &session_id)
+        .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
     stop_agent_and_release(&state, &session_id, &agent_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -235,6 +237,7 @@ pub async fn send_agent_input(
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
     let receipt = injection_result.map_err(|error| match error {
+        InjectionError::HiveFrozen => super::inject::frozen_injection_error(),
         InjectionError::SessionNotFound(id) => {
             ApiError::not_found(format!("Session {} not found", id))
         }

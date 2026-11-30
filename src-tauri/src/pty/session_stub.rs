@@ -147,6 +147,8 @@ impl Default for AgentConfig {
 
 #[derive(Debug, Error)]
 pub enum PtyError {
+    #[error("hive_frozen: review the tripwire in Hive Manager")]
+    HiveFrozen,
     #[error("Failed to create PTY: {0}")]
     CreateError(String),
     #[error("Failed to spawn command: {0}")]
@@ -400,7 +402,7 @@ impl PtySession {
         replay_capacity: usize,
     ) -> Result<Self, PtyError> {
         Self::new_deferred(_id, role, _command, submit_policy, identity_env, args,
-            _cwd, _cols, _rows, replay_capacity, &mut None)
+            _cwd, _cols, _rows, replay_capacity, &mut None, &[])
     }
 
     pub(crate) fn new_deferred(
@@ -415,6 +417,7 @@ impl PtySession {
         _rows: u16,
         replay_capacity: usize,
         _cleanup: &mut Option<ConstructionCleanup>,
+        removed_env: &[String],
     ) -> Result<Self, PtyError> {
         let write_records = Arc::new(Mutex::new(Vec::new()));
         let output_ring = Arc::new(Mutex::new(OutputRing::new(replay_capacity)));
@@ -443,6 +446,7 @@ impl PtySession {
                 .into_iter()
                 .chain(crate::adapters::wsl::PARENT_SESSION_ENV_NAMES.iter().copied())
                 .map(str::to_string)
+                .chain(removed_env.iter().cloned())
                 .collect(),
             output_ring,
             kill_error_once: AtomicBool::new(
@@ -469,6 +473,7 @@ impl PtySession {
             let real = Arc::new(super::real_session::PtySession::new_deferred(
                 _id, real_role, _command, submit_policy, identity_env,
                 &real_args, _cwd, _cols, _rows, replay_capacity, _cleanup,
+                removed_env,
             ).map_err(|error| PtyError::CreateError(error.to_string()))?);
             let control = Arc::new(RealReaderControl::default());
             session.reader = Arc::new(Mutex::new(SendReader(Box::new(RealReader {

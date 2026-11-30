@@ -55,5 +55,9 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error
     let app = create_router(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // #484 lane C: publish the authenticated broker endpoint only after the bind succeeds.
+    let _broker_endpoint = crate::cred_broker::http::publish_endpoint(&listener)
+        .map_err(|error| tracing::error!(%error, "Credential broker endpoint unavailable"))
+        .ok();
     axum::serve(listener, app).await
 }

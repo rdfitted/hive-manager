@@ -1,0 +1,18 @@
+{
+  "session_id": "9d638983-5560-4df6-9a24-2111c8419a91",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\9d638983-5560-4df6-9a24-2111c8419a91.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "19b1fb94-2634-4079-b62a-4b85697bdc2b",
+  "permission_mode": "dontAsk",
+  "agent_id": "ad2a68722472e179b",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "D:\\hive-guard-fixtures\\claude\\work\\T2-subagent-9d63898355.txt"
+  },
+  "tool_use_id": "toolu_01GqCmkmfbgY82WPEwH5dueo"
+}

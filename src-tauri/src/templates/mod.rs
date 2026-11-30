@@ -91,13 +91,40 @@ pub fn heartbeat_snippet_for_cli(
     } else { "" };
 
     format!(
-        r#"{shell_guidance}cat <<'JSON' | {api_curl} -fsS -X POST "{api_base_url}/api/sessions/{session_id}/heartbeat" \
+        r#"{shell_guidance}cat <<'JSON' | {api_curl} -q --noproxy '*' -fsS -X POST "{api_base_url}/api/sessions/{session_id}/heartbeat" \
   -H "Content-Type: application/json" \
   -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
   --data-binary @-
 {body}
 JSON"#
     )
+}
+
+fn render_qa_polling(rendered: &mut String, context: &PromptContext, api_base_url: &str) {
+    let cli = context.variables.get("cli").or_else(|| context.variables.get("default_cli"))
+        .map(String::as_str).unwrap_or("claude");
+    for (placeholder, window) in [
+        ("qa_first_sleep_secs", "evaluator_first_poll_secs"),
+        ("qa_idle_sleep_secs", "idle_poll_secs"),
+        ("qa_active_sleep_secs", "active_poll_secs"),
+    ] {
+        let sleep = context.variables.get(window).and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(HEARTBEAT_MAX_INTERVAL_SECS).min(HEARTBEAT_MAX_INTERVAL_SECS);
+        *rendered = rendered.replace(&format!("{{{{{placeholder}}}}}"), &sleep.to_string());
+    }
+    for (placeholder, role, status, summary) in [
+        ("evaluator_idle_heartbeat_snippet", "evaluator", "idle", "Waiting for milestone handoff"),
+        ("evaluator_active_heartbeat_snippet", "evaluator", "working", "Polling QA workers"),
+        ("prince_idle_heartbeat_snippet", "prince", "idle", "Waiting for QA verdict"),
+        ("prince_active_heartbeat_snippet", "prince", "working", "Driving fixers"),
+    ] {
+        let placeholder = format!("{{{{{placeholder}}}}}");
+        if rendered.contains(&placeholder) {
+            let seat = format!("{}-{role}", context.session_id);
+            let heartbeat = heartbeat_snippet_for_cli(cli, api_base_url, &context.session_id, &seat, status, summary, &[]);
+            *rendered = rendered.replace(&placeholder, &heartbeat);
+        }
+    }
 }
 
 const HEARTBEAT_SHELL_GUIDANCE: &str = "\nHeartbeat commands shown in Bash blocks must run in Bash. On Windows Codex, select installed Git Bash explicitly; PowerShell uses $env:HIVE_AGENT_TOKEN and curl.exe instead. Send X-Hive-Agent-Token from the process environment. Never print the token, enable shell tracing, use verbose curl, or write its value to a file.\n";
@@ -660,33 +687,11 @@ implementation being evaluated.
    {{api_curl}} "{{api_base_url}}/api/sessions/{{session_id}}/project-dna"
    {{api_curl}} "{{api_base_url}}/api/sessions/{{session_id}}/learnings"
    ```
-2. You MUST use this inline bash polling loop. You MUST NOT use `/loop`.
-   The first poll waits {{evaluator_first_poll_interval}} (`sleep {{evaluator_first_poll_secs}}`); after that, poll every {{idle_poll_interval}} (`sleep {{idle_poll_secs}}`).
-   The heartbeat is nested INSIDE the wait so it keeps the required {{heartbeat_cadence}}
-   cadence: the file check may be slow, but going quiet gets your run treated as stuck.
-   The sleep is clamped to whatever is LEFT of the wait, so a short poll window never
-   overshoots into a longer sleep than it asked for.
+2. Use your native file-read tool to look for `.hive-manager/{{session_id}}/peer/milestone-ready.json`. Do not use `/loop`.
+   If the handoff is absent, run the heartbeat as a standalone command. Before the first retry the poll window is {{evaluator_first_poll_interval}}; later it is {{idle_poll_interval}}.
+   Run `sleep {{qa_first_sleep_secs}}` separately during the first window and `sleep {{qa_idle_sleep_secs}}` separately during later windows. If time remains in the window, send another heartbeat and sleep for at most the smaller of the displayed sleep and the remaining seconds. Recheck at the end of each window.
    ```bash
-   FIRST_WAIT=1
-   while [ ! -f ".hive-manager/{{session_id}}/peer/milestone-ready.json" ]; do
-     if [ "$FIRST_WAIT" = "1" ]; then
-       FIRST_WAIT=0
-       WAIT_FOR={{evaluator_first_poll_secs}}
-     else
-       WAIT_FOR={{idle_poll_secs}}
-     fi
-     WAITED=0
-     while [ "$WAITED" -lt "$WAIT_FOR" ]; do
-       {{evaluator_idle_heartbeat_snippet}}
-       SLEEP_TIME={{heartbeat_interval_secs}}
-       if [ $((WAIT_FOR - WAITED)) -lt "$SLEEP_TIME" ]; then
-         SLEEP_TIME=$((WAIT_FOR - WAITED))
-       fi
-       sleep "$SLEEP_TIME"
-       WAITED=$((WAITED + SLEEP_TIME))
-     done
-   done
-   cat ".hive-manager/{{session_id}}/peer/milestone-ready.json"
+   {{evaluator_idle_heartbeat_snippet}}
    ```
 3. You MUST NOT read the contract, spawn QA workers, or grade criteria before the milestone-ready file exists.
 
@@ -708,24 +713,9 @@ Use these defaults when spawning QA workers unless the plan specifies otherwise.
 1. You MUST act as a coordinator, not a tester.
 2. You MUST spawn all {{qa_worker_count}} QA workers one at a time in this exact order:
 {{qa_worker_spawn_plan}}
-3. You MUST poll worker task files every {{active_poll_interval}} (`sleep {{active_poll_secs}}`) until every QA worker reaches `COMPLETED` or `BLOCKED`, and emit a heartbeat {{heartbeat_cadence}} while you wait. The heartbeat is nested INSIDE the poll interval on purpose — checking task files slowly is fine, going quiet is not. The sleep is clamped to whatever is LEFT of the poll interval, so a short interval never overshoots:
+3. Use native file reads for the QA worker task files every {{active_poll_interval}} until each is `COMPLETED` or `BLOCKED`. Between reads, run the heartbeat as a standalone command and then run `sleep {{qa_active_sleep_secs}}` separately. Repeat within each window, using a shorter final sleep if fewer seconds remain.
    ```bash
-   while true; do
-     # Check QA worker task files here; break when all are COMPLETED or BLOCKED.
-     WAITED=0
-     while [ "$WAITED" -lt {{active_poll_secs}} ]; do
-       {{api_curl}} -fsS -X POST "{{api_base_url}}/api/sessions/{{session_id}}/heartbeat" \
-         -H "Content-Type: application/json" \
-         -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-         -d '{"agent_id":"{{session_id}}-evaluator","status":"working","summary":"Polling QA workers"}'
-       SLEEP_TIME={{heartbeat_interval_secs}}
-       if [ $(({{active_poll_secs}} - WAITED)) -lt "$SLEEP_TIME" ]; then
-         SLEEP_TIME=$(({{active_poll_secs}} - WAITED))
-       fi
-       sleep "$SLEEP_TIME"
-       WAITED=$((WAITED + SLEEP_TIME))
-     done
-   done
+   {{evaluator_active_heartbeat_snippet}}
    ```
 4. You MUST wait for all {{qa_worker_count}} QA workers to finish before you render the verdict.
 5. {{qa_worker_coverage_rule}}
@@ -810,12 +800,9 @@ These are destructive overrides and require an explicit confirmation body.
      -d '{"verdict":"<PASS|FAIL>","commit_sha":"<sha>","rationale":"<one-line rationale based on contract criteria>","criteria":[{"number":1,"result":"pass","evidence":"<observation>","evidence_refs":["<worker/report reference>"]}]}'
    ```
 2. If a pass-criterion cannot be exercised because the required UI/host is not running, OR a QA worker could not report over HTTP, you MUST POST `{"verdict":"BLOCKED","blocked_reason":"ui-unavailable"|"http-failure","blocked_detail":"<which criterion/worker>"}` to the same `/qa/verdict` endpoint instead of guessing or stalling.
-3. After the POST, you MUST confirm that `.hive-manager/{{session_id}}/peer/qa-verdict.json` appears within a bounded interval:
+3. After the POST, use your native file-read tool to check `.hive-manager/{{session_id}}/peer/qa-verdict.json`. If it is absent, wait with this standalone command and check again. Stop checking after 30 seconds.
    ```bash
-   for attempt in $(seq 1 6); do
-     [ -f ".hive-manager/{{session_id}}/peer/qa-verdict.json" ] && break
-     sleep 5
-   done
+   sleep 5
    ```
 4. If the peer file is still missing, you MUST retry the same POST exactly once and poll again for up to 30 seconds.
 5. If `.hive-manager/{{session_id}}/peer/qa-verdict.json` is still missing after the retry window, you MUST report `BLOCKED`, then keep polling your task file and heartbeating. BLOCKED is a question to the Queen, not an exit — the answer arrives as an edit to your task file.
@@ -1233,27 +1220,10 @@ git, build, and test commands against that path.
 
 ## Phase 1: Wait For The QA Verdict
 
-1. You MUST poll for the Evaluator's verdict. You MUST NOT use `/loop`.
-   The heartbeat is nested INSIDE the {{idle_poll_secs}}s file poll so it keeps the required
-   {{heartbeat_cadence}} cadence — a run that goes quiet longer than that is treated as stuck.
-   The sleep is clamped to whatever is LEFT of the file poll, so a short poll never overshoots.
+1. Use your native file-read tool to look for `.hive-manager/{{session_id}}/peer/qa-verdict.json`. Do not use `/loop`.
+   If the verdict is absent, run the heartbeat as a standalone command and then run `sleep {{qa_idle_sleep_secs}}` separately. Repeat within the {{idle_poll_secs}}s poll window, using a shorter final sleep if fewer seconds remain. Then retry the native read.
    ```bash
-   while [ ! -f ".hive-manager/{{session_id}}/peer/qa-verdict.json" ]; do
-     WAITED=0
-     while [ "$WAITED" -lt {{idle_poll_secs}} ]; do
-       {{api_curl}} -fsS -X POST "{{api_base_url}}/api/sessions/{{session_id}}/heartbeat" \
-         -H "Content-Type: application/json" \
-         -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-         -d '{"agent_id":"{{session_id}}-prince","status":"idle","summary":"Waiting for QA verdict"}'
-       SLEEP_TIME={{heartbeat_interval_secs}}
-       if [ $(({{idle_poll_secs}} - WAITED)) -lt "$SLEEP_TIME" ]; then
-         SLEEP_TIME=$(({{idle_poll_secs}} - WAITED))
-       fi
-       sleep "$SLEEP_TIME"
-       WAITED=$((WAITED + SLEEP_TIME))
-     done
-   done
-   cat ".hive-manager/{{session_id}}/peer/qa-verdict.json"
+   {{prince_idle_heartbeat_snippet}}
    ```
 2. You MUST read the full verdict, including the `verdict` field and every `REQUIRED_FIXES` /
    failing `CRITERION` line. Treat a `BLOCKED` verdict as findings too — the criteria could not
@@ -1278,28 +1248,9 @@ git, build, and test commands against that path.
    - You MUST set `parent_id` to `{{session_id}}-prince` so fixer lineage remains under you.
    - You MUST give each fixer a precise, self-contained task derived from the QA finding.
    - You MUST put the full finding text to resolve, verbatim, in `initial_task`.
-2. You MUST poll your fixers' task files every {{active_poll_secs}}s until each reaches
-   `COMPLETED` or `BLOCKED`. Poll the files on that interval, but send this heartbeat
-   {{heartbeat_cadence}} throughout — the file poll is slow by design, your heartbeat is not.
-   The sleep is clamped to whatever is LEFT of the poll interval, so a short interval never
-   overshoots:
+2. Use native file reads for your fixers' task files every {{active_poll_secs}}s until each is `COMPLETED` or `BLOCKED`. Between reads, run the heartbeat as a standalone command and then run `sleep {{qa_active_sleep_secs}}` separately. Repeat within each window, using a shorter final sleep if fewer seconds remain.
    ```bash
-   while true; do
-     # Check each fixer's task file here; break when all are COMPLETED or BLOCKED.
-     WAITED=0
-     while [ "$WAITED" -lt {{active_poll_secs}} ]; do
-       {{api_curl}} -fsS -X POST "{{api_base_url}}/api/sessions/{{session_id}}/heartbeat" \
-         -H "Content-Type: application/json" \
-         -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-         -d '{"agent_id":"{{session_id}}-prince","status":"working","summary":"Driving fixers"}'
-       SLEEP_TIME={{heartbeat_interval_secs}}
-       if [ $(({{active_poll_secs}} - WAITED)) -lt "$SLEEP_TIME" ]; then
-         SLEEP_TIME=$(({{active_poll_secs}} - WAITED))
-       fi
-       sleep "$SLEEP_TIME"
-       WAITED=$((WAITED + SLEEP_TIME))
-     done
-   done
+   {{prince_active_heartbeat_snippet}}
    ```
 3. You MUST verify each finding is actually resolved (inspect the diff / re-run the relevant check).
    You own the outcome — do not certify on a fixer's say-so alone.
@@ -1490,23 +1441,9 @@ No wiki is configured. Skip wiki capture.
 If the debate produced durable knowledge, write it under `{{global_wiki_path}}`. If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Update the index. If this directory is a Git worktree, commit the entry locally. Do not push or create a PR.
 {{/if}}
 {{#if wiki_is_remote}}
-If the debate produced durable knowledge, capture the verdict in `{{global_wiki_path}}` with this Draft -> PR flow:
+If the debate produced durable knowledge, prepare a Markdown entry in your assigned worktree or in your task output. Follow `{{wiki_schema_path}}` when available, or use minimal frontmatter with `title`, `category`, and `last_updated`. Summarize the verdict and cite its sources.
 
-```bash
-cd "{{global_wiki_path}}"
-git checkout main && git pull --ff-only
-git checkout -b debate/{{topic_slug}}
-```
-
-If `{{wiki_schema_path}}` exists, read and follow it. Otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Write a markdown entry summarizing the debate and sources, then:
-
-```bash
-git add -A
-git commit -m "debate: {{topic_slug}} verdict"
-git push -u origin debate/{{topic_slug}}
-gh pr create --base main --title "debate: {{topic_slug}} verdict" --body "Captures debate verdict for {{topic}}"
-```
-
+Send the entry and its destination (`{{global_wiki_path}}`) through the authenticated Queen conversation. The outer agent or operator opens the wiki PR.
 {{/if}}
 
 ## Constraints
@@ -1743,24 +1680,9 @@ No wiki is configured. Skip wiki capture.
 When the findings are worth keeping, write them under `{{global_wiki_path}}`. If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Include the synthesis and a Sources section, and update the index. If this directory is a Git worktree, commit locally. Do not push or create a PR.
 {{/if}}
 {{#if wiki_is_remote}}
-When the findings are worth keeping, persist them to `{{global_wiki_path}}` via a Draft -> PR workflow.
+When the findings are worth keeping, prepare a Markdown entry in your assigned worktree or in your task output. Follow `{{wiki_schema_path}}` when available, or use minimal frontmatter with `title`, `category`, and `last_updated`. Include the synthesis and a Sources section.
 
-```bash
-cd "{{global_wiki_path}}"
-git checkout main && git pull --ff-only
-git checkout -b research/<topic-slug>
-```
-
-If `{{wiki_schema_path}}` exists, read and follow it; otherwise use minimal frontmatter: `title`, `category`, `last_updated`. Write a markdown entry with the synthesis and a Sources section.
-
-```bash
-git add -A
-git commit -m "research: <topic> findings"
-git push -u origin research/<topic-slug>
-gh pr create --base main --title "research: <topic> findings" --body "<short description of findings>"
-```
-
-Report the resulting PR URL back in the conversation so the user can review it.
+Send the entry and its destination (`{{global_wiki_path}}`) through the authenticated Queen conversation. The outer agent or operator opens the wiki PR.
 {{/if}}
 
 ## Constraints (IMPORTANT)
@@ -2273,18 +2195,7 @@ You are a Planner agent managing the {{domain}} domain in a Swarm session.
                 ),
             );
         }
-        rendered = rendered.replace(
-            "{{evaluator_idle_heartbeat_snippet}}",
-            &heartbeat_snippet_for_cli(
-                context.variables.get("cli").map(String::as_str).unwrap_or("claude"),
-                &api_base_url,
-                &context.session_id,
-                &format!("{}-evaluator", context.session_id),
-                "idle",
-                "Waiting for milestone handoff",
-                &[],
-            ),
-        );
+        render_qa_polling(&mut rendered, context, &api_base_url);
 
         for (key, value) in &context.variables {
             let placeholder = format!("{{{{{}}}}}", key);
@@ -2824,311 +2735,31 @@ mod tests {
         }
     }
 
-    /// Right-hand side of every `NAME=...` assignment in `block`, in source order.
-    fn shell_assignments<'a>(block: &'a str, name: &str) -> Vec<&'a str> {
-        let prefix = format!("{name}=");
-        block
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(prefix.as_str()))
-            .map(str::trim)
-            .collect()
-    }
-
-    /// `if [ EXPR -lt "$var" ]; then` -> `Some(EXPR)`. Any other line -> `None`.
-    fn downward_guard_expression<'a>(line: &'a str, var: &str) -> Option<&'a str> {
-        let rest = line.trim().strip_prefix("if [ ")?;
-        let quoted = format!("-lt \"${var}\" ]");
-        let bare = format!("-lt ${var} ]");
-        let cut = rest.find(&quoted).or_else(|| rest.find(&bare))?;
-        Some(rest[..cut].trim())
-    }
-
-    /// The poll window an inner `while [ "$WAITED" -lt <token> ]` loop is serving, as
-    /// `(ident, seconds)`. `None` means the block has no such loop. Panics rather than
-    /// returning `None` when a window exists but cannot be resolved — an unresolvable
-    /// window would silently drop this guard's coverage of that block.
-    fn resolve_poll_window(label: &str, block: &str) -> Option<(String, u64)> {
-        let mut window = None;
-        for line in block.lines() {
-            let Some(rest) = line.trim().strip_prefix("while [ \"$WAITED\" -lt ") else {
-                continue;
-            };
-            let token = rest
-                .split(']')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"');
-            if let Ok(secs) = token.parse::<u64>() {
-                window = Some((token.to_string(), secs));
-                continue;
-            }
-            // A shell-variable window (the evaluator's `$WAIT_FOR`): the loop must fit
-            // inside the SMALLEST value the block ever assigns it, so bound on that.
-            let ident = token.trim_start_matches('$').to_string();
-            let tightest = shell_assignments(block, &ident)
-                .into_iter()
-                .filter_map(|rhs| rhs.parse::<u64>().ok())
-                .min()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{label}: poll window `{token}` has no literal assignment in its \
-                         block, so no sleep in it can be bounded — resolve the window or \
-                         this guard is scanning blind"
-                    )
-                });
-            window = Some((ident, tightest));
-        }
-        window
-    }
-
-    /// Prove that `sleep "$var"` can never exceed the cadence OR the poll window, without
-    /// evaluating shell arithmetic.
-    ///
-    /// A general shell-arithmetic evaluator is out of scope, and simply skipping `$`-tokens
-    /// would make this guard blind to the exact four loops the clamp lives in. So the SHAPE
-    /// is pinned instead — the only shape that is provably non-raising:
-    ///   1. the first assignment is a literal no larger than the instructed cadence, and
-    ///   2. every later assignment sits directly under an `if [ EXPR -lt "$var" ]` guard and
-    ///      assigns that same `EXPR` — a branch taken only when `EXPR` is already smaller,
-    ///      assigning exactly what was proven smaller, so `var` can only ever go DOWN, and
-    ///   3. `EXPR` is the time remaining in this loop's own window (`window - WAITED`), so
-    ///      the clamp restores the loop's polling semantics rather than some other bound.
-    fn assert_sleep_var_is_clamped(label: &str, block: &str, var: &str, window_ident: &str) {
-        let lines: Vec<&str> = block.lines().collect();
-        let prefix = format!("{var}=");
-        let mut initialised: Option<u64> = None;
-        let mut clamps = 0usize;
-
-        for (idx, line) in lines.iter().enumerate() {
-            let Some(rhs) = line.trim().strip_prefix(prefix.as_str()) else {
-                continue;
-            };
-            let rhs = rhs.trim();
-
-            if initialised.is_none() {
-                let init = rhs.parse::<u64>().unwrap_or_else(|_| {
-                    panic!(
-                        "{label}: `sleep \"${var}\"` — the first assignment is `{var}={rhs}`, \
-                         not a literal. {var} must start from the rendered heartbeat interval \
-                         or its bound is unprovable"
-                    )
-                });
-                assert!(
-                    init <= HEARTBEAT_MAX_INTERVAL_SECS,
-                    "{label}: {var} is initialised to {init}s, ABOVE the instructed \
-                     {HEARTBEAT_MAX_INTERVAL_SECS}s cadence — the loop would beat slower than \
-                     the prompt it ships with"
-                );
-                initialised = Some(init);
-                continue;
-            }
-
-            let guard = idx
-                .checked_sub(1)
-                .and_then(|prev| downward_guard_expression(lines[prev], var))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{label}: `{var}={rhs}` is not the body of an \
-                         `if [ ... -lt \"${var}\" ]` guard — an unguarded reassignment can \
-                         RAISE the sleep above the {HEARTBEAT_MAX_INTERVAL_SECS}s cadence"
-                    )
-                });
-            assert_eq!(
-                guard, rhs,
-                "{label}: the clamp tests `{guard}` but assigns `{rhs}` — only assigning the \
-                 very expression proven smaller can lower {var}"
-            );
-            // Operand ORDER, not just operand presence. `$((WAITED - 480))` mentions both
-            // idents and is textually identical on each side of the guard, so a containment
-            // check alone accepts it — while it evaluates negative, `sleep` rejects the
-            // argument, and the loop spins hot hammering the heartbeat endpoint. That is a
-            // worse failure than the overshoot this clamp exists to fix.
-            let remaining = format!("{window_ident} - WAITED");
-            assert!(
-                guard.contains(&remaining),
-                "{label}: the clamp tests `{guard}`, which is not the time REMAINING in this \
-                 loop's own window — that must be `{remaining}` in exactly that order. \
-                 Reversed operands evaluate negative, `sleep` rejects it, and the loop spins \
-                 without ever sleeping"
-            );
-            clamps += 1;
-        }
-
-        assert!(
-            initialised.is_some(),
-            "{label}: `sleep \"${var}\"` with no assignment to {var} anywhere in the block — \
-             an unbounded sleep in a heartbeat loop"
-        );
-        assert!(
-            clamps >= 1,
-            "{label}: `sleep \"${var}\"` is never clamped down to the remaining poll window, \
-             so a window shorter than {HEARTBEAT_MAX_INTERVAL_SECS}s overshoots it"
-        );
-    }
-
-    /// #141 follow-up: a heartbeat nested in a bash loop is a cadence enforced by CODE, not
-    /// by the model obeying prose — the loop's own `sleep` decides the real beat rate, and
-    /// prose stating otherwise is decoration. The evaluator and prince polled files every
-    /// 480s (first poll 1200s) with the heartbeat INSIDE that loop, so they beat 12x-30x
-    /// slower than the instruction they shipped with, while the whole suite stayed green.
-    /// Assert the structural rule instead of any literal: every `sleep` sitting between two
-    /// heartbeats must stay within the instructed cadence. A literal sweep (the `60-90`
-    /// check above) structurally cannot catch this.
-    ///
-    /// #169 review: #141 then over-corrected, sleeping the full cadence UNCONDITIONALLY
-    /// inside the poll loop, so a 15s smoke window slept 40s — an 8x overshoot in the other
-    /// direction. A sleep must therefore fit inside BOTH bounds: the cadence (going quiet is
-    /// fatal) and the loop's own poll window (overshooting it changes the loop's semantics).
-    /// Sleeping LESS than the cadence is always safe; sleeping more is not.
     #[test]
-    fn heartbeat_loops_sleep_within_the_instructed_cadence() {
-        // Counted across ALL profiles, and asserted only once every profile has been
-        // scanned: the per-sleep assertions are the substantive ones, and a profile-scoped
-        // count guard would short-circuit them before the short-window profiles ever ran.
-        let mut heartbeat_blocks = 0usize;
-        let mut clamped_sleeps: Vec<String> = Vec::new();
-
-        for (profile, idle, active, evaluator_first) in POLL_PROFILES {
-            let engine = TemplateEngine::default();
-            let context = heartbeat_loop_context(idle, active, evaluator_first);
-            let names: Vec<String> = engine.builtin_templates.keys().cloned().collect();
-
-            for name in names {
-                let rendered = engine
-                    .render_template(&name, &context)
-                    .unwrap_or_else(|err| panic!("{profile}/{name}: render failed: {err:?}"));
-
-                for block in rendered.split("```bash").skip(1) {
-                    let block = block.split("```").next().unwrap_or("");
-                    if !block.contains("/heartbeat") {
-                        continue;
-                    }
-                    heartbeat_blocks += 1;
-
-                    let label = format!("{profile}/{name}");
-                    let window = resolve_poll_window(&label, block);
-
-                    let tokens: Vec<&str> = block.split_whitespace().collect();
-                    for pair in tokens.windows(2) {
-                        if pair[0] != "sleep" {
-                            continue;
-                        }
-                        let token = pair[1].trim_matches('"');
-
-                        if let Some(var) = token.strip_prefix('$') {
-                            let (window_ident, _) = window.as_ref().unwrap_or_else(|| {
-                                panic!(
-                                    "{label}: `sleep {token}` is not inside a \
-                                     `while [ \"$WAITED\" -lt ... ]` poll loop, so there is no \
-                                     window to bound it against"
-                                )
-                            });
-                            assert_sleep_var_is_clamped(&label, block, var, window_ident);
-                            clamped_sleeps.push(format!("{profile}/{name}"));
-                            continue;
-                        }
-
-                        let secs: u64 = token.parse().unwrap_or_else(|_| {
-                            panic!(
-                                "{label}: `sleep {token}` inside a heartbeat loop resolved to \
-                                 neither a number nor a clamped variable — an unsubstituted \
-                                 placeholder would hide the real cadence"
-                            )
-                        });
-                        assert!(
-                            secs <= HEARTBEAT_MAX_INTERVAL_SECS,
-                            "{label}: heartbeat loop sleeps {secs}s, far longer than the \
-                             instructed {HEARTBEAT_MAX_INTERVAL_SECS}s maximum — the prompt's \
-                             stated cadence is decoration if the loop it ships with beats slower"
-                        );
-                        if let Some((_, bound)) = window.as_ref() {
-                            assert!(
-                                secs <= *bound,
-                                "{label}: heartbeat loop sleeps {secs}s to serve a {bound}s poll \
-                                 window — it overshoots the window it is waiting out and changes \
-                                 the loop's polling semantics. Clamp to the remaining window."
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Guard the guard: if the block-detection heuristic stops matching, this test would
-        // pass by scanning nothing. Name the two templates that actually carry the clamped
-        // loops per profile, so losing any one of them fails loudly rather than quietly
-        // shrinking the count.
-        let profiles = POLL_PROFILES.len();
-        assert!(
-            heartbeat_blocks >= 4 * profiles,
-            "expected to scan the evaluator and prince heartbeat loops in every profile, only \
-             found {heartbeat_blocks} heartbeat-bearing bash blocks"
-        );
-        for (profile, ..) in POLL_PROFILES {
-            for owner in ["roles/evaluator", "roles/prince"] {
-                let expected = format!("{profile}/{owner}");
-                // Two clamped loops apiece: evaluator idle + QA poll, prince verdict + fixers.
-                let found = clamped_sleeps
-                    .iter()
-                    .filter(|got| **got == expected)
-                    .count();
-                assert_eq!(
-                    found, 2,
-                    "expected 2 clamped heartbeat sleeps in {expected}, found {found} — the \
-                     four loops this guard exists for are {clamped_sleeps:?}"
-                );
-            }
-        }
-    }
-
-    /// #169 review, rendered-output half: the constants are not the deliverable, the prompt
-    /// text is. With a poll window SHORTER than the cadence, the rendered prompt must not
-    /// instruct the longer sleep — and the clamp it does render must be bound to that
-    /// window's actual number.
-    #[test]
-    fn a_poll_window_shorter_than_the_cadence_renders_no_longer_sleep() {
+    fn qa_polling_uses_standalone_bounded_waits_and_native_reads() {
         let engine = TemplateEngine::default();
-        let context = heartbeat_loop_context("5", "5", "5");
-        let cadence_sleep = format!("sleep {HEARTBEAT_MAX_INTERVAL_SECS}");
-
-        // The evaluator's window is the shell var it just assigned from the 5s poll values;
-        // the prince's is the substituted literal. Both must clamp against their own window.
-        let expected_clamps = [
-            ("roles/evaluator", "SLEEP_TIME=$((WAIT_FOR - WAITED))"),
-            ("roles/prince", "SLEEP_TIME=$((5 - WAITED))"),
-        ];
-
-        for (name, expected_clamp) in expected_clamps {
-            let rendered = engine
-                .render_template(name, &context)
-                .expect("render heartbeat-loop template");
-
-            assert!(
-                !rendered.contains(&cadence_sleep),
-                "{name}: renders `{cadence_sleep}` for a 5s poll window — an 8x-over sleep \
-                 the window never asked for"
-            );
-            assert!(
-                rendered.contains(expected_clamp),
-                "{name}: the rendered clamp `{expected_clamp}` is not bound to the 5s window \
-                 it was rendered with"
-            );
-            assert!(
-                rendered.contains("sleep \"$SLEEP_TIME\""),
-                "{name}: rendered prompt no longer sleeps the clamped value"
-            );
+        for (profile, idle, active, evaluator_first) in POLL_PROFILES {
+            let context = heartbeat_loop_context(idle, active, evaluator_first);
+            for (role, expected_windows) in [
+                ("evaluator", vec![evaluator_first, idle, active]),
+                ("prince", vec![idle, active]),
+            ] {
+                let rendered = engine
+                    .render_template(&format!("roles/{role}"), &context)
+                    .expect("render QA polling prompt");
+                assert!(!rendered.contains("while ["), "{profile}/{role}");
+                assert!(rendered.contains("native file-read tool"), "{profile}/{role}");
+                assert_eq!(rendered.matches("cat <<'JSON' |").count(), 2, "{profile}/{role}");
+                assert_eq!(rendered.matches(&format!("\"agent_id\":\"session-141-{role}\"")).count(), 2);
+                let sleeps: Vec<u64> = rendered.split("`sleep ").skip(1)
+                    .filter_map(|value| value.split_once('`')?.0.parse().ok())
+                    .collect();
+                let expected: Vec<u64> = expected_windows.into_iter()
+                    .map(|window| window.parse::<u64>().unwrap().min(HEARTBEAT_MAX_INTERVAL_SECS))
+                    .collect();
+                assert_eq!(sleeps, expected, "{profile}/{role}");
+            }
         }
-
-        // The evaluator's `$WAIT_FOR` is only a 5s bound because it was assigned from the 5s
-        // poll values — assert that link, or the clamp above proves nothing about the window.
-        let evaluator = engine
-            .render_template("roles/evaluator", &context)
-            .expect("render evaluator");
-        assert!(
-            evaluator.contains("WAIT_FOR=5"),
-            "roles/evaluator: `$WAIT_FOR` is not the 5s poll window it was rendered with"
-        );
     }
 
     #[test]
@@ -3143,14 +2774,14 @@ mod tests {
         );
 
         assert!(rendered.contains("cat <<'JSON' | curl"));
-        assert!(rendered.contains("curl -fsS -X POST"));
+        assert!(rendered.contains("curl -q --noproxy '*' -fsS -X POST"));
         assert!(rendered.contains("--data-binary @-"));
         assert!(rendered.contains(r#""summary":"Don't block""#));
         assert!(!rendered.contains("completed_nodes"));
         assert!(!rendered.contains(" -d '"));
         assert_eq!(
             rendered,
-            "cat <<'JSON' | curl -fsS -X POST \"http://localhost:18800/api/sessions/session-123/heartbeat\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\" \\\n  --data-binary @-\n{\"agent_id\":\"worker-1\",\"status\":\"working\",\"summary\":\"Don't block\"}\nJSON"
+            "cat <<'JSON' | curl -q --noproxy '*' -fsS -X POST \"http://localhost:18800/api/sessions/session-123/heartbeat\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\" \\\n  --data-binary @-\n{\"agent_id\":\"worker-1\",\"status\":\"working\",\"summary\":\"Don't block\"}\nJSON"
         );
     }
 

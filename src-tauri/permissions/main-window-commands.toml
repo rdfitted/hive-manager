@@ -3,6 +3,9 @@ identifier = "main-window-commands"
 description = "Allows the trusted main window to invoke every application command registered by Hive Manager."
 commands.allow = [
     "resolve_approval",
+    "get_tripwire_status",
+    "resolve_tripwire",
+    "resolve_credential_approval",
     "create_pty",
     "write_to_pty",
     "paste_to_pty",

@@ -898,7 +898,10 @@ pub async fn operator_inject(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = injection_result.map_err(|error| ApiError::internal(error.to_string()))?;
+    let mut receipt = injection_result.map_err(|error| match error {
+        InjectionError::HiveFrozen => map_injection_error(error),
+        other => ApiError::internal(other.to_string()),
+    })?;
     inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
     record_injection_submission(&state, &id, &target_agent_id, &receipt);
     let measurement =
@@ -919,30 +922,31 @@ pub async fn queen_inject(
     validate_session_id(&id)?;
     validate_agent_id(&payload.queen_id)?;
     validate_agent_id(&payload.target_worker_id)?;
-    crate::coordination::role_contract::observe_from_state(
-        &state,
-        &id,
-        &payload.queen_id,
-        crate::coordination::role_contract::Channel::QueenInject,
-        &payload.message,
-        false,
-    );
-
     let target_worker_id = payload.target_worker_id.clone();
     let transaction_lock = injection_transaction_lock(&state, &target_worker_id);
     let _transaction_guard = transaction_lock.lock().await;
     let pre_write_baseline = observe_pre_write_activity(&state, &target_worker_id).await;
     let injection_target_worker_id = target_worker_id.clone();
     let manager = Arc::clone(&state.injection_manager);
+    let observed_state = Arc::clone(&state);
     let injection_session_id = id.clone();
     let injection_result = tokio::task::spawn_blocking(move || {
-        manager.read().queen_inject(
+        let receipt = manager.read().queen_inject(
             &injection_session_id,
             &payload.queen_id,
             &injection_target_worker_id,
             &payload.message,
             payload.submit,
-        )
+        )?;
+        crate::coordination::role_contract::observe_from_state(
+            &observed_state,
+            &injection_session_id,
+            &payload.queen_id,
+            crate::coordination::role_contract::Channel::QueenInject,
+            &payload.message,
+            false,
+        );
+        Ok(receipt)
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
@@ -967,30 +971,31 @@ pub async fn evaluator_inject(
     validate_session_id(&id)?;
     validate_agent_id(&payload.evaluator_id)?;
     validate_agent_id(&payload.target_agent_id)?;
-    crate::coordination::role_contract::observe_from_state(
-        &state,
-        &id,
-        &payload.evaluator_id,
-        crate::coordination::role_contract::Channel::EvaluatorInject,
-        &payload.message,
-        false,
-    );
-
     let target_agent_id = payload.target_agent_id.clone();
     let transaction_lock = injection_transaction_lock(&state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
     let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
     let injection_target_agent_id = target_agent_id.clone();
     let manager = Arc::clone(&state.injection_manager);
+    let observed_state = Arc::clone(&state);
     let injection_session_id = id.clone();
     let injection_result = tokio::task::spawn_blocking(move || {
-        manager.read().evaluator_inject(
+        let receipt = manager.read().evaluator_inject(
             &injection_session_id,
             &payload.evaluator_id,
             &injection_target_agent_id,
             &payload.message,
             payload.submit,
-        )
+        )?;
+        crate::coordination::role_contract::observe_from_state(
+            &observed_state,
+            &injection_session_id,
+            &payload.evaluator_id,
+            crate::coordination::role_contract::Channel::EvaluatorInject,
+            &payload.message,
+            false,
+        );
+        Ok(receipt)
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
@@ -1009,6 +1014,7 @@ pub async fn evaluator_inject(
 
 fn map_injection_error(error: InjectionError) -> ApiError {
     match error {
+        InjectionError::HiveFrozen => frozen_injection_error(),
         InjectionError::NotAuthorized(message) => {
             ApiError::new(axum::http::StatusCode::FORBIDDEN, message)
         }
@@ -1017,6 +1023,13 @@ fn map_injection_error(error: InjectionError) -> ApiError {
         }
         other => ApiError::internal(other.to_string()),
     }
+}
+
+pub(super) fn frozen_injection_error() -> ApiError {
+    ApiError::conflict_with_details(
+        InjectionError::HiveFrozen.to_string(),
+        std::collections::HashMap::from([("reason_code".into(), serde_json::json!("hive_frozen"))]),
+    )
 }
 
 #[cfg(all(test, windows))]
@@ -1802,6 +1815,8 @@ mod tests {
             assert!(response["submit_screen_activity_basis"].is_string());
         }
     }
+
+    include!("inject_round_two_tests.rs");
 
     #[tokio::test]
     async fn codex_nonce_user_then_turn_confirms_real_fixture() {

@@ -1,6 +1,69 @@
 //! Claude Code CLI adapter implementation.
 
+use std::path::Path;
+
 use super::{AgentLaunchSpec, AgentSignal, BootstrapContext, CliAdapter, LaunchCommand};
+
+const HOOK_DISABLE_SETTINGS: [&str; 2] = ["disableAllHooks", "allowManagedHooksOnly"];
+
+fn hooks_disabled(settings: &super::Settings) -> Option<&'static str> {
+    HOOK_DISABLE_SETTINGS.into_iter().find(|key| {
+        settings.get(*key).and_then(serde_json::Value::as_bool) == Some(true)
+    })
+}
+
+fn check_project_hook_settings(root: &Path) -> Result<(), String> {
+    for name in ["settings.json", "settings.local.json"] {
+        let path = root.join(".claude").join(name);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Cannot check Claude settings {}: {error}", path.display())),
+        };
+        let settings: super::Settings = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|error| format!("Cannot check Claude settings {}: {error}", path.display()))?;
+        if let Some(key) = hooks_disabled(&settings) {
+            return Err(format!("Claude settings {} sets {key}=true and disables the tool guard's hook", path.display()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn guard_args<'a>(
+    args: &[&'a str],
+    spec: &super::GuardSpawn<'_>,
+    hook: &super::GuardHook<'_>,
+) -> Result<(Vec<&'a str>, Vec<String>), String> {
+    let (args, mut settings) = super::take_settings(args, spec.cwd)?;
+    if args.iter().take_while(|arg| **arg != "--").any(|arg| {
+        matches!(arg.split('=').next(), Some("--bare" | "--safe-mode"))
+    }) || hooks_disabled(&settings).is_some() {
+        return Err("the Claude launch options disable unmanaged hooks".into());
+    }
+    check_project_hook_settings(spec.cwd)?;
+    if let Some(project) = (spec.project_of)(spec.session).filter(|project| project != spec.cwd) {
+        check_project_hook_settings(&project)?;
+    }
+    for key in HOOK_DISABLE_SETTINGS {
+        settings.insert(key.to_owned(), serde_json::Value::Bool(false));
+    }
+    let hooks = settings.entry("hooks").or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().ok_or("caller Claude hooks must be a JSON object")?;
+    let pre_use = hooks.entry("PreToolUse").or_insert_with(|| serde_json::json!([]))
+        .as_array_mut().ok_or("caller Claude PreToolUse hooks must be a JSON array")?;
+    pre_use.push(serde_json::json!({
+        "hooks": [{
+            "type": "command",
+            "command": hook.executable,
+            "args": hook.args,
+            "timeout": 20,
+        }]
+    }));
+    let path = spec.state_dir.join(format!("guard-claude-{}.json", spec.seat));
+    super::write_settings(&path, &settings)?;
+    let path = path.to_str().ok_or("Claude guard settings path is not UTF-8")?;
+    Ok((args, vec!["--settings".into(), path.into()]))
+}
 
 /// Claude Code CLI adapter.
 ///
@@ -149,6 +212,53 @@ mod tests {
             role: "worker".to_string(),
             label: Some("Worker 1".to_string()),
         }
+    }
+
+    #[test]
+    fn guarded_claude_pins_hook_flags_and_rejects_conflicting_project_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("seat");
+        let project = temp.path().join("project");
+        for root in [&cwd, &project] {
+            std::fs::create_dir_all(root.join(".claude")).unwrap();
+        }
+        let project_of = |_: &str| Some(project.clone());
+        let spec = super::super::GuardSpawn {
+            session: "fixture-session",
+            seat: "fixture-seat",
+            state_dir: temp.path(),
+            cwd: &cwd,
+            worktree: Some(&cwd),
+            project_of: &project_of,
+            store_dir: temp.path(),
+            agy_settings_overlay: None,
+        };
+        let hook = super::super::GuardHook {
+            executable: "fixture-guard",
+            args: ["hook", "--vendor", "claude", "--session", "fixture-session",
+                "--seat", "fixture-seat", "--state-dir", "fixture-state"],
+        };
+        let output = temp.path().join("guard-claude-fixture-seat.json");
+        for root in [&cwd, &project] {
+            for name in ["settings.json", "settings.local.json"] {
+                let settings = root.join(".claude").join(name);
+                for key in HOOK_DISABLE_SETTINGS {
+                    std::fs::write(&settings, serde_json::json!({ (key): true }).to_string()).unwrap();
+                    let error = guard_args(&[], &spec, &hook).unwrap_err();
+                    assert!(error.contains(key) && error.contains(name), "{error}");
+                    assert!(!output.exists(), "refused launches cannot write guarded settings");
+                }
+                std::fs::remove_file(settings).unwrap();
+            }
+        }
+        std::fs::write(project.join(".claude/settings.json"), r#"{"allowManagedHooksOnly":false}"#).unwrap();
+        let (_, argv) = guard_args(&[], &spec, &hook).unwrap();
+        assert_eq!(argv, vec!["--settings", output.to_str().unwrap()]);
+        let merged: serde_json::Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        for key in HOOK_DISABLE_SETTINGS {
+            assert_eq!(merged[key], false);
+        }
+        assert_eq!(merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "fixture-guard");
     }
 
     #[test]

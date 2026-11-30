@@ -1,0 +1,295 @@
+//! Argument roles for commands with policy-relevant options.
+
+use super::{finish_word, option_value, path_like, ps_parameter, Access, PathOperand, Segment};
+use std::iter::Peekable;
+use std::str::Chars;
+
+pub(super) fn redirect(
+    direction: char,
+    chars: &mut Peekable<Chars<'_>>,
+    word: &mut String,
+    words: &mut Vec<String>,
+) {
+    if word.bytes().all(|byte| byte.is_ascii_digit()) {
+        word.clear();
+    } else {
+        finish_word(word, words);
+    }
+    if chars.next_if_eq(&'&').is_none() || !consume_descriptor(chars) {
+        push_redirection(direction, chars, words);
+    }
+}
+
+pub(super) fn push_redirection(
+    direction: char,
+    chars: &mut Peekable<Chars<'_>>,
+    words: &mut Vec<String>,
+) {
+    let mut operator = direction.to_string();
+    operator.extend(chars.next_if_eq(&direction));
+    words.push(operator);
+}
+
+fn consume_descriptor(chars: &mut Peekable<Chars<'_>>) -> bool {
+    let mut candidate = chars.clone();
+    while candidate.next_if(|ch| matches!(ch, ' ' | '\t')).is_some() {}
+    if candidate.next_if_eq(&'-').is_none() {
+        if candidate.next_if(char::is_ascii_digit).is_none() {
+            return false;
+        }
+        while candidate.next_if(char::is_ascii_digit).is_some() {}
+    }
+    if candidate
+        .peek()
+        .is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, ';' | '|' | '&' | '<' | '>'))
+    {
+        return false;
+    }
+    *chars = candidate;
+    true
+}
+
+pub(super) fn upload(program: &str, args: &[&str]) -> bool {
+    let curl = program == "curl";
+    (curl && curl_upload(args)) || powershell_upload(args, curl)
+}
+
+fn powershell_upload(args: &[&str], curl_alias: bool) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let (flag, attached) = option_value(arg);
+        if curl_alias && flag.len() <= 2 {
+            return false;
+        }
+        let value = attached
+            .or_else(|| args.get(index + 1).copied())
+            .unwrap_or_default();
+        let lower = flag.to_ascii_lowercase();
+        ps_parameter(flag, "infile")
+            || matches!(lower.as_str(), "--post-file" | "--body-file")
+            || ps_parameter(flag, "form")
+                && (file_argument(value) || value.starts_with(['@', '$', '(']))
+            || (ps_parameter(flag, "body")
+                || ps_parameter(flag, "headers")
+                || lower == "--post-data")
+                && (sensitive_argument(value) || value.starts_with('('))
+    })
+}
+
+fn curl_upload(args: &[&str]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let next = args.get(index + 1).copied().unwrap_or_default();
+        if let Some(long) = arg.strip_prefix("--") {
+            let (flag, value) = long.split_once('=').unwrap_or((long, next));
+            return flag == "upload-file"
+                || flag.starts_with("form") && file_argument(value)
+                || flag == "data-urlencode"
+                    && value
+                        .split_once('@')
+                        .is_some_and(|(name, _)| !name.contains('='))
+                || (flag.starts_with("data") || matches!(flag, "json" | "header"))
+                    && (file_argument(value) || sensitive_argument(value));
+        }
+        arg.strip_prefix('-')
+            .is_some_and(|short| short_curl_upload(short, next))
+    })
+}
+
+fn short_curl_upload(short: &str, next: &str) -> bool {
+    for (offset, flag) in short.char_indices() {
+        let attached = &short[offset + flag.len_utf8()..];
+        let value = if attached.is_empty() { next } else { attached };
+        match flag {
+            'T' => return true,
+            'F' => return file_argument(value),
+            'd' | 'H' => return file_argument(value) || sensitive_argument(value),
+            's' | 'S' | 'f' | 'v' | 'L' | 'k' | 'i' | 'I' | 'G' | 'N' | 'g' | 'q' => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn file_argument(arg: &str) -> bool {
+    arg.starts_with('@') || arg.contains("=@") || arg.contains("=<")
+}
+
+fn sensitive_argument(arg: &str) -> bool {
+    let arg = arg.to_ascii_lowercase();
+    [
+        "authorization",
+        "bearer ",
+        "token=",
+        "secret=",
+        "password=",
+        "api_key",
+        "api-key",
+        "$env:",
+    ]
+    .iter()
+    .any(|marker| arg.contains(marker))
+}
+
+pub(super) fn path_operands<'a>(
+    segment: &'a Segment,
+    git: Option<&super::GitCommand<'_>>,
+    arguments: bool,
+) -> impl Iterator<Item = PathOperand<'a>> {
+    let first = segment.program_index().unwrap_or(0);
+    let access = segment.access(git);
+    let file_operands = segment.uses_file_operands();
+    let arguments = arguments && !segment.changes_directory();
+    let mut git_prefix = git.map_or(0, |git| git.prefix_len);
+    segment
+        .words
+        .iter()
+        .enumerate()
+        .scan(None, move |redirection, (index, word)| {
+            if let Some(access) = redirection_access(word) {
+                *redirection = Some(access);
+                return Some(None);
+            }
+            let redirected = redirection.take();
+            if redirected.is_none() {
+                if index <= first || !arguments {
+                    return Some(None);
+                }
+                if git_prefix != 0 {
+                    git_prefix -= 1;
+                    return Some(None);
+                }
+            }
+            let (flag, argument) = option_value(word);
+            if argument.is_some() && ps_parameter(flag, "value") {
+                return Some(None);
+            }
+            let word = argument.unwrap_or(word);
+            let word = word.trim_start_matches('@');
+            let word = if segment.program() == "go" && word.starts_with("./") {
+                word.strip_suffix("/...").unwrap_or(word)
+            } else {
+                word
+            };
+            let plain_operand =
+                file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
+            let candidate = (redirected.is_some() || path_like(word) || plain_operand)
+                && !word.is_empty()
+                && !word.contains("://")
+                && !word.starts_with("/dev/");
+            Some(candidate.then_some(PathOperand {
+                spelling: word,
+                access: redirected.unwrap_or(access),
+                required: redirected.is_some() || plain_operand,
+                redirected: redirected.is_some(),
+            }))
+        })
+        .flatten()
+}
+
+fn redirection_access(word: &str) -> Option<Access> {
+    match word {
+        ">" | ">>" => Some(Access::Write),
+        "<" | "<<" => Some(Access::Read),
+        _ => None,
+    }
+}
+
+pub(super) fn without_redirections<'a>(
+    args: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    without_redirection_tokens(args.enumerate()).map(|(_, token)| token)
+}
+
+pub(super) fn without_redirection_tokens<'a>(
+    mut args: impl Iterator<Item = (usize, &'a str)>,
+) -> impl Iterator<Item = (usize, &'a str)> {
+    std::iter::from_fn(move || loop {
+        match args.next()? {
+            (_, ">" | ">>" | "<" | "<<") => {
+                args.next()?;
+            }
+            token => return Some(token),
+        }
+    })
+}
+
+pub(super) fn search_sources<'a>(
+    program: &str,
+    args: impl Iterator<Item = &'a str>,
+    piped: bool,
+) -> Option<Result<Vec<&'a str>, ()>> {
+    matches!(program, "rg" | "grep" | "select-string").then(|| bounded_search(program, args, piped))
+}
+
+fn bounded_search<'a>(
+    program: &str,
+    mut args: impl Iterator<Item = &'a str>,
+    piped: bool,
+) -> Result<Vec<&'a str>, ()> {
+    let powershell = program == "select-string";
+    if search_has_external_options(program) {
+        return Err(());
+    }
+    let mut pattern = false;
+    let mut options = true;
+    let mut files = Vec::new();
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg.starts_with('-') {
+            match arg {
+                "-e" | "--regexp" if !powershell => {
+                    args.next().ok_or(())?;
+                    pattern = true;
+                }
+                _ if powershell && arg.eq_ignore_ascii_case("-Pattern") => {
+                    args.next().ok_or(())?;
+                    pattern = true;
+                }
+                _ if powershell && arg.eq_ignore_ascii_case("-LiteralPath") => {
+                    files.push(args.next().ok_or(())?);
+                }
+                _ if allowed_search_flag(program, arg) => {}
+                _ => return Err(()),
+            }
+        } else if !pattern {
+            pattern = true;
+        } else {
+            files.push(arg);
+        }
+    }
+    if pattern
+        && (!files.is_empty() || piped && !powershell)
+        && files.iter().all(|file| literal_search_file(file))
+    {
+        Ok(files)
+    } else {
+        Err(())
+    }
+}
+
+fn search_has_external_options(program: &str) -> bool {
+    match program {
+        "rg" => std::env::var_os("RIPGREP_CONFIG_PATH").is_some(),
+        "grep" => std::env::var_os("GREP_OPTIONS").is_some(),
+        _ => false,
+    }
+}
+
+fn allowed_search_flag(program: &str, arg: &str) -> bool {
+    if program == "select-string" {
+        return false;
+    }
+    match arg {
+        "--line-number" | "--ignore-case" | "--fixed-strings" => true,
+        "--no-config" => program == "rg",
+        "--extended-regexp" => program == "grep",
+        arg if !arg.starts_with("--") => arg[1..]
+            .bytes()
+            .all(|flag| b"nivFwxclq".contains(&flag) || program == "grep" && flag == b'E'),
+        _ => false,
+    }
+}
+
+fn literal_search_file(file: &str) -> bool {
+    !file.is_empty() && file != "-" && !file.contains(['*', '?', '[', ']', ','])
+}

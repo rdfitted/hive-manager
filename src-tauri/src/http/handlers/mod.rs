@@ -1,3 +1,4 @@
+pub(crate) mod tripwire;
 pub mod actions;
 pub mod agents;
 pub mod agent_events;

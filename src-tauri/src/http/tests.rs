@@ -4841,10 +4841,10 @@ async fn test_create_hive_accepts_per_worker_model_overrides() {
                 "label": "Codex worker"
             },
             {
-                "cli": "cursor",
-                "model": "composer-2.5",
+                "cli": "claude",
+                "model": "sonnet",
                 "flags": [],
-                "label": "Cursor worker"
+                "label": "Claude worker"
             }
         ],
         "smoke_test": true
@@ -4893,11 +4893,11 @@ async fn test_create_hive_accepts_per_worker_model_overrides() {
             .find(|worker| worker.config.cli == "codex")
             .expect("codex worker should be present");
         assert_eq!(codex_worker.config.model.as_deref(), Some("gpt-5.5"));
-        let cursor_worker = workers
+        let claude_worker = workers
             .iter()
-            .find(|worker| worker.config.cli == "cursor")
-            .expect("cursor worker should be present");
-        assert_eq!(cursor_worker.config.model.as_deref(), Some("composer-2.5"));
+            .find(|worker| worker.config.cli == "claude")
+            .expect("Claude worker should be present");
+        assert_eq!(claude_worker.config.model.as_deref(), Some("sonnet"));
     }
 }
 
@@ -5038,8 +5038,8 @@ async fn test_launch_swarm_accepts_model_capable_configs() {
             "flags": []
         },
         "planner_config": {
-            "cli": "cursor",
-            "model": "composer-2.5",
+            "cli": "claude",
+            "model": "sonnet",
             "flags": []
         },
         "workers_per_planner": [
@@ -5100,11 +5100,11 @@ async fn test_launch_swarm_accepts_model_capable_configs() {
         let planner_config = planners[0].get("config").unwrap();
         assert_eq!(
             planner_config.get("cli").and_then(|value| value.as_str()),
-            Some("cursor")
+            Some("claude")
         );
         assert_eq!(
             planner_config.get("model").and_then(|value| value.as_str()),
-            Some("composer-2.5")
+            Some("sonnet")
         );
         let worker_config = planners[0]
             .get("workers")
@@ -5159,9 +5159,22 @@ async fn test_launch_swarm_rejects_explicit_empty_workers_per_planner() {
 }
 
 #[tokio::test]
-async fn test_launch_solo_accepts_cursor_model_config() {
-    let (app, controller) = setup_test_app_with_controller().await;
+async fn test_launch_solo_cursor_respects_tool_guard() {
+    const GUARD_DISABLED_CHILD: &str = "HM_TEST_SOLO_CURSOR_GUARD_DISABLED_CHILD";
+    let guard_disabled = std::env::var_os(GUARD_DISABLED_CHILD).is_some();
+    if guard_disabled {
+        assert_eq!(
+            crate::guard::initialize_launch_mode(),
+            crate::guard::GuardMode::Disabled
+        );
+    }
+
+    let app = setup_test_app().await;
     let temp_dir = TempDir::new().unwrap();
+    if guard_disabled {
+        // Stop at worktree setup so the fixture never launches Cursor.
+        std::fs::write(temp_dir.path().join(".hive-manager"), b"worktree fixture").unwrap();
+    }
 
     let body = serde_json::json!({
         "project_path": temp_dir.path().to_string_lossy(),
@@ -5182,54 +5195,44 @@ async fn test_launch_solo_accepts_cursor_model_config() {
         .await
         .unwrap();
 
-    let status = response.status();
-    // Cursor launches through the generic Solo endpoint; there is no dedicated Cursor endpoint.
-    assert!(
-        status == StatusCode::CREATED || status == StatusCode::INTERNAL_SERVER_ERROR,
-        "launch should either create the session or fail at PTY/worktree setup, got {status}"
-    );
-    if status == StatusCode::CREATED {
-        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let launch_response: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        let session_id = launch_response
-            .get("session_id")
-            .and_then(|value| value.as_str())
-            .expect("launch response includes session_id");
-        let session = controller
-            .read()
-            .get_session(session_id)
-            .expect("created solo session should be stored");
-        assert_eq!(session.default_cli, "cursor");
-        assert_eq!(session.default_model.as_deref(), Some("composer-2.5"));
-        assert_eq!(
-            session.execution_policy.workspace_strategy,
-            crate::domain::WorkspaceStrategy::IsolatedCell
+    if guard_disabled {
+        let status = response.status();
+        assert!(
+            status == StatusCode::CREATED || status == StatusCode::INTERNAL_SERVER_ERROR,
+            "with the guard off, Cursor should pass launch validation, got {status}"
         );
-        match &session.session_type {
-            SessionType::Solo { cli, model } => {
-                assert_eq!(cli, "cursor");
-                assert_eq!(model.as_deref(), Some("composer-2.5"));
-            }
-            other => panic!("expected solo session, got {other:?}"),
-        }
-        let solo_agent = session
-            .agents
-            .iter()
-            .find(|agent| {
-                matches!(
-                    agent.role,
-                    AgentRole::Worker {
-                        index: 1,
-                        parent: None
-                    }
-                )
-            })
-            .expect("solo session should include solo agent");
-        assert_eq!(solo_agent.config.cli, "cursor");
-        assert_eq!(solo_agent.config.model.as_deref(), Some("composer-2.5"));
+        return;
     }
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(
+        response_json["error"].as_str(),
+        Some("Cursor has no supported PreToolUse attachment while the tool guard is enabled")
+    );
+
+    // Launch mode is latched per process. Exercise the operator override in an
+    // isolated test process without changing the parent test environment.
+    let test = module_path!().split_once("::").unwrap().1;
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .arg("--exact")
+        .arg(format!("{test}::test_launch_solo_cursor_respects_tool_guard"))
+        .env(GUARD_DISABLED_CHILD, "1")
+        .env("HIVE_TOOL_GUARD", "off")
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .stdin(std::process::Stdio::null());
+    crate::process::hide_std_console_window(&mut child);
+    let output = child.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]

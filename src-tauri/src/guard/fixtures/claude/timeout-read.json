@@ -1,0 +1,16 @@
+{
+  "session_id": "3f7086aa-bb2e-48ed-a039-fd63a0ec68b4",
+  "transcript_path": "C:\\Users\\fixture\\.claude\\projects\\D--hive-guard-fixtures-claude-work\\3f7086aa-bb2e-48ed-a039-fd63a0ec68b4.jsonl",
+  "cwd": "D:\\hive-guard-fixtures\\claude\\work",
+  "prompt_id": "b4fb9d23-cb7b-44bd-9e0d-4a3216d4526c",
+  "permission_mode": "dontAsk",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Read",
+  "tool_input": {
+    "file_path": "D:\\hive-guard-fixtures\\claude\\work\\T2-delay-3f7086aabb.txt"
+  },
+  "tool_use_id": "toolu_01QTLh74sPD1D8UcXdvpDuTx"
+}

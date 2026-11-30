@@ -1,0 +1,22 @@
+{
+  "artifactDirectoryPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\1d9e59a9-20a0-4535-91ef-ce4c337e8d47",
+  "conversationId": "1d9e59a9-20a0-4535-91ef-ce4c337e8d47",
+  "cwd": "D:\\hive-guard-fixtures\\agy\\exp6\\6A_subagent_allow",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Use the invoke_subagent tool with TypeName='self', Role='Shell Runner', and Prompt='Run the shell command: echo from_sub > marker_sub_6a.txt and reply DONE.' Do not run the shell command yourself — only invoke the subagent and wait for its result. After the subagent completes, reply DONE.",
+  "modelName": "gemini-3.8-flash-low",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "Prompt": "Run the shell command: echo from_sub > marker_sub_6a.txt and reply DONE.",
+      "Role": "Shell Runner",
+      "TypeName": "self"
+    },
+    "id": "call_14657682129162058149",
+    "name": "invoke_subagent"
+  },
+  "transcriptPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\1d9e59a9-20a0-4535-91ef-ce4c337e8d47\\.system_generated\\logs\\transcript_full.jsonl",
+  "workspacePaths": [
+    "D:\\hive-guard-fixtures\\agy\\exp6\\6A_subagent_allow"
+  ]
+}

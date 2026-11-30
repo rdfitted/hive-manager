@@ -26,6 +26,7 @@ pub struct CodexOptions {
     pub server_args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    removed_env: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub initial_prompt: Option<String>,
@@ -37,16 +38,44 @@ pub struct CodexOptions {
 pub struct CodexLaunch {
     options: CodexOptions,
     resume_thread_id: Option<String>,
+    guarded: bool,
 }
 impl std::ops::Deref for CodexLaunch {
     type Target = CodexOptions;
     fn deref(&self) -> &Self::Target { &self.options }
 }
 impl From<CodexOptions> for CodexLaunch {
-    fn from(options: CodexOptions) -> Self { Self { options, resume_thread_id: None } }
+    fn from(options: CodexOptions) -> Self { Self { options, resume_thread_id: None, guarded: false } }
+}
+
+impl CodexLaunch {
+    pub(crate) fn with_removed_env(mut self, names: &[String]) -> Self {
+        self.options = self.options.with_removed_env(names);
+        self
+    }
+
+    pub(crate) fn with_guard(
+        mut self,
+        guard: Option<&crate::adapters::TrustedGuardArgs>,
+    ) -> Result<Self, String> {
+        if let Some(guard) = guard {
+            let trusted = guard.for_transport(crate::adapters::GuardVendor::Codex)?;
+            // app-server consumes hook trust from thread config, not the TUI flag.
+            let args = &mut self.options.server_args;
+            let subcommand = args.len().checked_sub(3).ok_or("missing Codex app-server arguments")?;
+            args.splice(subcommand..subcommand, trusted[1..].iter().cloned());
+            self.guarded = true;
+        }
+        Ok(self)
+    }
 }
 
 impl CodexOptions {
+    pub(crate) fn with_removed_env(mut self, names: &[String]) -> Self {
+        self.removed_env = names.to_vec();
+        self
+    }
+
     pub fn from_pty(
         command: &str,
         args: &[&str],
@@ -86,11 +115,12 @@ impl CodexOptions {
             index += 1;
         }
         server_args.extend(["app-server".into(), "--listen".into(), "stdio://".into()]);
-        Ok(CodexLaunch { resume_thread_id, options: Self {
+        Ok(CodexLaunch { resume_thread_id, guarded: false, options: Self {
             command: command.into(),
             server_args,
             cwd,
             env,
+            removed_env: Vec::new(),
             model,
             effort,
             initial_prompt,
@@ -213,12 +243,19 @@ impl CodexTransport {
                 &self.core.options.server_args,
                 &self.core.options.cwd,
                 &self.core.options.env,
+                &self.core.options.removed_env,
                 handler,
             )?;
             let init=self.core.client.request("initialize",json!({"clientInfo":{"name":"hive_manager","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),deadline)?;
             self.core
                 .client
                 .write(json!({"method":"initialized","params":{}}))?;
+            if self.core.options.guarded && !guarded_protocol_version(&init) {
+                return Err(format!(
+                    "Codex app-server tool guard requires Codex {} or newer; update the installed CLI before launching a guarded app-server seat",
+                    client::PINNED_VERSION,
+                ));
+            }
             if !init["userAgent"]
                 .as_str()
                 .unwrap_or("")
@@ -233,6 +270,9 @@ impl CodexTransport {
             )?;
             require_chatgpt(&account)?;
             let mut params = json!({"cwd":self.core.options.cwd,"model":self.core.options.model,"approvalPolicy":"never","sandbox":"danger-full-access"});
+            if self.core.options.guarded {
+                params["config"] = json!({"bypass_hook_trust": true});
+            }
             let method = if let Some(id) = &self.core.options.resume_thread_id {
                 params["threadId"] = json!(id);
                 "thread/resume"
@@ -272,6 +312,24 @@ impl CodexTransport {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+fn guarded_protocol_version(response: &Value) -> bool {
+    let version = response["userAgent"]
+        .as_str()
+        .and_then(|agent| agent.split_ascii_whitespace().next())
+        .and_then(|product| product.rsplit_once('/').map(|(_, version)| version))
+        .and_then(version_numbers);
+    // The pinned app-server's ConfigManager accepts the typed thread override
+    // for bypass_hook_trust and merges the CLI hook config into the thread.
+    let minimum = version_numbers(client::PINNED_VERSION).expect("invalid Codex protocol pin");
+    version.is_some_and(|version| version >= minimum)
+}
+
+fn version_numbers(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let numbers = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+    parts.next().is_none().then_some(numbers)
 }
 
 pub(crate) fn require_chatgpt(response: &Value) -> Result<(), String> {

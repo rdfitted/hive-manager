@@ -15,8 +15,148 @@
 //! headless runs.
 
 use crate::cli::CliRegistry;
+use sha2::{Digest, Sha256};
+use std::{fs, io, path::Path};
 
 use super::{AgentLaunchSpec, AgentSignal, BootstrapContext, CliAdapter, LaunchCommand};
+
+pub(super) fn guard_args<'a>(
+    args: &[&'a str],
+    spec: &super::GuardSpawn<'_>,
+    hook: &super::GuardHook<'_>,
+) -> Result<(Vec<&'a str>, Vec<String>), String> {
+    let (caller, settings) = super::take_settings(args, spec.cwd)?;
+    let mut overlay = spec.agy_settings_overlay.cloned().unwrap_or_default();
+    overlay.extend(settings);
+    if overlay.contains_key("hooks") {
+        return Err("agy --settings does not accept a hooks key".into());
+    }
+    let root = spec.state_dir.join(crate::guard::HOOK_DIR).join(spec.seat);
+    let root_arg = root.to_str().ok_or("agy guard hook directory is not UTF-8")?;
+    let mut trust = crate::cli::folder_trust::guarded_agy_trust_args(
+        spec.seat, spec.cwd, spec.project_of, spec.store_dir, &overlay, &root,
+    );
+    if trust.is_empty() {
+        return Err("agy requires a trusted hook directory".into());
+    }
+    provision_hook_file(spec, hook)?;
+    trust.extend(["--add-dir".to_string(), root_arg.to_string()]);
+    Ok((caller, trust))
+}
+
+fn provision_hook_file(spec: &super::GuardSpawn<'_>, hook: &super::GuardHook<'_>) -> Result<(), String> {
+    let parent = spec.state_dir.canonicalize()
+        .map_err(|error| format!("could not verify agy hook state directory: {error}"))?;
+    if let Some(worktree) = spec.worktree {
+        let worktree = worktree.canonicalize()
+            .map_err(|error| format!("could not verify the agy worktree: {error}"))?;
+        if parent.starts_with(&worktree) {
+            return Err("agy guard hook directory must be outside the seat worktree".into());
+        }
+    }
+    let command = agy_hook_command(hook)?;
+    let contents = serde_json::json!({
+        "hive-tool-guard": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"type": "command", "command": command, "timeout": 20}
+        ]}]}
+    });
+    let setup = || -> std::io::Result<()> {
+        let mut expected = parent;
+        for name in [crate::guard::HOOK_DIR, spec.seat, ".agents"] {
+            expected.push(name);
+            std::fs::create_dir_all(&expected)?;
+            if expected.canonicalize()? != expected {
+                return Err(std::io::Error::other("redirected agy hook directory"));
+            }
+        }
+        write_guard_hook(&expected, &serde_json::to_vec(&contents)?)
+    };
+    setup().map_err(|error| format!("could not preflight agy hooks.json: {error}"))
+}
+
+fn read_hook_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || path.canonicalize()? != path || metadata.len() > 256 * 1024 {
+        return Err(io::Error::other("redirected or invalid agy hook file"));
+    }
+    Ok(Some(fs::read(path)?))
+}
+
+fn write_guard_hook(dir: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = dir.join("hooks.json");
+    let ownership = dir.join("hooks.sha256");
+    let expected_hash = format!("{:x}", Sha256::digest(contents));
+    let existing = read_hook_file(&path)?;
+    let ownership_bytes = read_hook_file(&ownership)?;
+    let recorded = std::str::from_utf8(ownership_bytes.as_deref().unwrap_or_default())
+        .map_err(io::Error::other)?;
+    if existing.as_deref() == Some(contents) {
+        if recorded != expected_hash {
+            replace_hook_file(&ownership, expected_hash.as_bytes(), ownership_bytes.is_some())?;
+        }
+        return protect_hook(&path);
+    }
+
+    let prior_hash = existing.as_ref().map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+    if prior_hash.as_ref().is_some_and(|hash| !recorded.lines().any(|entry| entry == hash)) {
+        return Err(io::Error::other("unexpected content in agy hook file"));
+    }
+    // Write both digests before the replacement so a restart can recover on either side.
+    let transition = prior_hash.map_or_else(|| expected_hash.clone(), |prior| format!("{prior}\n{expected_hash}"));
+    replace_hook_file(&ownership, transition.as_bytes(), ownership_bytes.is_some())?;
+    replace_hook_file(&path, contents, existing.is_some())?;
+    if transition != expected_hash {
+        replace_hook_file(&ownership, expected_hash.as_bytes(), true)?;
+    }
+    Ok(())
+}
+
+fn protect_hook(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::symlink_metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
+}
+
+fn replace_hook_file(path: &Path, contents: &[u8], existing: bool) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("guard hook parent"))?;
+    file.write_all(contents)?;
+    file.as_file().sync_all()?;
+    #[cfg(windows)]
+    if existing {
+        let mut permissions = fs::symlink_metadata(path)?.permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    let result = if existing { file.persist(path) } else { file.persist_noclobber(path) };
+    if let Err(failure) = result {
+        if existing {
+            if let Err(error) = protect_hook(path) {
+                tracing::warn!(%error, "Could not restore agy hook file permissions");
+            }
+        }
+        return Err(failure.error);
+    }
+    protect_hook(path)
+}
+
+fn agy_hook_command(hook: &super::GuardHook<'_>) -> Result<String, String> {
+    if cfg!(windows) {
+        if hook.words().any(|word| word.contains(['"', '%', '!']) || word.chars().any(char::is_control)) {
+            return Err("agy tool guard path cannot be quoted safely by cmd.exe".into());
+        }
+        let words: Vec<_> = hook.words().map(|word| format!("\"{word}\"")).collect();
+        Ok(format!("\"{}\"", words.join(" ")))
+    } else {
+        let words: Vec<_> = hook.words().map(|word| format!("'{}'", word.replace('\'', "'\\''"))).collect();
+        Ok(words.join(" "))
+    }
+}
 
 /// Environment variable that stops agy's background auto-updater.
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
@@ -228,6 +368,26 @@ fn is_explicit_prompt_marker(line_lower: &str, trimmed: &str) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn review_round_two_agy_refreshes_its_previous_hook_but_refuses_foreign_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("hooks.json");
+        let old = br#"{"command":"original-guard"}"#;
+        let new = br#"{"command":"relocated-guard"}"#;
+        // A legacy install can adopt the generated bytes when they match.
+        replace_hook_file(&path, old, false).unwrap();
+        write_guard_hook(&dir, old).unwrap();
+        write_guard_hook(&dir, new).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+
+        let foreign = br#"{"command":"foreign-hook"}"#;
+        replace_hook_file(&path, foreign, true).unwrap();
+        assert!(write_guard_hook(&dir, new).is_err());
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+    }
 
     #[test]
     fn completion_signal_defers_to_failure() {

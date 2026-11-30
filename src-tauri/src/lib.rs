@@ -15,10 +15,12 @@ pub mod adapters;
 pub mod artifacts;
 pub mod cli;
 mod coordination;
+mod cred_broker;
 mod delivery;
 pub mod transport;
 pub mod domain;
 pub mod events;
+pub mod guard;
 mod http;
 mod instance;
 #[cfg(test)]
@@ -90,6 +92,8 @@ use events::EventBus;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     instance::bootstrap();
+    // #484 R8: latch HIVE_TOOL_GUARD once at launch, before any seat can spawn.
+    guard::initialize_launch_mode();
     // Initialize tracing
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
@@ -117,6 +121,7 @@ pub fn run() {
         config.api.port = settings.port;
     }
     let pty_replay_buffer_bytes = config.pty_replay_buffer_bytes;
+    let broker_api_port = if config.api.enabled { config.api.port } else { 0 };
     let shared_config = Arc::new(tokio::sync::RwLock::new(config));
     let event_bus = EventBus::new(storage.base_dir().clone());
 
@@ -126,6 +131,7 @@ pub fn run() {
 
     // Create shared state
     let pty_manager = Arc::new(RwLock::new(PtyManager::new()));
+    pty_manager.read().set_broker_api_port(broker_api_port);
     // #287: operator-tunable replay history; clamped inside the manager.
     if let Some(bytes) = pty_replay_buffer_bytes {
         pty_manager.write().set_replay_capacity(bytes);
@@ -133,6 +139,8 @@ pub fn run() {
     let session_controller = Arc::new(RwLock::new(SessionController::new(Arc::clone(
         &pty_manager,
     ))));
+    // #484 lane D: production seats use the packaged guard resolver; lib tests opt in explicitly.
+    pty_manager.read().attach_managed_guard();
     let injection_manager = Arc::new(RwLock::new(InjectionManager::new(
         Arc::clone(&pty_manager),
         SessionStorage::new().expect("Failed to initialize injection manager storage"),
@@ -246,6 +254,7 @@ pub fn run() {
             // Attach the shared registry so HTTP handlers can dispatch actions.
             app_state.set_registry(Arc::clone(&action_registry));
             app.manage(Arc::clone(&app_state));
+            tauri::async_runtime::spawn(session::tripwire::watch(Arc::clone(&app_state)));
 
             // Desktop-only stall detection: this Tauri setup task does not run in headless HTTP
             // deployments. It emits typed agent-stalled reasons plus agent-recovered.
@@ -704,6 +713,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            // Tripwire operator commands (lane D, #484)
+            http::handlers::tripwire::get_tripwire_status,
+            http::handlers::tripwire::resolve_tripwire,
+            http::handlers::tripwire::resolve_credential_approval,
             // PTY commands
             create_pty,
             write_to_pty,

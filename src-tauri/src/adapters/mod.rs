@@ -10,8 +10,8 @@ mod cursor;
 pub mod wsl;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,270 @@ pub use cursor::CursorAdapter;
 
 /// Valid CLI names allowed in the system.
 pub const VALID_CLIS: &[&str] = &["claude", "codex", "cursor", "antigravity"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardVendor {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl GuardVendor {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+/// Launch information resolved by the app before any managed child starts.
+pub(crate) struct GuardSpawn<'a> {
+    pub session: &'a str,
+    pub seat: &'a str,
+    pub state_dir: &'a Path,
+    pub cwd: &'a Path,
+    pub worktree: Option<&'a Path>,
+    pub project_of: &'a dyn Fn(&str) -> Option<PathBuf>,
+    pub store_dir: &'a Path,
+    pub agy_settings_overlay: Option<&'a serde_json::Map<String, serde_json::Value>>,
+}
+
+pub(crate) struct TrustedGuardArgs {
+    vendor: GuardVendor,
+    argv: Vec<String>,
+}
+
+impl TrustedGuardArgs {
+    pub(crate) fn for_transport(&self, vendor: GuardVendor) -> Result<&[String], String> {
+        if self.vendor != vendor {
+            return Err("Tool guard attachment does not match the selected transport".into());
+        }
+        Ok(&self.argv)
+    }
+}
+
+pub(crate) struct GuardAttachment<'a> {
+    pub caller_args: Vec<&'a str>,
+    pub trusted: Option<TrustedGuardArgs>,
+}
+
+impl GuardAttachment<'_> {
+    pub(crate) fn pty_args(&self) -> Vec<&str> {
+        self.trusted.iter().flat_map(|guard| guard.argv.iter().map(String::as_str))
+            .chain(self.caller_args.iter().copied()).collect()
+    }
+}
+
+struct GuardHook<'a> {
+    executable: &'a str,
+    args: [&'a str; 9],
+}
+
+impl GuardHook<'_> {
+    fn words(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.executable).chain(self.args.iter().copied())
+    }
+}
+
+/// Prepare the hook before spawning. Protocol transports consume the trusted arguments separately.
+pub(crate) fn guard_attachment<'a>(
+    cli: &str,
+    args: &[&'a str],
+    spec: &GuardSpawn<'_>,
+) -> Result<GuardAttachment<'a>, String> {
+    prepare_guard(cli, args, spec, crate::guard::launch_mode(), packaged_guard)
+        .map_err(|error| format!("Cannot start managed seat {} with tool guard: {error}", spec.seat))
+}
+
+fn cli_stem(cli: &str) -> String {
+    Path::new(cli)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn validate_guard_cli(cli: &str, mode: crate::guard::GuardMode) -> Result<(), String> {
+    guard_vendor(&cli_stem(cli), mode).map(|_| ())
+}
+
+fn guard_vendor(stem: &str, mode: crate::guard::GuardMode) -> Result<Option<GuardVendor>, String> {
+    let vendor = match stem {
+        "claude" => Some(GuardVendor::Claude),
+        "codex" => Some(GuardVendor::Codex),
+        "agy" | "antigravity" => Some(GuardVendor::Agy),
+        _ => None,
+    };
+    if mode == crate::guard::GuardMode::Enabled && vendor.is_none() {
+        return Err(match stem {
+            "cursor" | "wsl" => "Cursor has no supported PreToolUse attachment while the tool guard is enabled",
+            _ => "this CLI has no supported PreToolUse attachment",
+        }.into());
+    }
+    Ok(vendor)
+}
+
+fn prepare_guard<'a>(
+    cli: &str,
+    args: &[&'a str],
+    spec: &GuardSpawn<'_>,
+    mode: crate::guard::GuardMode,
+    locate: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<GuardAttachment<'a>, String> {
+    let stem = cli_stem(cli);
+    if !spec.state_dir.is_absolute() {
+        return Err("the session state path must be absolute".into());
+    }
+    let vendor = guard_vendor(&stem, mode)?;
+    if mode == crate::guard::GuardMode::Disabled {
+        let vendor_name = match vendor {
+            Some(vendor) => vendor.name(),
+            None => stem.as_str(),
+        };
+        record_guard_spawn(spec, vendor_name, mode)?;
+        return Ok(GuardAttachment { caller_args: args.to_vec(), trusted: None });
+    }
+    let vendor = vendor.expect("enabled guard has a supported vendor");
+    let guard = locate()?;
+    let executable = guard.to_str().ok_or("tool guard executable path is not UTF-8")?;
+    let state = spec.state_dir.to_str().ok_or("session state path is not UTF-8")?;
+    guard_self_test(&guard)?;
+    crate::guard::provision_for_launch(spec.state_dir, spec.seat, spec.worktree, &guard)
+        .map_err(|error| format!("could not provision tool guard state: {error}"))?;
+    let hook = GuardHook {
+        executable,
+        args: ["hook", "--vendor", vendor.name(), "--session", spec.session,
+            "--seat", spec.seat, "--state-dir", state],
+    };
+    let (caller_args, argv) = match vendor {
+        GuardVendor::Claude => claude_code::guard_args(args, spec, &hook)?,
+        GuardVendor::Codex => codex::guard_args(args, &hook)?,
+        GuardVendor::Agy => antigravity::guard_args(args, spec, &hook)?,
+    };
+    record_guard_spawn(spec, vendor.name(), mode)?;
+    Ok(GuardAttachment { caller_args, trusted: Some(TrustedGuardArgs { vendor, argv }) })
+}
+
+fn record_guard_spawn(
+    spec: &GuardSpawn<'_>,
+    vendor: &str,
+    mode: crate::guard::GuardMode,
+) -> Result<(), String> {
+    use crate::guard::ledger::{self, DecisionClass, DecisionRow, GuardDecision};
+
+    let (reason, summary) = match mode {
+        crate::guard::GuardMode::Enabled => ("guard_enabled_at_launch", "managed guard attachment"),
+        crate::guard::GuardMode::Disabled => ("guard_disabled_at_launch", "operator launch override"),
+    };
+    ledger::append(spec.state_dir, &DecisionRow {
+        surface: ledger::SURFACE.into(),
+        ts: ledger::timestamp(),
+        session: spec.session.into(),
+        seat: spec.seat.into(),
+        vendor: vendor.into(),
+        tool: "seat_spawn".into(),
+        input_summary: summary.into(),
+        decision: GuardDecision::Allow,
+        reason_code: reason.into(),
+        rule_id: "managed_spawn_v1".into(),
+        class: DecisionClass::Routine,
+        // For a seat_spawn record, call_id is the spawn incarnation, not a tool call.
+        call_id: Some(uuid::Uuid::new_v4().to_string()),
+        scope: None,
+        write_scope: None,
+        subagent_id: None,
+        conversation_id: None,
+        profile: None,
+        tier: None,
+    }).map_err(|error| format!("could not record the managed guard spawn: {error}"))
+}
+
+fn packaged_guard() -> Result<PathBuf, String> {
+    let app = std::env::current_exe().map_err(|error| format!("could not locate the app: {error}"))?;
+    let name = if cfg!(windows) { "hive-guard.exe" } else { "hive-guard" };
+    Ok(app.with_file_name(name))
+}
+
+fn guard_self_test(executable: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err("packaged tool guard executable is missing".into());
+    }
+    let mut command = Command::new(executable);
+    command.arg("self-test").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::process::hide_std_console_window(&mut command);
+    let mut child = command.spawn().map_err(|error| format!("could not run tool guard self-test: {error}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = child.try_wait();
+        match status {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("tool guard self-test failed ({status})")),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            status => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match status {
+                    Err(error) => format!("could not wait for tool guard self-test: {error}"),
+                    _ => "tool guard self-test timed out".into(),
+                });
+            }
+        }
+    }
+}
+
+type Settings = serde_json::Map<String, serde_json::Value>;
+
+fn take_settings<'a>(args: &[&'a str], cwd: &Path) -> Result<(Vec<&'a str>, Settings), String> {
+    let mut remaining = Vec::with_capacity(args.len());
+    let mut setting = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            remaining.push(arg);
+            remaining.extend(args);
+            break;
+        }
+        let value = if arg == "--settings" {
+            Some(args.next().filter(|value| !value.starts_with("--"))
+                .ok_or("--settings needs a value")?)
+        } else {
+            arg.strip_prefix("--settings=")
+        };
+        if let Some(value) = value {
+            if value.is_empty() || setting.replace(value).is_some() {
+                return Err("provide one nonempty --settings value for a guarded launch".into());
+            }
+        } else {
+            remaining.push(arg);
+        }
+    }
+    let Some(setting) = setting else { return Ok((remaining, Settings::new())); };
+    let from_file;
+    let raw = if setting.trim_start().starts_with('{') {
+        setting
+    } else {
+        from_file = std::fs::read_to_string(cwd.join(setting))
+            .map_err(|error| format!("could not read caller --settings ({:?})", error.kind()))?;
+        from_file.trim_start_matches('\u{feff}')
+    };
+    let object = serde_json::from_str(raw).map_err(|_| "caller --settings must contain a JSON object")?;
+    Ok((remaining, object))
+}
+
+fn write_settings(path: &Path, settings: &Settings) -> Result<(), String> {
+    let parent = path.parent().ok_or("guard settings path has no parent directory")?;
+    let write = || -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, settings)?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    };
+    write().map_err(|error| format!("could not write the per-seat guard settings: {error}"))
+}
 
 /// Unvalidated default spacing between a PTY payload and its discrete Enter write.
 ///
@@ -263,6 +527,316 @@ pub fn get_adapter(cli: &str) -> Result<Box<dyn CliAdapter>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn guard_spec<'a>(root: &'a Path, project_of: &'a dyn Fn(&str) -> Option<PathBuf>) -> GuardSpawn<'a> {
+        GuardSpawn {
+            session: "00000000-0000-4000-8000-000000000484",
+            seat: "00000000-0000-4000-8000-000000000484-worker-1",
+            state_dir: root,
+            cwd: root,
+            worktree: None,
+            project_of,
+            store_dir: root,
+            agy_settings_overlay: None,
+        }
+    }
+
+    fn fixture_hook() -> GuardHook<'static> {
+        GuardHook {
+            executable: "tool dir/hive-guard",
+            args: ["hook", "--vendor", "fixture", "--session", "fixture-session",
+                "--seat", "fixture-seat", "--state-dir", "state dir"],
+        }
+    }
+
+    #[test]
+    fn guard_refuses_missing_or_unusable_binary_and_unsupported_cli() {
+        use crate::guard::GuardMode;
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let exe = temp.path().join("hive-guard.exe");
+        let error = prepare_guard("claude", &[], &spec, GuardMode::Enabled, || Ok(exe.clone()))
+            .err().unwrap();
+        assert!(error.contains("executable is missing"));
+        std::fs::write(&exe, b"not an executable").unwrap();
+        let error = prepare_guard("claude", &[], &spec, GuardMode::Enabled, || Ok(exe))
+            .err().unwrap();
+        assert!(error.contains("could not run tool guard self-test"));
+        let error = prepare_guard("cursor", &[], &spec, GuardMode::Enabled, || panic!("unsupported CLI"))
+            .err().unwrap();
+        assert!(error.contains("no supported PreToolUse attachment"));
+        assert!(!temp.path().join(crate::guard::POLICY_FILE).exists());
+    }
+
+    #[test]
+    fn cursor_guard_validation_matches_managed_spawn_preparation() {
+        use crate::guard::GuardMode;
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let validation = validate_guard_cli("cursor", GuardMode::Enabled).unwrap_err();
+        let preparation = prepare_guard("wsl.exe", &[], &spec, GuardMode::Enabled, || {
+            panic!("Cursor must be rejected before locating the executable")
+        }).err().unwrap();
+        assert_eq!(validation, preparation);
+        assert!(validation.contains("Cursor"));
+        assert!(validate_guard_cli("cursor", GuardMode::Disabled).is_ok());
+        assert!(prepare_guard("wsl.exe", &[], &spec, GuardMode::Disabled, || {
+            panic!("operator guard-off path does not locate the executable")
+        }).is_ok());
+    }
+
+    #[test]
+    fn guard_disabled_spawn_is_ledgered_without_a_self_test() {
+        use crate::guard::GuardMode;
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let args = ["--model", "opus"];
+        let result = prepare_guard("claude", &args, &spec, GuardMode::Disabled, || panic!("operator override"))
+            .unwrap();
+        assert!(result.trusted.is_none());
+        assert_eq!(result.pty_args(), args);
+        let row = std::fs::read_to_string(temp.path().join("judgments").join(crate::guard::ledger::LEDGER_FILE)).unwrap();
+        let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(row["tool"], "seat_spawn");
+        assert_eq!(row["reason_code"], "guard_disabled_at_launch");
+    }
+
+    #[test]
+    fn guard_claude_keeps_one_settings_flag_and_caller_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let original = r#"{"model":"opus","hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"original"}]}]}}"#;
+        let input = temp.path().join("caller.json");
+        std::fs::write(&input, original).unwrap();
+        let supplied = ["--settings", "caller.json", "prompt"];
+        for (args, expected_hooks) in [(&["prompt"][..], 1), (&supplied[..], 2)] {
+            let (caller_args, argv) = claude_code::guard_args(args, &spec, &fixture_hook()).unwrap();
+            let attached = GuardAttachment { caller_args, trusted: Some(TrustedGuardArgs { argv, vendor: GuardVendor::Claude }) };
+            let flags = attached.pty_args();
+            assert_eq!([flags[0], flags[2]], ["--settings", "prompt"]);
+            let merged: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(flags[1]).unwrap()).unwrap();
+            let hooks = merged["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(hooks.len(), expected_hooks);
+            assert_eq!(hooks.last().unwrap()["hooks"][0]["args"][0], "hook");
+            if expected_hooks == 2 {
+                assert_eq!(merged["model"], "opus");
+                assert_eq!(hooks[0]["hooks"][0]["command"], "original");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(input).unwrap(), original);
+        assert!(claude_code::guard_args(&["--bare"], &spec, &fixture_hook()).is_err());
+    }
+
+    #[test]
+    fn guard_codex_config_is_valid_toml_and_preserves_unrelated_flags() {
+        let args = ["-c", "model_reasoning_effort=\"high\"", "prompt"];
+        let (caller, hook) = codex::guard_args(&args, &fixture_hook()).unwrap();
+        assert_eq!(caller, args);
+        assert_eq!(&hook[..2], &["--dangerously-bypass-hook-trust", "-c"]);
+        assert_eq!(&hook[3..], &["-c", "features.hooks=true"]);
+        let config: toml::Table = toml::from_str(&hook[2]).unwrap();
+        let entry = &config["hooks"]["PreToolUse"][0];
+        assert_eq!(entry["matcher"].as_str(), Some("*"));
+        assert_eq!(entry["hooks"][0]["timeout"].as_integer(), Some(20));
+        assert!(entry["hooks"][0]["command"].as_str().unwrap().contains("tool dir/hive-guard"));
+        assert!(codex::guard_args(&["--config=hooks.PreToolUse=[]"], &fixture_hook()).is_err());
+        assert!(codex::guard_args(&["--disable", "hooks"], &fixture_hook()).is_err());
+    }
+
+    #[test]
+    fn guard_agy_keeps_one_overlay_and_checks_hook_file_on_restart() {
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let spec = guard_spec(temp.path(), &|_| None);
+        let (project, cwd) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", spec.session, "worker-1",
+        );
+        let recorded = |id: &str| (id == spec.session).then(|| project.clone());
+        let extra = serde_json::json!({"orchestrator": {"style": "planner"}});
+        let spec = GuardSpawn { cwd: &cwd, worktree: Some(&cwd), project_of: &recorded, agy_settings_overlay: extra.as_object(), ..spec };
+        let caller = ["--settings={\"verbosity\":\"normal\"}", "-i", "prompt"];
+        let (args, attached) = antigravity::guard_args(&caller, &spec, &fixture_hook()).unwrap();
+        assert_eq!(args, ["-i", "prompt"]);
+        assert_eq!([attached[0].as_str(), attached[2].as_str()], ["--settings", "--add-dir"]);
+        let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&attached[1]).unwrap()).unwrap();
+        assert_eq!(settings["orchestrator"], extra["orchestrator"]);
+        assert_eq!(settings["verbosity"], "normal");
+        assert_eq!(settings["trustedWorkspaces"], serde_json::json!([attached[3], cwd]));
+        let hook_path = Path::new(&attached[3]).join(".agents").join("hooks.json");
+        let ownership_path = hook_path.with_file_name("hooks.sha256");
+        let metadata = hook_path.metadata().unwrap();
+        assert!(metadata.permissions().readonly());
+        let original_bytes = std::fs::read(&hook_path).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        assert_eq!(original["hive-tool-guard"]["PreToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            std::fs::read_to_string(&ownership_path).unwrap(),
+            format!("{:x}", Sha256::digest(&original_bytes))
+        );
+        let (_, without_caller_settings) = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap();
+        assert_eq!(without_caller_settings, attached);
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&attached[1]).unwrap()).unwrap();
+        assert_eq!(written["orchestrator"], extra["orchestrator"]);
+        assert!(written.get("verbosity").is_none());
+        let mut changed_hook = fixture_hook();
+        changed_hook.executable = "different tool";
+        let (restarted_args, restarted_attachment) =
+            antigravity::guard_args(&caller, &spec, &changed_hook).unwrap();
+        assert_eq!(restarted_args, args);
+        assert_eq!(restarted_attachment, attached);
+        let mut expected = original;
+        let command = &mut expected["hive-tool-guard"]["PreToolUse"][0]["hooks"][0]["command"];
+        *command = serde_json::json!(command
+            .as_str()
+            .unwrap()
+            .replace(fixture_hook().executable, changed_hook.executable));
+        let rotated = std::fs::read(&hook_path).unwrap();
+        assert_ne!(rotated, original_bytes);
+        assert_eq!(rotated, serde_json::to_vec(&expected).unwrap());
+        assert!(hook_path.metadata().unwrap().permissions().readonly());
+        let rotated_digest = format!("{:x}", Sha256::digest(&rotated));
+        assert_eq!(std::fs::read_to_string(&ownership_path).unwrap(), rotated_digest);
+
+        let inside_worktree = GuardSpawn { state_dir: &cwd, ..spec };
+        assert!(antigravity::guard_args(&caller, &inside_worktree, &fixture_hook()).is_err());
+
+        #[cfg(windows)]
+        {
+            let mut permissions = hook_path.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&hook_path, permissions).unwrap();
+        }
+        std::fs::remove_file(&hook_path).unwrap();
+        let foreign = br#"{"foreign-hook":{}}"#;
+        std::fs::write(&hook_path, foreign).unwrap();
+        assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
+        assert_eq!(std::fs::read(&hook_path).unwrap(), foreign);
+        assert_eq!(std::fs::read_to_string(&ownership_path).unwrap(), rotated_digest);
+
+        #[cfg(windows)]
+        {
+            let mut permissions = ownership_path.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&ownership_path, permissions).unwrap();
+        }
+        std::fs::remove_file(&ownership_path).unwrap();
+        std::fs::write(&hook_path, &original_bytes).unwrap();
+        assert!(antigravity::guard_args(&caller, &spec, &changed_hook).is_err());
+        assert_eq!(std::fs::read(&hook_path).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn guard_codex_rejects_unsafe_hook_arguments() {
+        for word in ["path\"part", "path%part", "path!part", "path'''part", "path\npart"] {
+            let mut hook = fixture_hook();
+            hook.executable = word;
+            assert!(codex::guard_args(&[], &hook).is_err(), "{word:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_codex_override_round_trips_through_a_windows_batch() {
+        use std::process::{Command, Stdio};
+
+        let mut hook = fixture_hook();
+        hook.executable = r"C:\Code & Tools\O'Brien\hive-guard.exe";
+        let (_, args) = codex::guard_args(&[], &hook).unwrap();
+        let config = &args[2];
+        assert!(!config.contains('"'));
+        assert!(config.contains('&'));
+        // Same wrapping rule as PtySession::create_batch_content. With no
+        // internal quotes, every ampersand stays inside this one quoted arg.
+        let wrapped = format!("\"{}\"", config.replace('"', "\\\""));
+        assert_eq!(wrapped.matches('"').count(), 2);
+        let parsed: toml::Table = toml::from_str(config).unwrap();
+        assert!(parsed["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str().unwrap().contains(r"O''Brien\hive-guard.exe"));
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("probe.cmd"), format!("@echo off\r\necho {wrapped}\r\n")).unwrap();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32").join("cmd.exe");
+        let mut process = Command::new(cmd);
+        // Absolute script path: cmd.exe skips the current directory when
+        // NoDefaultCurrentDirectoryInExePath is set (agent shells set it).
+        let script = temp.path().join("probe.cmd");
+        process.arg("/D").arg("/V:OFF").arg("/C").arg(&script)
+            .current_dir(temp.path()).stdin(Stdio::null())
+            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::process::hide_std_console_window(&mut process);
+        let output = process.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), wrapped);
+    }
+
+    #[test]
+    fn guard_agy_trusts_verified_shared_primary_and_keeps_project_root_consent() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = guard_spec(temp.path(), &|_| None);
+        let (project, primary) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", base.session, "primary",
+        );
+        let state_dir = project.join(".hive-manager").join(base.session);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let recorded = |id: &str| (id == base.session).then(|| project.clone());
+        let extra = serde_json::json!({"orchestrator": {"style": "planner"}});
+        let queen = format!("{}-queen", base.session);
+        for (seat, cwd, worktree) in [
+            (base.seat, primary.as_path(), Some(primary.as_path())),
+            (queen.as_str(), project.as_path(), None),
+        ] {
+            let spec = GuardSpawn {
+                seat, cwd, worktree, state_dir: &state_dir, project_of: &recorded,
+                agy_settings_overlay: extra.as_object(), ..base
+            };
+            let (_, flags) = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap();
+            assert_eq!(flags.iter().filter(|arg| *arg == "--settings").count(), 1);
+            assert_eq!(flags[2], "--add-dir");
+            let settings: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&flags[1]).unwrap()).unwrap();
+            assert_eq!(settings["orchestrator"], extra["orchestrator"]);
+            let mut expected = vec![serde_json::json!(flags[3])];
+            if let Some(worktree) = worktree {
+                expected.push(serde_json::json!(worktree));
+            }
+            assert_eq!(settings["trustedWorkspaces"], serde_json::json!(expected));
+            let hook = Path::new(&flags[3]).join(".agents/hooks.json");
+            assert!(hook.is_file());
+            #[cfg(windows)]
+            {
+                let mut permissions = hook.metadata().unwrap().permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(hook, permissions).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn guard_claude_and_codex_attach_from_shared_primary() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = guard_spec(temp.path(), &|_| None);
+        let (project, primary) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", base.session, "primary",
+        );
+        let state_dir = project.join(".hive-manager").join(base.session);
+        let recorded = |id: &str| (id == base.session).then(|| project.clone());
+        let spec = GuardSpawn {
+            cwd: &primary, worktree: Some(&primary), state_dir: &state_dir, project_of: &recorded, ..base
+        };
+        crate::guard::provision(spec.state_dir, spec.seat, spec.worktree).unwrap();
+        let mut hook = fixture_hook();
+        hook.args[8] = state_dir.to_str().unwrap();
+        let (_, claude) = claude_code::guard_args(&[], &spec, &hook).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude[1]).unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["PreToolUse"][0]["hooks"][0]["args"][8], hook.args[8]);
+        let (_, codex) = codex::guard_args(&[], &hook).unwrap();
+        let config: toml::Table = toml::from_str(&codex[2]).unwrap();
+        assert!(config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str().unwrap().contains(hook.args[8]));
+    }
 
     #[test]
     fn test_valid_clis() {

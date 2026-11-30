@@ -3746,13 +3746,28 @@ impl SessionController {
         if let Some(session) = session {
             let scratch_pty_ids = self.begin_scratch_pty_cleanup(id);
             let pty_manager = self.pty_manager.read();
-            for agent in &session.agents {
-                let _ = pty_manager.kill(&agent.id);
-            }
-            for pty_id in &scratch_pty_ids {
-                if pty_manager.kill(pty_id).is_ok() {
-                    self.unregister_scratch_pty(pty_id);
+            let targets = session.agents.iter().map(|agent| (agent.id.as_str(), false))
+                .chain(scratch_pty_ids.iter().map(|pty_id| (pty_id.as_str(), true)));
+            let results: Vec<_> = targets.map(|(target, scratch)| {
+                let result = pty_manager.kill(target).map_err(|error| error.to_string()).and_then(|()| {
+                    if pty_manager.instance_id(target).is_some() || pty_manager.is_alive(target) {
+                        Err("runtime is still active".into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                if scratch && result.is_ok() {
+                    self.unregister_scratch_pty(target);
                 }
+                (target, result)
+            }).collect();
+            if results.iter().any(|(_, result)| result.is_err()) {
+                self.finish_scratch_pty_cleanup(id);
+                let detail = results.into_iter().map(|(target, result)| match result {
+                    Ok(()) => format!("{target}: stopped"),
+                    Err(error) => format!("{target}: failed to stop ({error})"),
+                }).collect::<Vec<_>>().join("; ");
+                return Err(format!("Session stop incomplete. Retry to stop the remaining seats. {detail}"));
             }
 
             let previous_state = {
@@ -3846,14 +3861,16 @@ impl SessionController {
     pub fn close_session(&self, id: &str) -> Result<(), String> {
         let lifecycle_lock = self.session_lifecycle_lock(id);
         let _lifecycle_guard = lifecycle_lock.lock();
-        let (agent_ids, cleanup_session): (Vec<String>, Session) = {
+        let (agent_ids, cleanup_session, previous_state) = {
             let mut sessions = self.sessions.write();
             if let Some(session) = sessions.get_mut(id) {
+                let previous_state = session.state.clone();
                 let changes = self.set_session_state_with_events(session, SessionState::Closing);
                 self.emit_cell_status_changes(id, changes);
                 (
-                    session.agents.iter().map(|a| a.id.clone()).collect(),
+                    session.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
                     session.clone(),
+                    previous_state,
                 )
             } else {
                 return Err(format!("Session not found: {}", id));
@@ -3878,6 +3895,19 @@ impl SessionController {
             }
             errors
         };
+
+        if !kill_errors.is_empty() {
+            self.finish_scratch_pty_cleanup(id);
+            let changes = {
+                let mut sessions = self.sessions.write();
+                sessions.get_mut(id).map(|session| self.set_session_state_with_events(session, previous_state))
+            };
+            if let Some(changes) = changes {
+                self.emit_cell_status_changes(id, changes);
+            }
+            self.emit_session_update(id);
+            return Err(format!("Session close incomplete. Retry to stop the remaining seats. {}", kill_errors.join("; ")));
+        }
 
         {
             let mut watchers = self.task_watchers.lock();
@@ -3924,13 +3954,6 @@ impl SessionController {
         }
         self.emit_session_update(id);
         self.finish_scratch_pty_cleanup(id);
-        if !kill_errors.is_empty() {
-            tracing::warn!(
-                "Session {} closed with PTY kill errors: {}",
-                id,
-                kill_errors.join(" | ")
-            );
-        }
         Ok(())
     }
 
@@ -4658,8 +4681,19 @@ impl SessionController {
         (command, args)
     }
 
-    fn qa_blocked_verdict_grep_pattern() -> &'static str {
-        r#""verdict"[[:space:]]*:[[:space:]]*"BLOCKED"|\\\"verdict\\\"[[:space:]]*:[[:space:]]*\\\"BLOCKED\\\""#
+    fn qa_verdict_poll_step(cli: &str, session_id: &str, seat: &str, path: &str, summary: &str) -> String {
+        let heartbeat = crate::templates::heartbeat_snippet_for_cli(
+            cli, "http://localhost:18800", session_id, seat, "working", summary, &[],
+        );
+        format!(
+            r#"Use your native file-read tool to read `{path}`. If the file is absent, run this heartbeat as a standalone command:
+
+```bash
+{heartbeat}
+```
+
+Then run `sleep 30` as a separate command and retry the native file read. Repeat until the file exists. Do not use `/loop`."#,
+        )
     }
 
     fn build_solo_evaluator_prompt(
@@ -4669,7 +4703,6 @@ impl SessionController {
         task: Option<&str>,
         cli: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
         let session_root = Self::session_prompt_root(project_path, session_id, cli);
         let qa_handoff = Self::build_qa_milestone_handoff(
             session_id,
@@ -4680,7 +4713,9 @@ impl SessionController {
         let qa_verdict = Self::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
         let prince_verdict =
             Self::prompt_path(&session_root.join("peer").join("prince-verdict.json"));
-        let qa_blocked_pattern = Self::qa_blocked_verdict_grep_pattern();
+        let solo_seat = format!("{session_id}-worker-1");
+        let wait_for_qa = Self::qa_verdict_poll_step(cli, session_id, &solo_seat, &qa_verdict, "Waiting for Evaluator verdict");
+        let wait_for_prince = Self::qa_verdict_poll_step(cli, session_id, &solo_seat, &prince_verdict, "Waiting for Prince remediation");
         let objective = task.unwrap_or("Complete the operator's bounded Solo assignment.");
 
         format!(
@@ -4711,32 +4746,12 @@ Prince as verification peers; do not spawn either one.
 
 ## Verification Wait
 
-```bash
-while [ ! -f "{qa_verdict}" ]; do
-  # Bash only: Windows Codex must select installed Git Bash; PowerShell uses $env:HIVE_AGENT_TOKEN.
-  {api_curl} -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-    -H "Content-Type: application/json" \
-    -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-    -d '{{"agent_id":"{session_id}-worker-1","status":"working","summary":"Waiting for Evaluator verdict"}}'
-  sleep 30
-done
-cat "{qa_verdict}"
+{wait_for_qa}
 
-if grep -Eq '{qa_blocked_pattern}' "{qa_verdict}"; then
-  echo "QA is BLOCKED; stop and escalate to the operator. Do not wait for Prince remediation." >&2
-  exit 1
-fi
+Inspect the QA verdict, including the JSON inside the message content when it is wrapped.
+If QA is BLOCKED, stop and surface the reason to the operator before waiting for the Prince.
 
-while [ ! -f "{prince_verdict}" ]; do
-  # Bash only: Windows Codex must select installed Git Bash; PowerShell uses $env:HIVE_AGENT_TOKEN.
-  {api_curl} -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-    -H "Content-Type: application/json" \
-    -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-    -d '{{"agent_id":"{session_id}-worker-1","status":"working","summary":"Waiting for Prince remediation"}}'
-  sleep 30
-done
-cat "{prince_verdict}"
-```
+{wait_for_prince}
 "#,
         )
     }
@@ -5708,7 +5723,7 @@ Last updated: {timestamp}
                 r#"## Required Protocol
 ```text
 1. You MUST follow every numbered protocol in this prompt exactly as written.
-2. You MUST use the inline bash polling commands shown in this prompt. You MUST NOT use `/loop`.
+2. You MUST use native file reads and issue each heartbeat and sleep as separate commands when polling. You MUST NOT use `/loop`.
 3. When you independently verify a managed principal, researcher, or Fusion variant is complete, you MUST immediately mark its exact agent ID `completed` using `{mark_worker_status_path}`. The UI completion checkoff and stall monitor depend on it.
 ```"#,
                 mark_worker_status_path = mark_worker_status_path,
@@ -5723,7 +5738,7 @@ Last updated: {timestamp}
             r#"## Required Protocol
 ```text
 1. You MUST follow every numbered protocol in this prompt exactly as written.
-2. You MUST use the inline bash polling commands shown in this prompt. You MUST NOT use `/loop`.
+2. You MUST use native file reads and issue each heartbeat and sleep as separate commands when polling. You MUST NOT use `/loop`.
 3. The Evaluator is created PROGRAMMATICALLY by the backend at session launch (`spawn_launch_evaluator_agents`). It already exists as `AgentRole::Evaluator`.
 4. You MUST NOT spawn an Evaluator yourself. DO NOT `curl POST /workers` with `role=evaluator`. DO NOT `curl POST /evaluators`.
 5. You MUST signal the existing Evaluator via `{milestone_ready_path}` and WAIT for `{qa_verdict_path}`.
@@ -5741,7 +5756,7 @@ Last updated: {timestamp}
             r#"## Required Protocol
 ```text
 1. You MUST follow every numbered protocol in this prompt exactly as written.
-2. You MUST use the inline bash polling commands shown in this prompt. You MUST NOT use `/loop`.
+2. You MUST use native file reads and issue each heartbeat and sleep as separate commands when polling. You MUST NOT use `/loop`.
 3. The backend already launched you as `AgentRole::Evaluator`. You MUST NOT spawn another Evaluator or ask the Queen to create one.
 4. The Queen signals you via `{session_root_prompt}/peer/milestone-ready.json`. You MUST wait for that handoff before you read the contract or grade criteria.
 5. You MUST submit the verdict via `POST /api/sessions/{session_id}/qa/verdict`. You MUST NOT write shadow verdict files.
@@ -5756,7 +5771,7 @@ Last updated: {timestamp}
             r#"## Required Protocol
 ```text
 1. You MUST follow every numbered protocol in this prompt exactly as written.
-2. You MUST use the inline bash polling commands shown in this prompt. You MUST NOT use `/loop`.
+2. You MUST use native file reads and issue each heartbeat and sleep as separate commands when polling. You MUST NOT use `/loop`.
 3. The backend already launched you as `AgentRole::Prince`. You MUST NOT spawn another Prince or an Evaluator.
 4. You MUST wait for `{session_root_prompt}/peer/qa-verdict.json` before you plan or spawn fixers.
 5. You MUST spawn fixers via `POST /api/sessions/{session_id}/workers` using the session CLI, and self-certify via `POST /api/sessions/{session_id}/prince/verdict`.
@@ -5777,9 +5792,9 @@ Last updated: {timestamp}
         let api_curl = Self::api_curl(cli);
         let session_root_prompt = Self::prompt_path(session_root);
         let schema_step = format!(
-            "For review round N, give the Reconciler the external finding IDs, paths, cited lines and reviewed push SHA. Require `{session_root_prompt}/notes/review-round-N.md` plus sibling `review-round-N.json` with `schema_version: hive.review-adjudications/v1`, PR number, round, and one `finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE) per finding. Keep rationale and severity out of JSON. Validate that every finding is represented before assigning Resolver work."
+            "For review round N, give the Reconciler the external finding IDs, paths, cited lines and reviewed push SHA. Instruct the Reconciler to send the Markdown and JSON content to your authenticated Queen conversation using `POST /api/sessions/{session_id}/conversations/{session_id}-queen/append`. As the Queen, use native file writes to save `{session_root_prompt}/notes/review-round-N.md` plus sibling `review-round-N.json` with `schema_version: hive.review-adjudications/v1`, PR number, round, and one `finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE) per finding. Keep rationale and severity out of JSON. Validate that every finding is represented before assigning Resolver work."
         );
-        let validate_step = "Queen: wait for the Reconciler's markdown and JSON, then validate unique finding IDs, the round and reviewed SHA, allowed dispositions, and full coverage before assigning Resolver work.";
+        let validate_step = "Queen: receive the Reconciler's Markdown and JSON through your authenticated conversation. Check unique finding IDs, the round and reviewed SHA, allowed dispositions, and full coverage before assigning Resolver work. Then publish the two validated files.";
         // The judge commands drive tools/judgment/judge.py, which ships only in hive-manager.
         let judge_steps = r#" For each adjudication, run `judge record --surface hive.review.finding --question-id review_finding_disposition` with a blind subject ref and one-key `{"result":"ACCEPT|PARTIAL|DECLINE"}` answer; retain its incumbent decision ID. Build a separate blind observation from the substantive finding text and cited code at `reviewed_sha` (`git show <sha>:<path>`); require a full SHA and repo-relative tracked path, and leave the ask unattempted if either cannot be resolved. Remove reviewer severity badges/headers and never include the Reconciler rationale. Run `judge ask --surface hive.review.finding --source-decision-id <record_id>` with the blind observation and typed Choice question in shadow only when the project and surface pass egress policy; its answer never changes the fix list. After the round settles, attach `judge outcome --decision-id <record_id> --source downstream` to the incumbent ID only when a fix has a named red→green test or a reviewer explicitly agrees with the disposition. Put `evidence_tier`, commit/test or thread/reply IDs in outcome `note`. A resolved thread alone supplies no truth label; contested/superseded findings remain unjoined until verified."#;
         let queen_step = if has_judge_tool {
@@ -5799,7 +5814,7 @@ Last updated: {timestamp}
         format!(
             r#"{indent}{schema_step}{before_command}   {api_curl} -s -X POST "http://localhost:18800/api/sessions/{session_id}/workers" \
      -H "Content-Type: application/json" \
-     -d '{{"role_type":"reconciler","cli":"<configured-cli>","name":"Reconciler","description":"Consolidate {scope_phrase} into one fix list. Produce review-round-N.md and review-round-N.json with one structured disposition per finding."}}'
+     -d '{{"role_type":"reconciler","cli":"<configured-cli>","name":"Reconciler","description":"Consolidate {scope_phrase} into one fix list. Send the Markdown and JSON to the authenticated Queen conversation with one structured disposition per finding."}}'
    ```
    {queen_step}
 "#,
@@ -5819,6 +5834,9 @@ Last updated: {timestamp}
         let qa_verdict_path = Self::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
         let prince_verdict_path =
             Self::prompt_path(&session_root.join("peer").join("prince-verdict.json"));
+        let queen_seat = format!("{session_id}-queen");
+        let wait_for_qa = Self::qa_verdict_poll_step(cli, session_id, &queen_seat, &qa_verdict_path, "Waiting for Evaluator verdict");
+        let wait_for_prince = Self::qa_verdict_poll_step(cli, session_id, &queen_seat, &prince_verdict_path, "Waiting for Prince remediation");
         let review_round_protocol = Self::queen_review_round_protocol(
             session_id,
             if has_evaluator {
@@ -5838,7 +5856,7 @@ Last updated: {timestamp}
 
 QA is disabled for this session. Tell the operator that the milestone QA gate will not run before push.
 
-1. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
+1. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
 2. You MUST wait 10 minutes, collect PR comments plus any remaining integrity concerns, and use this `gh api` workflow:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -5861,34 +5879,15 @@ QA is disabled for this session. Tell the operator that the milestone QA gate wi
 Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the backend at session launch (`spawn_launch_evaluator_agents`). They already exist as `AgentRole::Evaluator` and `AgentRole::Prince`. You MUST NOT spawn either one. DO NOT `curl POST /workers` with `role=evaluator`, DO NOT `curl POST /evaluators`, and DO NOT spawn a Prince. Signal QA via `{milestone_ready_path}`, WAIT for `{qa_verdict_path}`, then WAIT for `{prince_verdict_path}` before you push.
 
 1. You MUST execute the QA Milestone Handoff block below exactly as written. Treat Step 2 of that handoff as blocking.
-2. You MUST wait for the Evaluator verdict by polling `{qa_verdict_path}` inline. You MUST NOT use `/loop`.
-   ```bash
-   while [ ! -f "{qa_verdict_path}" ]; do
-     {api_curl} -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-       -H "Content-Type: application/json" \
-       -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-       -d '{{"agent_id":"queen","status":"working","summary":"Waiting for Evaluator verdict"}}'
-     sleep 30
-   done
-   cat "{qa_verdict_path}"
-   ```
+2. You MUST wait for the Evaluator verdict. {wait_for_qa}
 3. You MUST inspect the verdict.
    - If it says `PASS` or `FAIL`, the Prince automatically takes over remediation of the QA findings. Continue to Step 4.
    - If it says `BLOCKED`, QA could not produce a usable verdict. Surface the stated reason and do NOT push. Fix the cause if it is yours (for example, start the missing UI/host or repair the transport), then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-4. You MUST wait for the Prince to finish remediation by polling `{prince_verdict_path}` inline. The Prince reads the QA findings, fixes them with its OWN fix team, and self-certifies. You MUST NOT spawn Reconciler or Resolver workers for QA findings — remediating QA findings is the Prince's job, not yours.
-   ```bash
-   while [ ! -f "{prince_verdict_path}" ]; do
-     {api_curl} -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-       -H "Content-Type: application/json" \
-       -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-       -d '{{"agent_id":"queen","status":"working","summary":"Waiting for Prince remediation"}}'
-     sleep 30
-   done
-   cat "{prince_verdict_path}"
-   ```
+4. You MUST wait for the Prince to finish remediation. The Prince reads the QA findings, fixes them with its own team, and self-certifies. Do not spawn Reconciler or Resolver workers for QA findings.
+   {wait_for_prince}
    - If the Prince verdict is `PASS`/`DONE`, continue to Step 5.
    - If the Prince verdict is `BLOCKED`, surface the stated reason and do NOT push. Fix the cause if it is yours, then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-5. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
+5. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
 6. You MUST wait 10 minutes, then collect EXTERNAL PR review comments and resolve them. The Reconciler/Resolver workers here are for PR review comments ONLY — a separate concern from the QA findings the Prince already handled. Whenever unresolved PR comments remain, spawn the Reconciler, wait for and validate its paired adjudication artifacts, then spawn Resolver workers, integrate their fixes, and return to Step 5:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -6618,7 +6617,7 @@ Do not run the debate. Stop after writing the plan.
             ));
             task_files.push_str(&format!(
                 "- Variant {} ({}): `{}`\n",
-                v.index, v.name, v.task_file
+                v.index, v.name, Self::prompt_path(Path::new(&v.task_file))
             ));
         }
         let required_protocol = Self::queen_required_protocol(&session_root, has_evaluator);
@@ -6652,12 +6651,6 @@ Do not run the debate. Stop after writing the plan.
 [TIMESTAMP] QUEEN: Found / no new unresolved PR comments since latest push
 [TIMESTAMP] QUEEN: Quality loop complete - session marked completed"#
         };
-        let task_file_glob = variants
-            .iter()
-            .map(|variant| format!("\"{}\"", Self::prompt_path(Path::new(&variant.task_file))))
-            .collect::<Vec<_>>()
-            .join(" ");
-
         let hardening = if CliRegistry::needs_role_hardening(cli) {
             r#"
 WARNING: CRITICAL ROLE CONSTRAINTS
@@ -6711,11 +6704,7 @@ You are the **Queen** monitoring a Fusion session where {variant_count} variants
 
 ### Phase 1: Monitor Variants
 
-Poll variant task files every 30 seconds to check for COMPLETED or FAILED status:
-
-```bash
-for file in {task_file_glob}; do echo "=== $file ==="; head -5 "$file"; done
-```
+Use your native file-read tool to inspect each listed variant task file for COMPLETED or FAILED status. Run your heartbeat while waiting, then run `sleep 30` as a separate command before checking again.
 
 A variant is complete when its task file contains `Status: COMPLETED`.
 
@@ -6760,7 +6749,6 @@ Read tool docs in `{session_root_prompt}/tools/` for:
             task_description = task_description,
             variant_info = variant_info,
             task_files = task_files,
-            task_file_glob = task_file_glob,
             cli = cli,
             qa_milestone_handoff = qa_milestone_handoff,
             post_workers_protocol = post_workers_protocol,
@@ -6775,11 +6763,9 @@ Read tool docs in `{session_root_prompt}/tools/` for:
         cli: &str,
     ) -> String {
         let api_curl = Self::api_curl(cli);
-        let peer_dir = Self::prompt_path(&session_root.join("peer"));
         let milestone_ready_path =
             Self::prompt_path(&session_root.join("peer").join("milestone-ready.json"));
         let qa_verdict_path = Self::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
-        let contracts_dir = Self::prompt_path(&session_root.join("contracts"));
         let contract_path =
             Self::prompt_path(&session_root.join("contracts").join("milestone-1.md"));
 
@@ -6788,10 +6774,8 @@ Read tool docs in `{session_root_prompt}/tools/` for:
 
 When ALL {completion_scope} have completed, you MUST signal the existing Evaluator:
 
-1. You MUST create or update the contract FIRST. Use `# Sprint Contract: <milestone>`, `## Acceptance Criteria` with typed kind brackets such as `[FUNC]`, `[DESIGN 1-10 floor 5]`, or `[PERF lighthouse >= 80]`, and `## Pass Threshold`. For smoke tests, use this contract:
-   ```bash
-   mkdir -p "{contracts_dir}"
-   cat > "{contract_path}" << 'CONTRACT_EOF'
+1. You MUST use your native file-write tool to create or update `{contract_path}` FIRST. Use `# Sprint Contract: <milestone>`, `## Acceptance Criteria` with typed kind brackets such as `[FUNC]`, `[DESIGN 1-10 floor 5]`, or `[PERF lighthouse >= 80]`, and `## Pass Threshold`. For smoke tests, write this contract:
+   ```markdown
    # Sprint Contract: Smoke Test
 
    ## Acceptance Criteria
@@ -6802,17 +6786,11 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
 
    ## Pass Threshold
    - All pass/fail criteria must PASS
-   CONTRACT_EOF
    ```
 
-2. You MUST write the milestone payload to a temp file in `{peer_dir}` and rename it to `{milestone_ready_path}` LAST. This step is blocking. The already-running Evaluator polls the final filename.
-   ```bash
-   mkdir -p "{peer_dir}"
-   TMP_MILESTONE="$(mktemp "{peer_dir}/milestone-ready.XXXXXX")"
-   cat > "$TMP_MILESTONE" << 'MILESTONE_EOF'
+2. Once the contract write succeeds, use your native file-write tool to write this JSON to `{milestone_ready_path}` LAST. The already-running Evaluator polls this exact file.
+   ```json
    {{"kind":"milestone-ready","from":"queen","to":"evaluator","content":"MILESTONE_READY\nmilestone: [name or smoke-test]\ncontract: {contract_path}\nscope: [brief description of what was implemented]\nrisks: [known risks or none]"}}
-   MILESTONE_EOF
-   mv "$TMP_MILESTONE" "{milestone_ready_path}"
    ```
 
 3. You MUST then signal the backend that the milestone is ready. This is what opens the QA review window and starts the QA clock — the clock does NOT run before this point, so there is no time pressure on the work above.
@@ -6822,10 +6800,8 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
 
 4. You MUST NOT spawn an Evaluator here. The backend already launched it. After this handoff exists, continue with the Post-Workers Protocol and wait for `{qa_verdict_path}`."#,
             completion_scope = completion_scope,
-            peer_dir = peer_dir,
             milestone_ready_path = milestone_ready_path,
             qa_verdict_path = qa_verdict_path,
-            contracts_dir = contracts_dir,
             contract_path = contract_path,
         )
     }
@@ -8281,8 +8257,8 @@ Heartbeat while coordinating:
 With the default `"submit":true`, the sender delivers the payload inside one bracketed-paste envelope, then presses Enter as a discrete bare carriage-return write outside the envelope after the adapter's configured gap. The closed envelope is what lets composers with paste-coalescing (codex) register the Enter as a keystroke instead of swallowing it into the paste. Trailing `\r`/`\n` on the message are always stripped before writing, so a payload can never self-submit. Use `"submit":false` only when intentionally leaving text in the composer; text already staged in a composer can be flushed with `{{"message":"","submit":true}}`, which writes only the bare Enter.
 
 ```bash
-{api_curl} -sS -X POST "http://localhost:18800/api/sessions/{session_id}/inject" \\
-  -H "Content-Type: application/json" \\
+{api_curl} -sS -X POST "http://localhost:18800/api/sessions/{session_id}/inject" \
+  -H "Content-Type: application/json" \
   -d '{{"target_agent_id":"{session_id}-worker-N","message":"your message here"}}'
 ```
 
@@ -8495,7 +8471,7 @@ When the objective and every configured gate are complete, send this `completed`
             "resolver" => "Resolve assigned review findings and document any intentionally skipped item with rationale.",
             "tester" => "Run the assigned validation suite, repair in-scope failures, and report unresolved evidence.",
             "code-quality" => "Resolve assigned external-review comments and verify the result.",
-            "reconciler" => "Reconcile evaluator and external-review findings into one prioritized, deduplicated result; for external PR findings emit the paired review-round-N.md and review-round-N.json adjudication artifacts, with one disposition per finding and rationale only in markdown.",
+            "reconciler" => "Reconcile evaluator and external-review findings into one prioritized, deduplicated result; for external PR findings send the Markdown and JSON adjudications to the Queen via the authenticated Queen conversation, with one disposition per finding and rationale only in markdown.",
             "researcher" => "Investigate the assigned question read-only and return concise findings with evidence.",
             _ => "Complete the coherent implementation workstream assigned by the Queen.",
         };
@@ -8791,7 +8767,7 @@ Use only the native tools exposed by the configured harness. The Capability Card
 - Shared channel: {shared_conversation}
 - Read the shared channel before starting a new subtask.
 - Send progress, blockers, and completion evidence to POST /api/sessions/{session_id}/conversations/{session_id}-queen/append. The reserved session-wide `shared` conversation key remains unprefixed.
-- If the API is unavailable, append the same message to {queen_conversation}.
+- If the API is unavailable, report the delivery failure and retry the authenticated endpoint when it is available.
 
 Heartbeat while active ({heartbeat_cadence} — REQUIRED). Long silent stretches (indexing, builds,
 long tool calls) still need it: a run whose last heartbeat is over {stuck_cutoff_secs}s old is
@@ -10416,6 +10392,16 @@ Last updated: {timestamp}
             }
         };
         let solo_id = format!("{}-worker-1", session_id);
+
+        if with_evaluator {
+            let state_dir = super::tripwire::state_dir(&project_path, &session_id);
+            if let Err(error) = crate::guard::provision_solo_milestone(&state_dir, &solo_id) {
+                self.rollback_launch_allocations(
+                    &project_path, &session_id, &created_cells, &spawned_agent_ids,
+                );
+                return Err(format!("Failed to provision the Solo milestone handoff: {error}"));
+            }
+        }
 
         let transcript_spawned_at = Some(Utc::now());
         {
@@ -16057,7 +16043,7 @@ The backend composed and persisted the following authoritative skeleton before l
 
     fn validate_launch_cli(cli: &str) -> Result<(), String> {
         if crate::adapters::is_valid_cli(cli) {
-            Ok(())
+            crate::adapters::validate_guard_cli(cli, crate::guard::launch_mode())
         } else {
             Err(format!(
                 "Unsupported CLI '{}'. Supported CLIs: {}",
@@ -16984,6 +16970,9 @@ The backend composed and persisted the following authoritative skeleton before l
         let agent = &session.agents[index];
         let provider_id = agent.provider_session_id.clone()
             .ok_or_else(|| format!("Agent {agent_id} has no saved conversation ID"))?;
+        if agent.config.cli == "cursor" {
+            crate::adapters::validate_guard_cli(&agent.config.cli, crate::guard::launch_mode())?;
+        }
         let (command, args) = Self::build_resume_command(&agent.config, &provider_id)?;
         let (previous_instance, cwd) = {
             let manager = self.pty_manager.read();
@@ -17144,22 +17133,24 @@ The backend composed and persisted the following authoritative skeleton before l
                 matches!(agent.role, AgentRole::Worker { index: 1, parent: None }) && agent.parent_id.is_none()
             } else { matches!(agent.role, AgentRole::Queen) }
         }).filter(|agent| agent.provider_session_id.is_some()).map(|agent| agent.id.clone());
-        let mut respawned = false;
         // Loading ended runs is metadata-only. Explicit per-agent Resume still
         // validates and uses the saved cwd, even when the project root exists.
-        if !session.state.is_terminal() {
-            if let Some(agent_id) = &coordinator {
-                match self.respawn_saved_agent(&mut session, agent_id) {
-                    Ok(_) => respawned = true,
-                    Err(message) => {
-                        if let Some(notice) = session.agent_resume_report.iter_mut()
-                            .find(|notice| notice.agent_id.as_deref() == Some(agent_id.as_str())) {
-                            notice.message = message;
-                        } else {
-                            session.agent_resume_report.push(AgentResumeNotice {
-                                agent_id: Some(agent_id.clone()), reason: "resume_failed".into(), message,
-                            });
-                        }
+        let resume_coordinator = coordinator.as_ref().filter(|_| !session.state.is_terminal());
+        // The guarded spawn resolves the project before this session joins the roster.
+        let _launch_project = resume_coordinator
+            .map(|_| self.launching_project(session_id, &session.project_path));
+        let mut respawned = false;
+        if let Some(agent_id) = resume_coordinator {
+            match self.respawn_saved_agent(&mut session, agent_id) {
+                Ok(_) => respawned = true,
+                Err(message) => {
+                    if let Some(notice) = session.agent_resume_report.iter_mut()
+                        .find(|notice| notice.agent_id.as_deref() == Some(agent_id.as_str())) {
+                        notice.message = message;
+                    } else {
+                        session.agent_resume_report.push(AgentResumeNotice {
+                            agent_id: Some(agent_id.clone()), reason: "resume_failed".into(), message,
+                        });
                     }
                 }
             }
@@ -19851,13 +19842,19 @@ mod tests {
             "workers",
             "claude",
         );
+        let first_write = handoff.find("native file-write tool to create or update").unwrap();
+        let last_write = handoff.find("native file-write tool to write").unwrap();
+        let signal = handoff.find("-X POST").unwrap();
+        assert!(first_write < last_write && last_write < signal);
+        assert!(handoff[first_write..last_write].contains("/contracts/milestone-1.md"));
+        assert!(handoff[last_write..signal].contains("/peer/milestone-ready.json"));
         let contract_start = handoff
             .rfind("# Sprint Contract:")
             .expect("rendered smoke contract title");
         let contract_end = handoff[contract_start..]
-            .find("\n   CONTRACT_EOF")
+            .find("\n   ```")
             .map(|offset| contract_start + offset)
-            .expect("rendered smoke contract heredoc terminator");
+            .expect("rendered smoke contract block terminator");
         let contract_markdown = &handoff[contract_start..contract_end];
 
         let contract = parse_sprint_contract(contract_markdown)
@@ -21570,7 +21567,7 @@ mod tests {
                 completion.contains(r#""status":"completed""#),
                 "missing completed status for {specialization}"
             );
-            assert!(completion.contains("curl -fsS -X POST"));
+            assert!(completion.contains("curl -q --noproxy '*' -fsS -X POST"));
         }
     }
 
@@ -21590,11 +21587,12 @@ mod tests {
         assert!(prompt.contains("prince-verdict.json"));
         assert!(prompt.contains("commit the completed Solo implementation"));
         assert!(prompt.contains("solo-123-worker-1"));
-        assert!(prompt.contains(SessionController::qa_blocked_verdict_grep_pattern()));
         let blocked_guard = prompt.find("QA is BLOCKED").expect("BLOCKED guard");
         let prince_wait = prompt
-            .find("while [ ! -f \"/repo/.hive-manager/solo-123/peer/prince-verdict.json\" ]")
-            .expect("Prince wait loop");
+            .find("native file-read tool to read `/repo/.hive-manager/solo-123/peer/prince-verdict.json`")
+            .expect("Prince native read");
+        assert_eq!(prompt.matches("run `sleep 30` as a separate command").count(), 2);
+        assert!(!prompt.contains("while ["));
         assert!(blocked_guard < prince_wait);
     }
 
@@ -21626,152 +21624,22 @@ mod tests {
         assert!(encoded["kept"][0].get("edge_rationale").is_none());
     }
 
-    fn legacy_post_workers_protocol(
-        session_id: &str,
-        session_root: &Path,
-        has_evaluator: bool,
-    ) -> String {
-        let session_root_prompt = SessionController::prompt_path(session_root);
-        let milestone_ready_path =
-            SessionController::prompt_path(&session_root.join("peer").join("milestone-ready.json"));
-        let qa_verdict_path = SessionController::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
-        let prince_verdict_path =
-            SessionController::prompt_path(&session_root.join("peer").join("prince-verdict.json"));
-
-        if !has_evaluator {
-            return format!(
-                r#"## Post-Workers Protocol (MANDATORY)
-
-QA is disabled for this session. Tell the operator that the milestone QA gate will not run before push.
-
-1. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
-2. You MUST wait 10 minutes, collect PR comments plus any remaining integrity concerns, and use this `gh api` workflow:
-   ```bash
-   gh api repos/<owner>/<repo>/issues/<pr-number>/comments
-   gh api repos/<owner>/<repo>/pulls/<pr-number>/comments
-   ```
-For review round N, give the Reconciler the external finding IDs, paths, cited lines and reviewed push SHA. Require `{session_root_prompt}/notes/review-round-N.md` plus sibling `review-round-N.json` with `schema_version: hive.review-adjudications/v1`, PR number, round, and one `finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE) per finding. Keep rationale and severity out of JSON. Validate that every finding is represented before assigning Resolver work.
-3. If unresolved findings remain, you MUST spawn a Reconciler worker via `POST /api/sessions/{session_id}/workers`, wait for and validate its paired adjudication artifacts, then spawn the required Resolver workers, integrate their fixes, and return to Step 1.
-   ```bash
-   curl -s -X POST "http://localhost:18800/api/sessions/{session_id}/workers" \
-     -H "Content-Type: application/json" \
-     -d '{{"role_type":"reconciler","cli":"<configured-cli>","name":"Reconciler","description":"Consolidate external review comments and integrity findings into one fix list. Produce review-round-N.md and review-round-N.json with one structured disposition per finding."}}'
-   ```
-   Queen: wait for the Reconciler's markdown and JSON, then validate unique finding IDs, the round and reviewed SHA, allowed dispositions, and full coverage before assigning Resolver work. For each adjudication, run `judge record --surface hive.review.finding --question-id review_finding_disposition` with a blind subject ref and one-key `{{"result":"ACCEPT|PARTIAL|DECLINE"}}` answer; retain its incumbent decision ID. Build a separate blind observation from the substantive finding text and cited code at `reviewed_sha` (`git show <sha>:<path>`); require a full SHA and repo-relative tracked path, and leave the ask unattempted if either cannot be resolved. Remove reviewer severity badges/headers and never include the Reconciler rationale. Run `judge ask --surface hive.review.finding --source-decision-id <record_id>` with the blind observation and typed Choice question in shadow only when the project and surface pass egress policy; its answer never changes the fix list. After the round settles, attach `judge outcome --decision-id <record_id> --source downstream` to the incumbent ID only when a fix has a named red→green test or a reviewer explicitly agrees with the disposition. Put `evidence_tier`, commit/test or thread/reply IDs in outcome `note`. A resolved thread alone supplies no truth label; contested/superseded findings remain unjoined until verified.
-   ```bash
-   curl -s -X POST "http://localhost:18800/api/sessions/{session_id}/workers" \
-     -H "Content-Type: application/json" \
-     -d '{{"role_type":"resolver","cli":"<configured-cli>","name":"Resolver 1","description":"Fix HIGH/MEDIUM findings from the reconciled list"}}'
-   ```
-4. You MUST call `POST /api/sessions/{session_id}/complete` only after the latest push has aged at least 10 minutes and there are no new unresolved PR comments or integrity concerns.
-"#,
-                session_id = session_id,
-            );
-        }
-
-        format!(
-            r#"## Post-Workers Protocol (MANDATORY)
-
-Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the backend at session launch (`spawn_launch_evaluator_agents`). They already exist as `AgentRole::Evaluator` and `AgentRole::Prince`. You MUST NOT spawn either one. DO NOT `curl POST /workers` with `role=evaluator`, DO NOT `curl POST /evaluators`, and DO NOT spawn a Prince. Signal QA via `{milestone_ready_path}`, WAIT for `{qa_verdict_path}`, then WAIT for `{prince_verdict_path}` before you push.
-
-1. You MUST execute the QA Milestone Handoff block below exactly as written. Treat Step 2 of that handoff as blocking.
-2. You MUST wait for the Evaluator verdict by polling `{qa_verdict_path}` inline. You MUST NOT use `/loop`.
-   ```bash
-   while [ ! -f "{qa_verdict_path}" ]; do
-     curl -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-       -H "Content-Type: application/json" \
-       -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-       -d '{{"agent_id":"queen","status":"working","summary":"Waiting for Evaluator verdict"}}'
-     sleep 30
-   done
-   cat "{qa_verdict_path}"
-   ```
-3. You MUST inspect the verdict.
-   - If it says `PASS` or `FAIL`, the Prince automatically takes over remediation of the QA findings. Continue to Step 4.
-   - If it says `BLOCKED`, QA could not produce a usable verdict. Surface the stated reason and do NOT push. Fix the cause if it is yours (for example, start the missing UI/host or repair the transport), then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-4. You MUST wait for the Prince to finish remediation by polling `{prince_verdict_path}` inline. The Prince reads the QA findings, fixes them with its OWN fix team, and self-certifies. You MUST NOT spawn Reconciler or Resolver workers for QA findings — remediating QA findings is the Prince's job, not yours.
-   ```bash
-   while [ ! -f "{prince_verdict_path}" ]; do
-     curl -fsS -X POST "http://localhost:18800/api/sessions/{session_id}/heartbeat" \
-       -H "Content-Type: application/json" \
-       -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
-       -d '{{"agent_id":"queen","status":"working","summary":"Waiting for Prince remediation"}}'
-     sleep 30
-   done
-   cat "{prince_verdict_path}"
-   ```
-   - If the Prince verdict is `PASS`/`DONE`, continue to Step 5.
-   - If the Prince verdict is `BLOCKED`, surface the stated reason and do NOT push. Fix the cause if it is yours, then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-5. You MUST commit and push the PR branch. This triggers CodeRabbit and Gemini external reviewers.
-6. You MUST wait 10 minutes, then collect EXTERNAL PR review comments and resolve them. The Reconciler/Resolver workers here are for PR review comments ONLY — a separate concern from the QA findings the Prince already handled. Whenever unresolved PR comments remain, spawn the Reconciler, wait for and validate its paired adjudication artifacts, then spawn Resolver workers, integrate their fixes, and return to Step 5:
-   ```bash
-   gh api repos/<owner>/<repo>/issues/<pr-number>/comments
-   gh api repos/<owner>/<repo>/pulls/<pr-number>/comments
-   ```
-
-   For review round N, give the Reconciler the external finding IDs, paths, cited lines and reviewed push SHA. Require `{session_root_prompt}/notes/review-round-N.md` plus sibling `review-round-N.json` with `schema_version: hive.review-adjudications/v1`, PR number, round, and one `finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE) per finding. Keep rationale and severity out of JSON. Validate that every finding is represented before assigning Resolver work.
-
-   ```bash
-
-   curl -s -X POST "http://localhost:18800/api/sessions/{session_id}/workers" \
-     -H "Content-Type: application/json" \
-     -d '{{"role_type":"reconciler","cli":"<configured-cli>","name":"Reconciler","description":"Consolidate external PR review comments into one fix list. Produce review-round-N.md and review-round-N.json with one structured disposition per finding."}}'
-   ```
-   Queen: wait for the Reconciler's markdown and JSON, then validate unique finding IDs, the round and reviewed SHA, allowed dispositions, and full coverage before assigning Resolver work. For each adjudication, run `judge record --surface hive.review.finding --question-id review_finding_disposition` with a blind subject ref and one-key `{{"result":"ACCEPT|PARTIAL|DECLINE"}}` answer; retain its incumbent decision ID. Build a separate blind observation from the substantive finding text and cited code at `reviewed_sha` (`git show <sha>:<path>`); require a full SHA and repo-relative tracked path, and leave the ask unattempted if either cannot be resolved. Remove reviewer severity badges/headers and never include the Reconciler rationale. Run `judge ask --surface hive.review.finding --source-decision-id <record_id>` with the blind observation and typed Choice question in shadow only when the project and surface pass egress policy; its answer never changes the fix list. After the round settles, attach `judge outcome --decision-id <record_id> --source downstream` to the incumbent ID only when a fix has a named red→green test or a reviewer explicitly agrees with the disposition. Put `evidence_tier`, commit/test or thread/reply IDs in outcome `note`. A resolved thread alone supplies no truth label; contested/superseded findings remain unjoined until verified.
-   ```bash
-   curl -s -X POST "http://localhost:18800/api/sessions/{session_id}/workers" \
-     -H "Content-Type: application/json" \
-     -d '{{"role_type":"resolver","cli":"<configured-cli>","name":"Resolver 1","description":"Fix HIGH/MEDIUM external PR review comments from the reconciled list"}}'
-   ```
-7. You MUST call `POST /api/sessions/{session_id}/complete` only after QA is resolved, the Prince has certified `PASS`, the latest push has aged at least 10 minutes, and there are no new unresolved PR comments.
-"#,
-            milestone_ready_path = milestone_ready_path,
-            qa_verdict_path = qa_verdict_path,
-            prince_verdict_path = prince_verdict_path,
-            session_id = session_id,
-        )
-    }
-
     #[test]
-    fn queen_review_round_protocol_is_shared_and_preserves_both_rendered_branches() {
-        use sha2::{Digest, Sha256};
-
-        let source = include_str!("controller.rs");
-        let production_source = source.split("mod tests {").next().unwrap();
-        assert_eq!(
-            production_source
-                .matches(concat!("For review round N, ", "give the Reconciler"))
-                .count(),
-            1,
-        );
-        assert_eq!(
-            production_source
-                .matches(concat!("Queen: wait for the Reconciler's ", "markdown and JSON"))
-                .count(),
-            1,
-        );
-
-        let session_root = Path::new("/repo/.hive-manager/session-123");
-        for (has_evaluator, original_sha256) in [
-            (false, "7e752b4f540f76b2e2b58a4485c8f6c2a77f372dfcd0a61a195eceb72d95e609"),
-            (true, "c0d95e1bfa0d2910b7ccc29eeded36a531a11b3986283b00867528bd74aea1e7"),
-        ] {
-            let rendered = SessionController::queen_post_workers_protocol(
-                "session-123",
-                session_root,
-                has_evaluator,
-                true,
-                "claude",
+    fn queen_post_workers_polling_uses_separate_guardable_actions() {
+        let root = Path::new("/repo/.hive-manager/session-123");
+        for cli in ["claude", "codex", "cursor"] {
+            let protocol = SessionController::queen_post_workers_protocol(
+                "session-123", root, true, false, cli,
             );
-            assert_eq!(
-                rendered,
-                legacy_post_workers_protocol("session-123", session_root, has_evaluator),
-            );
-            assert_eq!(
-                format!("{:x}", Sha256::digest(rendered.as_bytes())),
-                original_sha256,
-                "Post-Workers text changed with has_evaluator={has_evaluator}",
-            );
+            for filename in ["qa-verdict.json", "prince-verdict.json"] {
+                let native_read = format!("native file-read tool to read `/repo/.hive-manager/session-123/peer/{filename}`");
+                assert!(protocol.contains(&native_read), "{cli}: {filename}");
+            }
+            assert_eq!(protocol.matches("run `sleep 30` as a separate command").count(), 2);
+            assert_eq!(protocol.matches("cat <<'JSON' |").count(), 2);
+            assert_eq!(protocol.matches("\"agent_id\":\"session-123-queen\"").count(), 2);
+            assert!(!protocol.contains("while ["));
+            assert!(protocol.contains("git push origin <branch>"));
         }
     }
 
@@ -21846,10 +21714,12 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
                 "claude",
             );
             assert!(protocol.contains("notes/review-round-N.md` plus sibling `review-round-N.json`"));
+            assert!(protocol.contains("As the Queen, use native file writes"));
+            assert!(protocol.contains("-queen/append"), "{protocol}");
             assert!(protocol.contains("`finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE)"));
             assert!(protocol.contains("Keep rationale and severity out of JSON"));
             assert!(protocol.contains("Validate that every finding is represented before assigning Resolver work"));
-            assert!(protocol.contains("Produce review-round-N.md and review-round-N.json with one structured disposition per finding"));
+            assert!(protocol.contains("Send the Markdown and JSON to the authenticated Queen conversation with one structured disposition per finding"));
             assert!(protocol.contains("schema_version: hive.review-adjudications/v1"));
             assert!(protocol.contains("run `judge record --surface hive.review.finding --question-id review_finding_disposition`"));
             assert!(protocol.contains("`git show <sha>:<path>`"));
@@ -21868,13 +21738,13 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
                 "claude",
             );
             assert!(no_judge.contains("notes/review-round-N.md` plus sibling `review-round-N.json`"));
-            assert!(no_judge.contains("and full coverage before assigning Resolver work.\n"));
+            assert!(no_judge.contains("Then publish the two validated files.\n"));
             assert!(!no_judge.contains("judge record"));
             assert!(!no_judge.contains("judge ask"));
             assert!(!no_judge.contains("judge outcome"));
             assert!(!no_judge.contains("hive.review.finding"));
         }
-        assert!(include_str!("controller.rs").contains("for external PR findings emit the paired review-round-N.md and review-round-N.json adjudication artifacts, with one disposition per finding and rationale only in markdown"));
+        assert!(include_str!("controller.rs").contains("for external PR findings send the Markdown and JSON adjudications to the Queen via the authenticated Queen conversation, with one disposition per finding and rationale only in markdown"));
     }
 
     #[test]
@@ -22593,6 +22463,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         assert!(status_content.contains(r#""agent_id":"queen""#));
         assert!(status_content.contains(r#""mark_agent_id":"<exact-agent-id>""#));
         assert!(status_content.contains("X-Hive-Agent-Token"));
+        assert!(status_content.contains("curl -q --noproxy '*' -fsS -X POST"));
         assert!(status_content.contains(r#""status":"completed""#));
         assert!(status_content.contains("shortened ID such as `worker-N`"));
         assert!(status_content.contains("placeholder fails validation"));
@@ -23673,7 +23544,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             extract_markdown_section(&fusion_prompt, "## Completion Protocol (MANDATORY)");
         assert!(fusion_completion.contains(r#""agent_id":"session-scope-equality-fusion-1""#));
         assert!(fusion_completion.contains(r#""status":"completed""#));
-        assert!(fusion_completion.contains("curl -fsS -X POST"));
+        assert!(fusion_completion.contains("curl -q --noproxy '*' -fsS -X POST"));
     }
 
     #[test]
@@ -24959,13 +24830,10 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         assert!(verdict_path.exists());
         let body = std::fs::read_to_string(&verdict_path).expect("verdict body");
         assert!(body.contains("BLOCKED"));
-        let blocked_pattern =
-            regex::Regex::new(SessionController::qa_blocked_verdict_grep_pattern())
-                .expect("valid grep-compatible BLOCKED pattern");
-        assert!(
-            blocked_pattern.is_match(&body),
-            "Solo's shell guard must match the actual PeerMessageRecord envelope"
-        );
+        let record: serde_json::Value = serde_json::from_str(&body).expect("verdict record");
+        let content = record["content"].as_str().expect("verdict content");
+        let verdict: serde_json::Value = serde_json::from_str(content).expect("verdict JSON");
+        assert_eq!(verdict["verdict"], "BLOCKED");
     }
 
     #[test]
@@ -25896,7 +25764,12 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
                     assert!(prompt.contains("index.md"), "{template}: {prompt}");
                 }
                 if template != "debater" {
-                    assert_eq!(prompt.contains("gh pr create"), state == crate::wiki::WikiState::Remote, "{template}: {prompt}");
+                    assert_eq!(prompt.contains("opens the wiki PR"), state == crate::wiki::WikiState::Remote, "{template}: {prompt}");
+                    assert!(!prompt.contains("git checkout main"), "{template}: {prompt}");
+                    assert!(!prompt.contains("gh pr create"), "{template}: {prompt}");
+                    if state == crate::wiki::WikiState::Remote {
+                        assert!(prompt.contains("authenticated Queen conversation"), "{template}: {prompt}");
+                    }
                     if state != crate::wiki::WikiState::Absent {
                         assert!(prompt.contains(&root.join("schema.md").to_string_lossy().replace('\\', "/")), "{template}: {prompt}");
                         assert!(prompt.contains("minimal frontmatter"), "{template}: {prompt}");
@@ -25988,6 +25861,15 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         assert_eq!(variables["has_global_wiki"], "true");
         drop(restore);
     }
+    #[test]
+    fn managed_cursor_launch_validation_uses_guard_capability() {
+        let expected = crate::adapters::validate_guard_cli("cursor", crate::guard::launch_mode());
+        assert_eq!(SessionController::validate_launch_cli("cursor"), expected);
+        assert!(SessionController::validate_launch_cli("claude").is_ok());
+        assert!(SessionController::validate_launch_cli("unsupported-fixture").unwrap_err()
+            .starts_with("Unsupported CLI 'unsupported-fixture'"));
+    }
+
     #[test]
     fn cursor_commands_forward_argon_model_and_trust() {
         let config = AgentConfig {
@@ -26196,9 +26078,15 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
                 }
                 if name == "worker" {
                     assert!(prompt.contains(".hive-manager/p-session/learnings.pending.jsonl in this workspace"));
+                    assert!(prompt.contains("retry the authenticated endpoint"));
+                    assert!(!prompt.contains("append the same message to"));
                 }
                 if name == "fusion-worker" {
                     assert!(prompt.contains(".hive-manager/tasks/fusion-variant-1-task.md"));
+                }
+                if name == "fusion-queen" {
+                    assert!(prompt.contains("native file-read tool to inspect each listed variant"));
+                    assert!(!prompt.contains("for file in"));
                 }
             }
         }
