@@ -2,13 +2,17 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
-use super::{parse_conversation_entries, ConversationMessage, SessionStorage, StorageError};
+use super::{ConversationMessage, SessionStorage, StorageError};
+
+const MAX_REVIEW_BYTES: u64 = 4096;
 
 /// App-owned transcript entry. The authentication marker is not part of the
 /// public conversation message or its user-controlled renderer payload.
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct StoredConversationEntry {
     pub message: ConversationMessage,
     pub authenticated_actor: Option<String>,
@@ -72,8 +76,8 @@ impl SessionStorage {
         let mut metadata = serde_json::json!({
             "renderer": message.renderer, "data": message.data, "body_bytes": message.content.len(),
         });
-        if let Some(actor) = authenticated_actor {
-            metadata["authenticated_actor"] = serde_json::Value::String(actor);
+        if let Some(actor) = authenticated_actor.as_deref() {
+            metadata["authenticated_actor"] = serde_json::Value::String(actor.to_owned());
         }
         let metadata = format!("<!-- hive-envelope: {metadata} -->\n");
         let entry = format!(
@@ -83,10 +87,28 @@ impl SessionStorage {
             metadata,
             message.content
         );
+        let indexed_review = if agent_id == "shared"
+            && message.content.split_once('|')
+                .is_some_and(|(header, _)| header.trim() == "LANE_DEFERRAL_REVIEW")
+        {
+            authenticated_actor
+                .and_then(|actor| self.review_path(session_id, &actor, message.timestamp)
+                    .map(|path| (path, StoredConversationEntry {
+                        message: message.clone(),
+                        authenticated_actor: Some(actor),
+                    })))
+        } else {
+            None
+        };
 
         tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
             file.write_all(entry.as_bytes())?;
+            if let Some((review_path, review)) = indexed_review {
+                if let Err(error) = write_review(&review_path, &review) {
+                    tracing::warn!(%error, "Could not index authenticated deferral review");
+                }
+            }
             Ok(())
         })
         .await
@@ -97,32 +119,55 @@ impl SessionStorage {
         Ok(message)
     }
 
-    /// Read only the canonical shared conversation for reviewer proof. Never
-    /// seek into the middle of an entry: its body can contain fake envelopes.
-    pub(crate) fn authenticated_shared_conversation(
+    /// Load one app-owned record addressed by a verified sender and exact reply
+    /// timestamp. Ordinary transcript growth cannot hide an indexed review.
+    pub(crate) fn authenticated_shared_review(
         &self,
         session_id: &str,
-    ) -> Result<Vec<StoredConversationEntry>, StorageError> {
-        const MAX_EVIDENCE_BYTES: u64 = 4 * 1024 * 1024;
-        const MAX_ENTRIES: usize = 128;
-        let file = match fs::File::open(self.conversation_file_path(session_id, "shared")) {
+        actor: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<Option<StoredConversationEntry>, StorageError> {
+        let Some(path) = self.review_path(session_id, actor, timestamp) else {
+            return Ok(None);
+        };
+        let file = match fs::File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let mut content = String::new();
-        file.take(MAX_EVIDENCE_BYTES + 1)
-            .read_to_string(&mut content)?;
-        if content.len() as u64 > MAX_EVIDENCE_BYTES {
+        let mut content = Vec::new();
+        file.take(MAX_REVIEW_BYTES + 1).read_to_end(&mut content)?;
+        if content.len() as u64 > MAX_REVIEW_BYTES {
             return Err(StorageError::InvalidPath(
-                "Shared reviewer evidence exceeds its read budget".into(),
+                "Indexed reviewer evidence exceeds its read budget".into(),
             ));
         }
-        Ok(parse_conversation_entries(&content)
-            .into_iter()
-            .rev()
-            .filter(|entry| entry.authenticated_actor.is_some())
-            .take(MAX_ENTRIES)
-            .collect())
+        Ok(Some(serde_json::from_slice(&content)?))
     }
+
+    fn review_path(
+        &self,
+        session_id: &str,
+        actor: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Option<PathBuf> {
+        if actor.is_empty() || !actor.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return None;
+        }
+        Some(self.session_dir(session_id).join("conversations").join("deferral-reviews")
+            .join(actor).join(format!("{}-{:09}.json", timestamp.timestamp(), timestamp.timestamp_subsec_nanos())))
+    }
+}
+
+fn write_review(path: &Path, review: &StoredConversationEntry) -> Result<(), StorageError> {
+    let dir = path.parent().expect("review index path has an actor directory");
+    let bytes = serde_json::to_vec(review)?;
+    if bytes.len() as u64 > MAX_REVIEW_BYTES {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&bytes)?;
+    temp.persist_noclobber(path).map_err(|error| StorageError::Io(error.error))?;
+    Ok(())
 }

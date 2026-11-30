@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::{check_message, DeferralActor, Vendor, RULESET_VERSION};
+use super::{check_message, DeferralActor, OpinionVendor, RULESET_VERSION};
 
 const TUNING_FILE: &str = "cases.json";
 pub(crate) const HOLDOUT_ENV: &str = "HIVE_ROLE_CONTRACT_HOLDOUT";
@@ -188,7 +188,7 @@ fn run_case(checker: Checker, case: &Case) -> (bool, Vec<String>) {
         Checker::Baseline => (false, Vec::new()),
         Checker::Contracts => {
             let actor = DeferralActor {
-                vendor: case.actor_vendor.as_deref().and_then(Vendor::parse),
+                vendor: case.actor_vendor.as_deref().and_then(OpinionVendor::parse),
                 ..DeferralActor::default()
             };
             let result = check_message(&case.role, &case.text, declares_done, &evidence_roots(), actor)

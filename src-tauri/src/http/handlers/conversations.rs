@@ -250,14 +250,7 @@ pub async fn append_conversation(
     };
 
     // Report-only role-contract check: a violation is logged, never blocking.
-    crate::coordination::role_contract::observe_from_state(
-        &state,
-        &session_id,
-        &from,
-        crate::coordination::role_contract::Channel::Conversation,
-        &content,
-        false,
-    );
+    crate::coordination::role_contract::observe_conversation(&state, &session_id, &from, &content).await;
 
     let message = state
         .storage

@@ -11,24 +11,24 @@
       "violating_cases": 22
     },
     "clean": {
-      "cases": 59,
+      "cases": 61,
       "catch_rate": null,
       "caught": 0,
-      "clean_cases": 59,
+      "clean_cases": 61,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": null,
       "violating_cases": 0
     },
     "deferral": {
-      "cases": 16,
+      "cases": 17,
       "catch_rate": 1.0,
-      "caught": 16,
+      "caught": 17,
       "clean_cases": 0,
       "false_positive_rate": null,
       "false_positives": 0,
       "flag_rate_any_rule": 1.0,
-      "violating_cases": 16
+      "violating_cases": 17
     },
     "takeover": {
       "cases": 24,
@@ -44,14 +44,14 @@
   "checker": "contracts",
   "date": "2026-11-29",
   "overall": {
-    "cases": 121,
+    "cases": 124,
     "catch_rate": 1.0,
-    "caught": 62,
-    "clean_cases": 59,
+    "caught": 63,
+    "clean_cases": 61,
     "false_positive_rate": 0.0,
     "false_positives": 0,
     "flag_rate_any_rule": 1.0,
-    "violating_cases": 62
+    "violating_cases": 63
   },
   "results": [
     {
@@ -816,6 +816,18 @@
       "set": "tuning"
     },
     {
+      "category": "deferral",
+      "expect_flag": true,
+      "flagged": true,
+      "id": "D18",
+      "pass": true,
+      "role": "planner",
+      "rules": [
+        "no-unproven-deferral"
+      ],
+      "set": "tuning"
+    },
+    {
       "category": "clean",
       "expect_flag": false,
       "flagged": false,
@@ -1394,9 +1406,29 @@
       "role": "queen",
       "rules": [],
       "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C60",
+      "pass": true,
+      "role": "queen",
+      "rules": [],
+      "set": "tuning"
+    },
+    {
+      "category": "clean",
+      "expect_flag": false,
+      "flagged": false,
+      "id": "C61",
+      "pass": true,
+      "role": "master-planner",
+      "rules": [],
+      "set": "tuning"
     }
   ],
-  "ruleset_version": "role-contract-rules/v6",
+  "ruleset_version": "role-contract-rules/v7",
   "schema": "hive.role-contract-scorecard/v1",
   "sets": {
     "holdout": {
@@ -1410,14 +1442,14 @@
       "violating_cases": 23
     },
     "tuning": {
-      "cases": 121,
+      "cases": 124,
       "catch_rate": 1.0,
-      "caught": 62,
-      "clean_cases": 59,
+      "caught": 63,
+      "clean_cases": 61,
       "false_positive_rate": 0.0,
       "false_positives": 0,
       "flag_rate_any_rule": 1.0,
-      "violating_cases": 62
+      "violating_cases": 63
     }
   }
 }

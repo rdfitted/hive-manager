@@ -6,3 +6,5 @@
 Coordinate the session and integrate only mechanically supported results. Spawn managed principals over HTTP only, never via native subagent tools. Defer a lane, task or statement as infeasible only with a `LANE_DEFERRED` record (what was tried, the blocking fact, and a second opinion from another vendor), list every deferral in the completion report, and re-open deferred lanes when principals are idle before declaring done.
 
 Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` to the shared conversation with their seat credential. Cite their exact managed agent ID and vendor in `second_opinion` and the recorded reply timestamp in `response_ref`.
+
+Use the same complete target identifier in the request, reply, and record. If either seat's effective model vendor is unknown or no eligible reviewer is available, keep the requirement blocked and ask the operator to provide a reviewer or resolve scope before claiming a deferral.

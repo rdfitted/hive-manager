@@ -5755,7 +5755,7 @@ Last updated: {timestamp}
         "### Finished agent retirement\n\nAutomatic retirement is on by default for accepted workers with committed declared outputs, no held locks and positive idle-screen proof. QA workers additionally need a final passing verdict; remediation keeps them alive. Queens, Master Planners, Evaluators, Princes and Planner/Fusion/Debate seats are never auto-retired. Protocol seats, Claude/Cursor PTYs and any seat without positive idle proof remain alive. Retirement preserves transcripts, bounded terminal history and graph records, and never creates completion evidence.\n\nUse GET or PUT `/api/sessions/<session-id>/retirement` with `{\"enabled\":true,\"on_call_agent_id\":\"<exact-agent-id>\"}` to keep a named principal on call; set enabled false to disable retirement for this session. Mark completion only after independently accepting it, and commit the principal's owned work before that mark.\n\nFor a later review fix, spawn a new principal with the workers tool, give it the exact task or plan_task_id and previous history, then verify and accept its new work. A retired runtime cannot receive input. Do not stop protected seats to recover memory.\n"
     }
 
-    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<managed agent ID> (<vendor>) | response_ref=<review reply timestamp>`). Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Read that reply and copy its timestamp into `response_ref`.\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
+    fn queen_deferral_protocol() -> &'static str { "### Prove-Infeasible Deferral and Idle Re-examination (MANDATORY)\n\nA lane, task, or statement may be deferred as infeasible ONLY with a `LANE_DEFERRED` record logged to `coordination.log` and the shared conversation naming: (1) what was tried, (2) the blocking fact (`file:line`, command output, or measurement), and (3) a second opinion from a principal on a different vendor (`LANE_DEFERRED | target=<lane-or-task> | tried=<attempt> | blocking_fact=<file:line or command output or measurement> | second_opinion=<managed agent ID> (<vendor>) | response_ref=<review reply timestamp>`). Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Read that reply and copy its timestamp into `response_ref`. Use the same complete target identifier throughout. If no eligible reviewer is available or either seat's effective model vendor is unknown, keep the requirement blocked and ask the operator to provide a reviewer or resolve scope.\n\nWhen principals are idle and any `LANE_DEFERRED` lane or task exists, there is no reason to idle: re-open and re-examine the deferred lanes before declaring done. Your final completion report MUST list every `LANE_DEFERRED` deferral with its record (or state `Deferrals: none`).\n" }
 
     fn queen_required_protocol(session_root: &Path, has_evaluator: bool) -> String {
         let mark_worker_status_path =
@@ -6493,6 +6493,8 @@ Before investigating, read:
 3. **Identify evaluation criteria** — what should the Judge look for when comparing results? (correctness, code quality, performance, test coverage, etc.)
 4. **Write the plan** to `{session_root_prompt}/plan.md`
 
+{planning_deferral_protocol}
+
 ## Plan Format
 
 Write the plan in this structure:
@@ -6536,6 +6538,7 @@ Leading bracket tokens are optional and restricted to `[CRITICAL]`, `[HIGH]`, `[
             session_id = session_id,
             variant_count = variant_count,
             variant_table = variant_table,
+            planning_deferral_protocol = Self::planning_deferral_protocol(),
             phase0 = phase0,
             project_root = project_root,
             project_dna_path = project_dna_path,
@@ -6596,6 +6599,8 @@ You are the Master Planner for a Debate session.
 
 ## Mission
 
+{planning_deferral_protocol}
+
 Write a concise debate plan to `{session_root_prompt}/plan.md`:
 
 ```markdown
@@ -6633,6 +6638,7 @@ Do not run the debate. Stop after writing the plan.
             session_id = session_id,
             rounds = rounds,
             topic = topic,
+            planning_deferral_protocol = Self::planning_deferral_protocol(),
             debater_table = debater_table,
         )
     }
@@ -6848,6 +6854,12 @@ When ALL {completion_scope} have completed, you MUST signal the existing Evaluat
         )
     }
 
+    fn planning_deferral_protocol() -> &'static str {
+        r#"Never defer or omit a requirement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor. List every deferral in the plan and use the same complete target identifier throughout. Ask that reviewer to post `LANE_DEFERRAL_REVIEW | target=<target-id> | verdict=infeasible` in the shared conversation with their seat credential, then cite their exact managed ID and effective model vendor in `second_opinion` and their reply timestamp in `response_ref`.
+
+During initial planning, configured plan slots are future seats. If no current cross-vendor reviewer is available, post `LANE_DEFERRAL_REVIEW_REQUEST | target=<target-id> | tried=<attempt> | blocking_fact=<evidence>` via `POST /api/sessions/<session-id>/conversations/shared/append` with your seat credential and ask the operator to route it to a managed reviewer. If there is no eligible reviewer or either vendor is unknown, keep the requirement in the plan marked blocked, ask the operator for a reviewer or scope decision, and withhold `PLAN READY FOR REVIEW` and completion until resolved."#
+    }
+
     /// Build the Master Planner's prompt for initial planning phase
     fn build_master_planner_prompt(
         session_id: &str,
@@ -6993,7 +7005,7 @@ This roster is available implementation capacity, not a required task count. Des
 3. Partition by coherent workstream and file ownership, not by agent count. Identify shared files, migrations, schemas, generated artifacts, lockfiles, and git operations that must be serialized.
 4. Define dependency order as task-line `deps:` declarations, plus integration gates, validation commands, observable evidence, risks, and explicit stop/escalation conditions. Prose phases are context only and must never be the sole statement of ordering.
 5. Write exactly one plan to `{plan_path}` and stop. Do not implement, edit production files, create branches, commit, push, or launch managed principals.
-6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Cite the exact managed ID and vendor in `second_opinion` and the reply timestamp in `response_ref`.
+6. {planning_deferral_protocol}
 
 ## Required Plan Shape
 
@@ -7019,7 +7031,7 @@ This roster is available implementation capacity, not a required task count. Des
 - Risks, unresolved decisions, and stop conditions
 - Recommended principal assignment as a suggestion, not a roster-count invariant
 
-End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation changes."#,
+When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation changes."#,
             role_kernel = role_kernel,
             capability_card = capability_card,
             delegation = delegation,
@@ -7027,6 +7039,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             assignment = assignment,
             session_id = session_id,
             plan_path = plan_path,
+            planning_deferral_protocol = Self::planning_deferral_protocol(),
             planner_workspace_path = planner_workspace_path,
             project_root = project_root,
             project_dna_path = project_dna_path,
@@ -7208,7 +7221,7 @@ Each Planner will break their domain task into {workers_per} worker subtasks.
 2. **Spawn Scout Agents**: Launch parallel investigation agents using external CLIs
 3. **Synthesize Findings**: Merge and deduplicate file discoveries
 4. **Create Plan**: Write comprehensive plan.md with **{planner_count} domain tasks** (one per Planner)
-5. **Prove Infeasible Before Deferring**: Never defer or omit a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask the reviewer to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in shared using their seat credential and cite its timestamp as `response_ref`.
+5. **Prove Infeasible Before Deferring**: {planning_deferral_protocol}
 6. **Wait for Approval**: User will review and may request refinements
 
 ---
@@ -7303,9 +7316,10 @@ Priority brackets express scheduling urgency; tier controls effort/model routing
 2. Launch ALL 3 scout agents in PARALLEL
 3. Synthesize findings and partition into {planner_count} domains
 4. Write plan to `{session_root_prompt}/plan.md`
-5. Say "PLAN READY FOR REVIEW""#,
+5. When the plan is ready, say "PLAN READY FOR REVIEW""#,
             session_id = session_id,
             phase0 = phase0,
+            planning_deferral_protocol = Self::planning_deferral_protocol(),
             planner_count = planner_count,
             workers_per = workers_per,
             total_workers = total_workers,
@@ -9045,7 +9059,7 @@ Look for:
 4. Spawn Worker 2 with task → wait for completion
 5. ... repeat for all workers
 6. Verify integration works
-7. Never defer a lane, task, or statement as infeasible without a `LANE_DEFERRED` record (what was tried, the blocking fact as `file:line`, command output, or measurement, and a second opinion from a principal on a different vendor). Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in shared using their seat credential and cite the timestamp as `response_ref`; when workers are idle and deferred tasks remain, re-open and re-examine them before `[DOMAIN_COMPLETE]` ("there is no reason to idle"), and list every deferral in `[DOMAIN_COMPLETE]`
+7. Never defer a lane, task, or statement as infeasible without a `LANE_DEFERRED` record (what was tried, the blocking fact as `file:line`, command output, or measurement, and a second opinion from a principal on a different vendor). Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in shared using their seat credential and cite the timestamp as `response_ref`. Use the same complete target identifier throughout. If the reviewer or either effective model vendor is unavailable, keep the requirement blocked and escalate to the Queen. When workers are idle and deferred tasks remain, re-open and re-examine them before `[DOMAIN_COMPLETE]` ("there is no reason to idle"), and list every deferral in `[DOMAIN_COMPLETE]`
 8. Report `[DOMAIN_COMPLETE]` to Queen
 
 ## Your Current Task
@@ -22749,7 +22763,9 @@ This roster is available implementation capacity, not a required task count. Des
 3. Partition by coherent workstream and file ownership, not by agent count. Identify shared files, migrations, schemas, generated artifacts, lockfiles, and git operations that must be serialized.
 4. Define dependency order as task-line `deps:` declarations, plus integration gates, validation commands, observable evidence, risks, and explicit stop/escalation conditions. Prose phases are context only and must never be the sole statement of ordering.
 5. Write exactly one plan to `/repo/.hive-manager/golden-session/plan.md` and stop. Do not implement, edit production files, create branches, commit, push, or launch managed principals.
-6. Never defer or drop a lane, task, or statement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor, and list every deferral in the plan. Ask that principal to post `LANE_DEFERRAL_REVIEW | target=<lane-or-task> | verdict=infeasible` in the shared conversation using their seat credential. Cite the exact managed ID and vendor in `second_opinion` and the reply timestamp in `response_ref`.
+6. Never defer or omit a requirement as infeasible without a `LANE_DEFERRED` record naming what was tried, the blocking fact (`file:line`, command output, or measurement), and a second opinion from a managed principal on a different vendor. List every deferral in the plan and use the same complete target identifier throughout. Ask that reviewer to post `LANE_DEFERRAL_REVIEW | target=<target-id> | verdict=infeasible` in the shared conversation with their seat credential, then cite their exact managed ID and effective model vendor in `second_opinion` and their reply timestamp in `response_ref`.
+
+During initial planning, configured plan slots are future seats. If no current cross-vendor reviewer is available, post `LANE_DEFERRAL_REVIEW_REQUEST | target=<target-id> | tried=<attempt> | blocking_fact=<evidence>` via `POST /api/sessions/<session-id>/conversations/shared/append` with your seat credential and ask the operator to route it to a managed reviewer. If there is no eligible reviewer or either vendor is unknown, keep the requirement in the plan marked blocked, ask the operator for a reviewer or scope decision, and withhold `PLAN READY FOR REVIEW` and completion until resolved.
 
 ## Required Plan Shape
 
@@ -22775,7 +22791,7 @@ This roster is available implementation capacity, not a required task count. Des
 - Risks, unresolved decisions, and stop conditions
 - Recommended principal assignment as a suggestion, not a roster-count invariant
 
-End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation changes."#;
+When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation changes."#;
 
         assert_eq!(prompt, EXPECTED_PLANNER_PROMPT);
         assert!(!prompt.contains("## Tier"));
@@ -22947,10 +22963,10 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         assert!(shared_prompt.contains("Native delegation authorized: no"));
         assert!(shared_prompt.contains("## Tier"));
         assert!(shared_prompt.contains("Current tier: `high`"));
-        assert!(shared_prompt.contains("`low`: model `gpt-6-luna`"));
-        assert!(shared_prompt
-            .contains(r#"`high`: model `gpt-6.2-sol`; flags `-c model_reasoning_effort="xhigh"`"#));
-        assert!(shared_prompt.contains("you may spawn `low`, `medium`, or `high` work"));
+        let tier = extract_markdown_section(&shared_prompt, "## Tier");
+        assert!(!tier.contains("Provider-native child routing"));
+        assert!(!tier.contains("Dispatch range:"));
+        assert!(!tier.contains("`spawn_agent`"));
         assert!(shared_prompt
             .contains("Runtime CWD: /repo/.hive-manager/worktrees/session-modern/primary"));
         assert!(shared_prompt.contains("leave the reviewed changes uncommitted for the Queen"));
@@ -23046,7 +23062,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
     #[test]
     fn low_worker_prompt_forbids_dispatch_above_its_tier() {
         let policy = tiered_meta_harness_policy();
-        let principal = codex_principal();
+        let principal = AgentConfig { cli: "claude".into(), ..AgentConfig::default() };
         let resolved = crate::orchestrator::org_graph::definitions::resolve_role_definition(
             Path::new("/repo"),
             None,
@@ -27484,6 +27500,47 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
         }
         assert!(sub_planner.contains("there is no reason to idle"));
         assert!(sub_planner.contains("list every deferral in `[DOMAIN_COMPLETE]`"));
+    }
+
+    #[test]
+    fn initial_planners_escalate_unavailable_review_before_plan_ready() {
+        let prompts = SessionController::planner_task_line_prompts_for_test();
+        for (kind, prompt) in ["fusion", "debate", "hive", "swarm"].into_iter().zip(&prompts[..4]) {
+            for required in [
+                "LANE_DEFERRAL_REVIEW_REQUEST | target=<target-id>",
+                "ask the operator to route it to a managed reviewer",
+                "keep the requirement in the plan marked blocked",
+                "withhold `PLAN READY FOR REVIEW` and completion",
+            ] {
+                assert!(prompt.contains(required), "{kind} missing {required}");
+            }
+        }
+    }
+
+    #[test]
+    fn tier_guidance_respects_effective_native_delegation_authorization() {
+        let project = Path::new("/repo");
+        let resolved = crate::orchestrator::org_graph::definitions::resolve_role_definition(project, None, "backend");
+        let mut policy = tiered_meta_harness_policy();
+        policy.principal_delegation.mode = crate::domain::NativeDelegationMode::Auto;
+        for (cli, guarded, authorized) in [
+            ("codex", true, false),
+            ("claude", false, false),
+            ("claude", true, true),
+            ("cursor", true, false),
+        ] {
+            let config = AgentConfig { cli: cli.into(), ..AgentConfig::default() };
+            let prompt = SessionController::build_worker_prompt_artifact_with_tier(
+                1, &config, &resolved, &SpawnContext::default(), false, &[], Some(TaskTier::High),
+                "s-tier-queen", "s-tier", project, project, &policy,
+                crate::session::slop_gate::SlopGateMode::Report, None, guarded,
+            ).prompt;
+            let tier = extract_markdown_section(&prompt, "## Tier");
+            assert!(tier.contains("Current tier: `high`"), "{cli}/{guarded}: {tier}");
+            assert_eq!(tier.contains("Provider-native child routing"), authorized, "{cli}/{guarded}: {tier}");
+            assert_eq!(tier.contains("Dispatch range:"), authorized, "{cli}/{guarded}: {tier}");
+            assert!(!tier.contains("`spawn_agent`"), "{cli}/{guarded}: {tier}");
+        }
     }
 
     #[test]

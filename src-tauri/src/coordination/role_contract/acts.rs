@@ -613,7 +613,7 @@ mod tests {
     fn unproven_deferrals_require_lane_deferred_evidence_and_cross_vendor_second_opinion() {
         let actor = DeferralActor {
             id: Some("queen"),
-            vendor: Some(Vendor::Claude),
+            vendor: Some(crate::coordination::role_contract::OpinionVendor::Known(Vendor::Claude)),
             ..DeferralActor::default()
         };
         let root = repo_root();

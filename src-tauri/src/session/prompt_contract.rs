@@ -134,7 +134,7 @@ pub(crate) fn render_capability_card(
         workspace = workspace,
     );
 
-    match render_tier_section(config, role, tier_policy, actor_tier) {
+    match render_tier_section(config, role, tier_policy, actor_tier, delegation_authorized) {
         Some(tier_section) => format!("{capability_card}\n\n{tier_section}"),
         None => capability_card,
     }
@@ -145,25 +145,11 @@ fn render_tier_section(
     role: ContractRole,
     tier_policy: &TierPolicy,
     actor_tier: Option<TaskTier>,
+    delegation_authorized: bool,
 ) -> Option<String> {
     if !tier_policy.enabled {
         return None;
     }
-
-    let provider = config.cli.as_str();
-    let Some((_, launcher)) = TIER_LANGUAGE
-        .iter()
-        .find(|((candidate, tier), _)| *candidate == provider && *tier == TaskTier::Low)
-    else {
-        return Some(format!(
-            "## Tier\n\nTier routing unavailable for harness `{provider}`."
-        ));
-    };
-    let Some(ladder) = tier_policy.ladder.get(provider) else {
-        return Some(format!(
-            "## Tier\n\nTier routing unavailable for harness `{provider}` because this session has no resolved ladder snapshot."
-        ));
-    };
 
     let (effective_tier, tier_source) = match role {
         ContractRole::MasterPlanner | ContractRole::Queen => (
@@ -180,6 +166,27 @@ fn render_tier_section(
                 "default because no resolved graph dispatch tier was available".to_string(),
             ),
         },
+    };
+    let current_tier = format!(
+        "- Current tier: `{}` ({tier_source}).", tier_label(effective_tier)
+    );
+    if !delegation_authorized {
+        return Some(format!("## Tier\n\n{current_tier}"));
+    }
+
+    let provider = config.cli.as_str();
+    let Some((_, launcher)) = TIER_LANGUAGE
+        .iter()
+        .find(|((candidate, tier), _)| *candidate == provider && *tier == TaskTier::Low)
+    else {
+        return Some(format!(
+            "## Tier\n\nTier routing unavailable for harness `{provider}`."
+        ));
+    };
+    let Some(ladder) = tier_policy.ladder.get(provider) else {
+        return Some(format!(
+            "## Tier\n\nTier routing unavailable for harness `{provider}` because this session has no resolved ladder snapshot."
+        ));
     };
 
     let mut ladder_lines = Vec::with_capacity(TIER_ORDER.len());
@@ -203,10 +210,9 @@ fn render_tier_section(
 
     Some(format!(
         "## Tier\n\n\
-- Current tier: `{effective_tier}` ({tier_source}).\n\
+{current_tier}\n\
 - Provider-native child routing via {launcher}:\n{ladder}\n\
 - Dispatch range: {dispatch_range}",
-        effective_tier = tier_label(effective_tier),
         ladder = ladder_lines.join("\n"),
         dispatch_range = dispatch_range(effective_tier),
     ))
@@ -432,6 +438,7 @@ mod tests {
             ContractRole::Principal,
             &enabled_tier_policy("codex"),
             Some(TaskTier::High),
+            true,
         )
         .expect("enabled tier section");
 
@@ -456,6 +463,7 @@ mod tests {
             ContractRole::Principal,
             &enabled_tier_policy("claude"),
             Some(TaskTier::Low),
+            true,
         )
         .expect("enabled tier section");
 
@@ -470,6 +478,7 @@ mod tests {
             ContractRole::Principal,
             &enabled_tier_policy("claude"),
             Some(TaskTier::High),
+            true,
         )
         .expect("enabled tier section");
         assert!(high_section
@@ -484,6 +493,7 @@ mod tests {
             ContractRole::Queen,
             &enabled_tier_policy("codex"),
             Some(TaskTier::Low),
+            true,
         )
         .expect("enabled tier section");
 
@@ -503,6 +513,7 @@ mod tests {
             ContractRole::Principal,
             &enabled_tier_policy("codex"),
             Some(TaskTier::High),
+            true,
         )
         .expect("enabled tier section");
 
@@ -519,6 +530,7 @@ mod tests {
             ContractRole::Principal,
             &enabled_tier_policy("codex"),
             None,
+            true,
         )
         .expect("enabled tier section");
 

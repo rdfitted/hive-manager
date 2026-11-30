@@ -20,7 +20,7 @@ mod eval;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
@@ -33,16 +33,17 @@ use crate::orchestrator::org_graph::AuthorityScope;
 use crate::pty::AgentRole;
 use crate::review::action_monitor::Vendor;
 use crate::session::{AgentInfo, Session};
-use crate::storage::StoredConversationEntry;
+use deferral::{DeferralActor, DeferralEvidence, DeferralRoster};
+use review_vendor::OpinionVendor;
 
-use deferral::{DeferralActor, DeferralRoster};
+mod review_vendor;
 
 pub const SURFACE: &str = "hive.role-contract.message";
 pub const MODE_ENV: &str = "HIVE_ROLE_CONTRACT_CHECK";
 pub const LEDGER_FILE: &str = "role-contracts.jsonl";
 /// Bumped whenever detector patterns or contract semantics change, so ledger
 /// rows from different rule sets are never pooled.
-pub const RULESET_VERSION: &str = "role-contract-rules/v6";
+pub const RULESET_VERSION: &str = "role-contract-rules/v7";
 
 #[cfg(test)]
 pub(crate) static ROLE_CONTRACT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -376,13 +377,15 @@ pub struct Admission<'a> {
 /// Report-only admission: check, log a violation to the judgment ledger, and
 /// always admit. Returns the check result for callers and tests.
 pub fn observe(ledger_path: &Path, admission: Admission<'_>) -> Option<CheckResult> {
-    observe_with_responses(ledger_path, admission, &[])
+    let vendor = admission.agent_vendor.map(OpinionVendor::Known);
+    observe_with_evidence(ledger_path, admission, vendor, DeferralEvidence::Unavailable)
 }
 
-fn observe_with_responses(
+fn observe_with_evidence(
     ledger_path: &Path,
     admission: Admission<'_>,
-    responses: &[StoredConversationEntry],
+    vendor: Option<OpinionVendor>,
+    evidence: DeferralEvidence<'_>,
 ) -> Option<CheckResult> {
     if mode() == Mode::Off {
         return None;
@@ -394,9 +397,9 @@ fn observe_with_responses(
         admission.evidence_roots,
         DeferralActor {
             id: Some(admission.agent_id),
-            vendor: admission.agent_vendor,
+            vendor,
             roster: admission.agents.map(|agents| DeferralRoster {
-                session_id: admission.session_id, agents, responses,
+                session_id: admission.session_id, agents, evidence,
             }),
         },
     )?;
@@ -455,6 +458,27 @@ fn observe_with_responses(
     Some(result)
 }
 
+/// Await the report-only observation before appending, with its filesystem work
+/// on the blocking pool so conversation admission doesn't occupy an async worker.
+pub(crate) async fn observe_conversation(
+    state: &Arc<crate::http::state::AppState>,
+    session_id: &str,
+    agent_id: &str,
+    text: &str,
+) {
+    if mode() == Mode::Off {
+        return;
+    }
+    let (state, session_id, agent_id, text) =
+        (state.clone(), session_id.to_owned(), agent_id.to_owned(), text.to_owned());
+    let observed = tokio::task::spawn_blocking(move || {
+        observe_from_state(&state, &session_id, &agent_id, Channel::Conversation, &text, false);
+    }).await;
+    if let Err(error) = observed {
+        tracing::warn!(%error, "Conversation role-contract observation failed");
+    }
+}
+
 /// HTTP seam helper: resolve the sender's role from the live roster and run
 /// [`observe`]. Unknown agents and operator-owned shells are skipped.
 pub(crate) fn observe_from_state(
@@ -472,17 +496,7 @@ pub(crate) fn observe_from_state(
     let (agent, role_id) = session_agent_contract(&session, agent_id)?;
     let ledger_path = ledger_path(state.storage.base_dir());
     let evidence_roots = session_evidence_roots(&session);
-    let responses = if matches!(role_id.as_str(), "queen" | "planner" | "master-planner")
-        && text.to_ascii_lowercase().contains("lane_deferred")
-    {
-        state.storage.authenticated_shared_conversation(session_id).unwrap_or_else(|error| {
-            tracing::warn!(session_id, %error, "Could not read authenticated deferral evidence");
-            Vec::new()
-        })
-    } else {
-        Vec::new()
-    };
-    observe_with_responses(
+    observe_with_evidence(
         &ledger_path,
         Admission {
             session_id,
@@ -495,7 +509,8 @@ pub(crate) fn observe_from_state(
             transport_declares_done,
             evidence_roots: &evidence_roots,
         },
-        &responses,
+        OpinionVendor::resolve(&agent.config),
+        DeferralEvidence::Store(&state.storage),
     )
 }
 

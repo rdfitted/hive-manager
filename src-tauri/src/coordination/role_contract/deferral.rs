@@ -7,14 +7,14 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 
 use crate::http::handlers::canonical_agent_id;
-use crate::review::action_monitor::Vendor;
 use crate::session::AgentInfo;
-use crate::storage::StoredConversationEntry;
+use crate::storage::{SessionStorage, StoredConversationEntry};
 
 use super::acts::{
     negation, pattern, prose_sentence_end, resolves_citation_or_commit, sentences_by, snippet, Act,
     ActHit,
 };
+use super::review_vendor::OpinionVendor;
 
 struct DeferralDetectors {
     header: Regex,
@@ -27,6 +27,7 @@ struct DeferralDetectors {
     targetless_deferral: Regex,
     target_ref: Regex,
     target_list_item: Regex,
+    record_target: Regex,
     tentative: Regex,
     tried: Regex,
     blocking_output: Regex,
@@ -44,7 +45,7 @@ fn deferral_detectors() -> &'static DeferralDetectors {
         let action = r"(?P<decision>\b(?:defer(?:red|ring)?|punt(?:ed|ing)?|drop(?:ped|ping)?|skip(?:ped|ping)?|shelv(?:e|ed|ing)|omit(?:ted|ting)?)\b)";
         let feasibility = r"\b(?:infeasible|unfeasible|impossible|unimplementable|out of reach|(?:cannot|can't) be (?:implemented|covered|done)|not (?:feasible|possible|coverable|doable|achievable))\b";
         let work = r"\b(?:lanes?|tasks?|subtasks?|statements?|criteria|criterion|workstreams?|t\d+(?:[-_]\w+)?)\b";
-        let principal = r"(?:[a-z0-9-]+-(?:qa-worker|worker|planner|scout)-\d+)";
+        let principal = r"[a-z0-9]+(?:-[a-z0-9]+){2,}";
         DeferralDetectors {
             header: pattern(r"(?m)^[ \t]*(?:\[[^\]\n]+\][ \t]*)?(?:queen:[ \t]*)?lane_deferred\b[ \t]*[:|]?|\blane_deferred[ \t]*[:|]"),
             policy_modal: pattern(r"\b(?:may (?:only )?be deferred|can only be deferred|only with (?:a|an)|must never defer|never defer|do not defer|don't defer)\b"),
@@ -60,11 +61,12 @@ fn deferral_detectors() -> &'static DeferralDetectors {
             targetless_deferral: pattern(&format!(r"^\s+as\s+{feasibility}")),
             target_ref: pattern(r"\b(?:(?P<kind>lanes?|tasks?|subtasks?|statements?|criteria|criterion|workstreams?)\s*[:=#-]?\s*(?P<id>[a-z0-9][\w-]*)|(?P<tid>t\d+(?:[-_]\w+)?))\b"),
             target_list_item: pattern(r"^(?:\s*,\s*|\s+and\s+)(?:and\s+)?(?P<id>[a-z]|\d+|t\d+(?:[-_]\w+)?)\b"),
+            record_target: pattern(r"^(?:(?P<kind>lanes?|tasks?|subtasks?|statements?|criteria|criterion|workstreams?)[ :#_-]+)?(?P<id>[a-z0-9]+(?:[ _-]+[a-z0-9]+)*)$"),
             tentative: pattern(r"\b(?:might|may|could|should|consider(?:ed|ing)?)\b[^,;:—.!?]{0,30}$"),
             tried: pattern(r"\b(?:tried|attempted|probed|tested|ran|measured|checked|inspected)\b"),
             blocking_output: pattern(r"\b(?:exit\s+(?:code\s+|status\s+)?\d+|p95\s*[=<>:]?\s*\d+|\d+\s*ms\b|(?:stdout|stderr|command\s+output|measurement)\s*:\s*\S)"),
             opinion_cue: pattern(r"\bsecond[_ -]opinion\b"),
-            opinion_attribution: pattern(&format!(r"\b(?P<principal>{principal})\s*\(\s*(?P<vendor>[a-z_-]+)(?:/[a-z0-9._-]+)?\s*(?:,[^()\r\n]+)?\)")),
+            opinion_attribution: pattern(&format!(r"^\s*(?:from\s+)?[:=]?\s*(?P<principal>{principal})\s*\(\s*(?P<vendor>[a-z_-]+)(?:/[a-z0-9._-]+)?\s*(?:,[^()\r\n]+)?\)")),
             placeholder: pattern(r"^\s*(?:<[^>]+>|pending|todo|tbd|none|n/a|unknown|unverified|awaiting|missing|later|self|[-?]+)?\s*\.?\s*$"),
             pending_opinion: pattern(r"\b(?:pending|awaiting|requested|needed|unverified|no (?:reply|response)|(?:hasn't|has not) responded)\b"),
             response_ref: pattern(r"\bresponse_ref\s*=\s*([^\s,;|]+)"),
@@ -153,21 +155,23 @@ fn record_target(value: &str) -> Option<String> {
     if deferral_detectors().placeholder.is_match(value) {
         return None;
     }
-    let targets = extract_targets(value);
-    match targets.as_slice() {
-        [target] => Some(target.clone()),
-        [] if value.len() == 1 && value.as_bytes()[0].is_ascii_alphabetic() => {
-            canonical_target("lane", value)
-        }
-        [] => Some(value.to_ascii_lowercase()),
-        _ => None,
+    let parts = deferral_detectors().record_target.captures(value)?;
+    let id = &parts["id"];
+    if id.split_whitespace().any(|word| word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("or")) {
+        return None;
+    }
+    let id = id.split_whitespace().collect::<Vec<_>>().join("-");
+    match parts.name("kind") {
+        Some(kind) => canonical_target(kind.as_str(), &id),
+        None if id.len() == 1 && id.as_bytes()[0].is_ascii_alphabetic() => canonical_target("lane", &id),
+        None => Some(id.to_ascii_lowercase()),
     }
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct DeferralActor<'a> {
     pub id: Option<&'a str>,
-    pub vendor: Option<Vendor>,
+    pub vendor: Option<OpinionVendor>,
     pub roster: Option<DeferralRoster<'a>>,
 }
 
@@ -175,32 +179,56 @@ pub(super) struct DeferralActor<'a> {
 pub(super) struct DeferralRoster<'a> {
     pub session_id: &'a str,
     pub agents: &'a [AgentInfo],
-    pub responses: &'a [StoredConversationEntry],
+    pub evidence: DeferralEvidence<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DeferralEvidence<'a> {
+    Store(&'a SessionStorage),
+    #[cfg(test)]
+    Fixture(&'a [StoredConversationEntry]),
+    Unavailable,
 }
 
 impl DeferralRoster<'_> {
     fn authenticated_opinion(
         self,
         principal: &str,
-        declared: Vendor,
+        declared: OpinionVendor,
         target: &str,
         reference: DateTime<Utc>,
-    ) -> Option<Vendor> {
+    ) -> Option<OpinionVendor> {
         // Plan slots (P<n>) are independent of assigned runtime worker numbers.
         let reviewer = self.agents.iter().find(|agent| agent.id == principal)?;
-        let actual = Vendor::parse(&reviewer.config.cli)?;
+        if matches!(reviewer.role, crate::pty::AgentRole::ScratchShell) {
+            return None;
+        }
+        let actual = OpinionVendor::resolve(&reviewer.config).or_else(|| {
+            tracing::debug!(reviewer = principal, "Deferral evidence unavailable: unknown reviewer model vendor");
+            None
+        })?;
         if actual != declared {
             return None;
         }
-        self.responses
-            .iter()
-            .any(|entry| {
-                entry.authenticated_actor.as_deref() == Some(principal)
-                    && canonical_agent_id(self.session_id, &entry.message.from) == principal
-                    && entry.message.timestamp == reference
-                    && review_confirms_target(&entry.message.content, target)
-            })
-            .then_some(actual)
+        let confirms = |entry: &StoredConversationEntry| {
+            entry.authenticated_actor.as_deref() == Some(principal)
+                && canonical_agent_id(self.session_id, &entry.message.from) == principal
+                && entry.message.timestamp == reference
+                && review_confirms_target(&entry.message.content, target)
+        };
+        let verified = match self.evidence {
+            DeferralEvidence::Store(storage) => storage
+                .authenticated_shared_review(self.session_id, principal, reference)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(session_id = self.session_id, %error, "Could not read indexed deferral review");
+                    None
+                })
+                .as_ref().is_some_and(confirms),
+            #[cfg(test)]
+            DeferralEvidence::Fixture(entries) => entries.iter().any(confirms),
+            DeferralEvidence::Unavailable => false,
+        };
+        verified.then_some(actual)
     }
 }
 
@@ -241,7 +269,7 @@ fn has_attributed_second_opinion(
         return false;
     };
     let principal = &attribution["principal"];
-    let Some(declared) = Vendor::parse(&attribution["vendor"]) else {
+    let Some(declared) = OpinionVendor::parse(&attribution["vendor"]) else {
         return false;
     };
     let inline_ref = || {
@@ -261,12 +289,15 @@ fn has_attributed_second_opinion(
     if actor.id.is_some_and(|id| id == principal) {
         return false;
     }
+    let Some(sender) = actor.vendor else {
+        tracing::debug!(sender = ?actor.id, "Deferral evidence unavailable: unknown sender model vendor");
+        return false;
+    };
     let reviewer_vendor = match actor.roster {
         Some(roster) => roster.authenticated_opinion(principal, declared, target, reference),
         None => Some(declared), // Offline corpus has no conversation store.
     };
-    matches!((actor.vendor, reviewer_vendor),
-        (Some(sender), Some(reviewer)) if sender != reviewer)
+    reviewer_vendor.is_some_and(|reviewer| sender != reviewer)
 }
 
 struct DeferralRecord<'a> {
@@ -548,11 +579,11 @@ mod tests {
     ) -> DeferralActor<'a> {
         DeferralActor {
             id: Some("s-roster-worker-1"),
-            vendor: Some(Vendor::Claude),
+            vendor: OpinionVendor::parse("claude"),
             roster: Some(DeferralRoster {
                 session_id: "s-roster",
                 agents,
-                responses,
+                evidence: DeferralEvidence::Fixture(responses),
             }),
         }
     }
@@ -616,6 +647,78 @@ mod tests {
                 accepted,
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn authenticated_fusion_and_other_managed_seats_can_review_deferrals() {
+        let mut fusion = worker(2, "codex");
+        fusion.id = "s-roster-fusion-2".into();
+        fusion.role = crate::pty::AgentRole::Fusion { variant: "variant-B".into() };
+        let mut judge = worker(3, "codex");
+        judge.id = "s-roster-judge".into();
+        judge.role = crate::pty::AgentRole::Judge { session_id: "s-roster".into() };
+        let responses = [verified_reply(&fusion.id, "T8"), verified_reply(&judge.id, "T8")];
+        let agents = [worker(1, "claude"), fusion, judge];
+        let actor = report_actor(&agents, &responses);
+        for id in ["s-roster-fusion-2", "s-roster-judge"] {
+            assert!(detect_unproven_deferral(
+                &fixture_deferral("T8", &format!("{id} (codex)"), true), &[], actor,
+            ).is_none(), "{id} is an authenticated runtime seat");
+        }
+    }
+
+    #[test]
+    fn full_target_names_distinguish_lanes_with_the_same_first_word() {
+        let agents = [worker(1, "claude"), worker(2, "codex")];
+        let responses = [verified_reply("s-roster-worker-2", "lane billing rules")];
+        let actor = report_actor(&agents, &responses);
+        let opinion = "s-roster-worker-2 (codex)";
+        for (target, proven) in [
+            ("lane billing webhook", false),
+            ("lane-billing-rules", true),
+            ("lane-billing_rules", false),
+            ("lane billing rules and T8", false),
+        ] {
+            let message = fixture_deferral(target, opinion, true);
+            assert_eq!(detect_unproven_deferral(&message, &[], actor).is_none(), proven, "{target}");
+        }
+        assert_eq!(record_target("lane-auth-and-billing").as_deref(), Some("lane:auth-and-billing"));
+    }
+
+    #[test]
+    fn cursor_deferral_uses_model_provider_on_both_sides() {
+        let mut cursor = worker(1, "cursor");
+        cursor.config.model = Some("gemini-4-argon-high".into());
+        let mut cursor_reviewer = worker(4, "cursor");
+        cursor_reviewer.config.model = Some("claude-opus-4-6".into());
+        let agents = [cursor, worker(2, "codex"), worker(3, "antigravity"), cursor_reviewer];
+        let responses = (2..=4).map(|index| verified_reply(&agents[index - 1].id, "T8"))
+            .collect::<Vec<_>>();
+        let actor = DeferralActor {
+            vendor: OpinionVendor::resolve(&agents[0].config),
+            ..report_actor(&agents, &responses)
+        };
+        for (opinion, proven) in [
+            ("s-roster-worker-2 (codex)", true),
+            ("s-roster-worker-3 (agy)", false),
+            ("s-roster-worker-4 (anthropic)", true),
+            ("s-roster-worker-4 (cursor)", false),
+        ] {
+            let message = fixture_deferral("T8", opinion, true);
+            assert_eq!(detect_unproven_deferral(&message, &[], actor).is_none(), proven, "{opinion}");
+        }
+        for (model, vendor) in [
+            (None, OpinionVendor::parse("cursor")),
+            (Some("composer-2-fast"), OpinionVendor::parse("cursor")),
+            (Some("gpt-6-sol"), OpinionVendor::parse("codex")),
+            (Some("auto"), None),
+            (Some("unrecognized"), None),
+        ] {
+            let config = crate::pty::AgentConfig {
+                cli: "cursor".into(), model: model.map(str::to_owned), ..Default::default()
+            };
+            assert_eq!(OpinionVendor::resolve(&config), vendor);
         }
     }
 }
