@@ -13,6 +13,7 @@ use super::output_ring::{clamp_replay_capacity, OutputSnapshot, DEFAULT_REPLAY_C
 use super::session::{AgentRole, AgentStatus, PtyError, PtySession, read_from_reader};
 use crate::adapters::{pty_submit_policy, PtySubmitResult};
 use crate::cli::agent_store;
+use crate::coordination::role_contract::ReviewAuthor;
 use crate::session::tripwire::{self, managed_session_id, ManagedSeatLaunch};
 use crate::tauri_shim::{AppHandle, Emitter};
 use std::path::{Path, PathBuf};
@@ -356,6 +357,7 @@ struct HeartbeatCredential {
     session_id: String,
     digest: [u8; 32],
     queen: bool,
+    review_author: Option<ReviewAuthor>,
 }
 
 /// Digest-only snapshot: long scans need neither the manager nor credential locks.
@@ -749,7 +751,9 @@ impl PtyManager {
                     return Err("Codex startup cancelled".into());
                 }
                 // Keep binding ordered with kill: no late bind may recreate a token.
-                self.bind_heartbeat_token(&id, &session_id, false, &token);
+                let author = self.instance_id(&id)
+                    .and_then(|instance| ReviewAuthor::from_launch(instance, command, args));
+                self.bind_heartbeat_token(&id, &session_id, false, &token, author);
             }
             self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
             if let Some(prompt) = transport.initial_prompt() {
@@ -826,7 +830,9 @@ impl PtyManager {
                     return Err("Claude startup cancelled".into());
                 }
                 // Keep binding ordered with kill: no late bind may recreate a token.
-                self.bind_heartbeat_token(&id, &session_id, false, &token);
+                let author = self.instance_id(&id)
+                    .and_then(|instance| ReviewAuthor::from_launch(instance, command, args));
+                self.bind_heartbeat_token(&id, &session_id, false, &token, author);
             }
             self.ensure_input_unfrozen(&id).map_err(|error| error.to_string())?;
             if let Some(prompt) = transport.initial_prompt() {
@@ -888,16 +894,21 @@ impl PtyManager {
         format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
     }
 
-    fn bind_heartbeat_token(&self, id: &str, session_id: &str, queen: bool, token: &str) {
+    fn bind_heartbeat_token(&self, id: &str, session_id: &str, queen: bool, token: &str, review_author: Option<ReviewAuthor>) {
         self.heartbeat_credentials.write().insert(id.to_string(), HeartbeatCredential {
             session_id: session_id.to_string(),
             digest: Sha256::digest(token.as_bytes()).into(),
             queen,
+            review_author,
         });
     }
 
     /// Resolve caller authority from a spawn credential, never a request body claim.
     pub(crate) fn authenticate_heartbeat(&self, session_id: &str, token: &str) -> Option<(String, bool)> {
+        self.authenticate_conversation_sender(session_id, token).map(|(id, queen, _)| (id, queen))
+    }
+
+    pub(crate) fn authenticate_conversation_sender(&self, session_id: &str, token: &str) -> Option<(String, bool, Option<ReviewAuthor>)> {
         if token.len() != 64 {
             return None;
         }
@@ -906,7 +917,7 @@ impl PtyManager {
             let difference = credential.digest.iter().zip(digest.iter())
                 .fold(0u8, |difference, (left, right)| difference | (left ^ right));
             (credential.session_id == session_id && difference == 0)
-                .then(|| (id.clone(), credential.queen))
+                .then(|| (id.clone(), credential.queen, credential.review_author))
         })
     }
 
@@ -925,7 +936,7 @@ impl PtyManager {
     #[cfg(test)]
     pub(crate) fn mint_heartbeat_token_for_test(&self, id: &str, session_id: &str, queen: bool) -> String {
         let token = Self::new_heartbeat_token();
-        self.bind_heartbeat_token(id, session_id, queen, &token);
+        self.bind_heartbeat_token(id, session_id, queen, &token, None);
         token
     }
 
@@ -1171,7 +1182,8 @@ impl PtyManager {
 
         // Install only after spawn succeeds. A duplicate live spawn must not rotate its token.
         if let Some((session_id, queen, token)) = credential {
-            self.bind_heartbeat_token(&id, &session_id, queen, &token);
+            let author = ReviewAuthor::from_launch(instance.id, command, &effective_args);
+            self.bind_heartbeat_token(&id, &session_id, queen, &token, author);
         }
 
         // Insert session BEFORE spawning reader thread (fixes race condition)
@@ -2942,6 +2954,26 @@ mod transport_tests {
         assert_eq!(manager.replay_capacity(), super::super::output_ring::MIN_REPLAY_CAPACITY);
         manager.set_replay_capacity(usize::MAX);
         assert_eq!(manager.replay_capacity(), super::super::output_ring::MAX_REPLAY_CAPACITY);
+    }
+
+    #[test]
+    fn conversation_review_author_is_bound_to_the_spawn_token() {
+        let manager = PtyManager::new();
+        let old_token = PtyManager::new_heartbeat_token();
+        let old = ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "codex", &[]).unwrap();
+        manager.bind_heartbeat_token("fixture-worker", "fixture", false, &old_token, Some(old));
+        let (_, _, captured) = manager.authenticate_conversation_sender("fixture", &old_token).unwrap();
+        let new_token = PtyManager::new_heartbeat_token();
+        let new = ReviewAuthor::from_launch(uuid::Uuid::new_v4(), "wsl.exe", &[
+            "--model".into(), "gemini-4-argon-high".into(),
+        ]).unwrap();
+        manager.bind_heartbeat_token("fixture-worker", "fixture", false, &new_token, Some(new));
+        assert!(manager.authenticate_conversation_sender("fixture", &old_token).is_none());
+        assert_eq!(captured, Some(old));
+        let (_, _, replacement) = manager.authenticate_conversation_sender("fixture", &new_token).unwrap();
+        assert_eq!(replacement, Some(new));
+        assert_ne!(new.vendor, old.vendor);
+        assert_ne!(new.incarnation, old.incarnation);
     }
 
     #[test]

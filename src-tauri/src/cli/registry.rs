@@ -272,7 +272,8 @@ impl CliRegistry {
     pub fn infer_capabilities(cli: &str) -> CapabilityCard {
         CapabilityCard {
             native_delegation: match cli {
-                "claude" | "codex" => CapabilitySupport::Supported,
+                // agy: invoke_subagent native children observed by the #484 hook probe.
+                "claude" | "codex" | "antigravity" | "agy" => CapabilitySupport::Supported,
                 _ => CapabilitySupport::Unknown,
             },
         }
