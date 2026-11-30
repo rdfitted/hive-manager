@@ -1458,24 +1458,83 @@ pub async fn mark_plan_ready(
     Ok(Json(output))
 }
 
-/// POST /api/sessions/{id}/complete - Mark a session as completed
+/// POST /api/sessions/{id}/complete - Mark a session as completed.
 pub async fn complete_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
     validate_session_id(&id)?;
     crate::http::handlers::tripwire::guard_external_stop(&state, &id)
         .map_err(|error| ApiError::new(StatusCode::CONFLICT, error))?;
 
-    state
-        .session_controller
-        .read()
-        .mark_session_completed(&id)
-        .map_err(map_completion_error)?;
+    {
+        let controller = state.session_controller.read();
+        if !controller.get_session(&id).is_some_and(|session| {
+            matches!(session.session_type, crate::session::SessionType::Hive { .. })
+        }) {
+            controller.mark_session_completed(&id).map_err(map_completion_error)?;
+            return Ok(Json(serde_json::json!({
+                "message": format!("Session {} marked completed", id),
+                "completion_pending": false,
+            })).into_response());
+        }
+        controller.can_complete_session(&id).map_err(map_completion_error)?;
+    }
 
-    Ok(Json(serde_json::json!({
-        "message": format!("Session {} marked completed", id)
-    })))
+    // The caller may be running inside a seat we need to stop. Start teardown
+    // only once the finite response is being written, with time to flush it.
+    let reply = serde_json::json!({
+        "message": format!("Session {} completion accepted", id),
+        "completion_pending": true,
+    }).to_string();
+    let stream = futures::stream::once(async move {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let log_state = Arc::clone(&state);
+            let log_id = id.clone();
+            let result = tokio::task::spawn_blocking(move || finish_hive_completion(&state, &id)).await;
+            if let Err(error) = result {
+                report_hive_completion_failure(&log_state, &log_id, &error.to_string());
+            }
+        });
+        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(reply))
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::from_stream(stream),
+    ).into_response())
+}
+
+fn finish_hive_completion(state: &AppState, id: &str) {
+    let result = crate::http::handlers::tripwire::guard_external_stop(state, id).and_then(|()| {
+        state.session_controller.read().mark_session_completed(id).map_err(|error| map_completion_error(error).message)
+    });
+    if let Err(error) = result {
+        report_hive_completion_failure(state, id, &error);
+    }
+}
+
+fn report_hive_completion_failure(state: &AppState, id: &str, error: &str) {
+    use crate::tauri_shim::Emitter;
+    let message = format!("Completion could not finish. Retry after resolving the error. {error}");
+    tracing::warn!(session_id = %id, %error, "Deferred Hive completion failed");
+    let note = crate::coordination::CoordinationMessage::new(
+        "SESSION-COMPLETION",
+        "OPERATOR",
+        &message,
+        crate::coordination::MessageType::Error,
+    );
+    if let Err(error) = state.storage.append_coordination_log(id, &note) {
+        tracing::warn!(session_id = %id, %error, "Could not save the completion failure note");
+    }
+    if let Some(handle) = &state.app_handle {
+        let _ = handle.emit("session-completion-failed", serde_json::json!({
+            "session_id": id,
+            "message": message,
+        }));
+    }
 }
 
 /// Response body for the run-journal endpoint.

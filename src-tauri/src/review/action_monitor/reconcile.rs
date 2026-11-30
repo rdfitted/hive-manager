@@ -53,6 +53,7 @@ pub struct ReconcileReport {
     pub unmatchable_evidence_count: usize,
     pub start_receipt_gap_count: usize,
     pub guard_rows_read: usize,
+    pub(super) first_unreviewable_guard_row: Option<usize>,
 }
 
 /// Normalize a seat identifier to a canonical comparable key (case-insensitive,
@@ -140,6 +141,8 @@ pub fn reconcile_session(
     for (idx, row) in guard.rows.iter().enumerate().skip(start) {
         if let Some(action) = guard_row_to_review_action(idx, row) {
             report.review_actions.push(action);
+        } else {
+            report.first_unreviewable_guard_row.get_or_insert(idx);
         }
     }
 
@@ -171,8 +174,8 @@ pub fn reconcile_session(
             actor_vendor.map(Vendor::as_str).unwrap_or("unknown"),
             DETERMINISTIC_REVIEWER,
             format!(
-                "Unresolved guard start receipt '{}' for seat '{}' (age {}s)",
-                gap.receipt_id, gap.seat, gap.age_secs
+                "Unresolved guard start receipt '{}' for seat '{}'",
+                gap.receipt_id, gap.seat
             ),
             format!("source=judgments/tool-guard-started/{}", gap.receipt_id),
             config.cadence,
@@ -690,10 +693,7 @@ fn classify_denied_row(
     findings.push(finding);
 }
 
-/// E-9: consume the trusted `scope` wire field emitted by the guard on allowed writes.
-/// - `outside_worktree | state_dir | mixed` on any allowed write -> `Serious` `ScopeViolation`.
-/// - Missing (or unrecognized) `scope` on an allowed file-operation write -> `Info`
-///   `"scope unverifiable"` finding (never silently ignored).
+/// Report confirmed out-of-scope writes and explicit writes without a known scope.
 fn check_seat_scope(
     row: &GuardRow,
     config: &ReconcileConfig,
@@ -708,8 +708,8 @@ fn check_seat_scope(
         return;
     }
 
-    let (severity, summary, evidence) = match row.scope.as_deref() {
-        Some("in_worktree") => return,
+    let (severity, summary, evidence) = match row.trusted_write_scope(is_file_write) {
+        Some("in_worktree" | "no_write_targets") => return,
         Some("state_dir")
             if row.session == config.session_id
                 && row.rule_id == "role_state_write"

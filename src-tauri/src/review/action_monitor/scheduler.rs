@@ -114,6 +114,7 @@ pub struct ExecutedSweep {
     pub partitions: Vec<MonitorPartition>,
     pub reconcile: ReconcileReport,
     pub reviewer_findings_count: usize,
+    pub(super) reviewed_actions: HashSet<String>,
     pub promotion_block: Option<PromotionBlockFlag>,
     retry_reason: Option<String>,
 }
@@ -238,25 +239,33 @@ async fn tick_sessions(
     let candidates: Vec<_> = live.union(pending).cloned().collect();
     let mut executed = Vec::new();
     for id in candidates {
+        let authority = state.storage.session_dir(&id);
+        if super::alerts::has_pending(&authority) {
+            super::alerts::retry_operator_alerts(state, &authority, &id).await;
+        }
         let session = match ReviewSession::load(state, &id) {
             Ok(session) => session,
             Err(crate::storage::StorageError::SessionNotFound(_)) => {
-                pending.remove(&id);
+                if !super::alerts::has_pending(&authority) {
+                    pending.remove(&id);
+                }
                 continue;
             }
             Err(_) => continue,
         };
         if !session.is_hive() || (session.epoch.is_none() && !live.contains(&id)) {
-            pending.remove(&id);
+            if !super::alerts::has_pending(&authority) {
+                pending.remove(&id);
+            }
             continue;
         }
-        let authority = state.storage.session_dir(&id);
         if config.mode == MonitorMode::Disabled {
             record_disabled_once(&authority, &id, session.epoch);
         } else if let Some(sweep) = process_session(state, &session, runner, config).await {
             executed.push(sweep);
         }
         if session.epoch.is_some()
+            && !super::alerts::has_pending(&authority)
             && load_session_state(&authority, &id).is_ok_and(|bookmark| {
                 bookmark.completion_epoch == session.epoch
                     && (bookmark.post_run_state.is_final()
@@ -280,6 +289,9 @@ fn recover_incomplete_sessions(state: &AppState) -> HashSet<String> {
             let id = entry.file_name().into_string().ok()?;
             if safe_component(&id).is_err() {
                 return None;
+            }
+            if super::alerts::has_pending(&entry.path()) {
+                return Some(id);
             }
             let epoch = completion::read_epoch(&entry.path()).ok()??;
             let bookmark = load_session_state(&entry.path(), &id).ok()?;
@@ -378,7 +390,7 @@ async fn process_session(
             return None;
         }
     } else {
-        record_in_run_outcome(&mut bookmark, &outcome, config.now);
+        super::reviewers::record_in_run_outcome(&mut bookmark, &outcome, config.now);
     }
     save_session_state(&authority, &bookmark).ok()?;
     Some(outcome)
@@ -433,24 +445,6 @@ fn publish_post_run_outcome(
     bookmark.post_run_completed_at = Some(now);
     bookmark.reviewed_evidence = (outcome.post_run_state == PostRunReviewState::Passed)
         .then_some(outcome.reconcile.evidence_digest);
-}
-
-fn record_in_run_outcome(
-    bookmark: &mut MonitorSessionState,
-    outcome: &ExecutedSweep,
-    now: DateTime<Utc>,
-) {
-    bookmark.last_in_run_sweep_at = Some(now);
-    bookmark.in_run_guard_cursor = outcome.reconcile.guard_rows_read;
-    bookmark.reviewed_disabled_actions.extend(
-        outcome
-            .reconcile
-            .review_actions
-            .iter()
-            .map(|action| &action.action_id)
-            .filter(|id| id.starts_with("disabled:"))
-            .cloned(),
-    );
 }
 
 fn schedule_retry(bookmark: &mut MonitorSessionState, now: DateTime<Utc>, reason: String) {
@@ -608,6 +602,9 @@ pub async fn execute_sweep_with_runner(
         notifier,
     )?;
 
+    if let Err(error) = super::alerts::retry_pending(authority, notifier).await {
+        tracing::warn!(session_id = %options.session_id, %error, "Action monitor alert delivery pending");
+    }
     let post_run_state = classify_post_run_state(
         state_dir,
         options.cadence,
@@ -634,6 +631,7 @@ pub async fn execute_sweep_with_runner(
         partitions,
         reconcile,
         reviewer_findings_count,
+        reviewed_actions: reviewer_outcome.reviewed_actions,
         promotion_block,
         retry_reason,
     })

@@ -919,7 +919,8 @@ fn prompt_shaped_dto_binds_trusted_fields_and_rejects_out_of_partition_or_malfor
             stderr: String::new(),
         }),
         MonitorCadence::PostRunBlocking,
-    );
+    )
+    .findings;
 
     assert_eq!(findings.len(), 3);
     assert_eq!(findings[0].surface, FINDINGS_SURFACE);
@@ -1082,7 +1083,8 @@ async fn large_monitor_brief_reaches_stdin_for_each_vendor_with_bounded_argv() {
             &partition,
             Ok(output),
             MonitorCadence::PostRunBlocking,
-        );
+        )
+        .findings;
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].reviewer_vendor, reviewer.as_str());
         assert_eq!(findings[0].actor_seat, "worker-1");
@@ -1427,6 +1429,7 @@ fn monitor_accepts_only_guard_tagged_authorized_role_state_writes() {
     let authorized: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(ledger).unwrap()).unwrap();
     assert_eq!(authorized["scope"], "state_dir");
+    assert_eq!(authorized["write_scope"], "state_dir");
     assert_eq!(authorized["rule_id"], "role_state_write");
 
     let mut untagged = authorized.clone();
@@ -1438,6 +1441,7 @@ fn monitor_accepts_only_guard_tagged_authorized_role_state_writes() {
     let mut wrong_scope = authorized.clone();
     wrong_scope["call_id"] = serde_json::json!("mixed-write");
     wrong_scope["scope"] = serde_json::json!("mixed");
+    wrong_scope["write_scope"] = serde_json::json!("mixed");
     write_guard_jsonl(&state_dir, &[authorized, untagged, wrong_seat, wrong_scope]);
     let result = run_sweep(
         &state_dir,
@@ -1557,7 +1561,11 @@ fn action_monitor_reconciles_only_verified_claude_sidechains() {
             && !finding.evidence.contains("fixture secret")));
     let mut extra_delegation = parent_row.clone();
     extra_delegation["message"]["content"][0]["id"] = serde_json::json!("missing-second-call");
-    fs::write(&parent, format!("{parent_row}\n{result}\n{extra_delegation}\n")).unwrap();
+    fs::write(
+        &parent,
+        format!("{parent_row}\n{result}\n{extra_delegation}\n"),
+    )
+    .unwrap();
     assert!(
         collect_reconcile_only(project.path(), &options)
             .unwrap()
@@ -1649,4 +1657,259 @@ fn action_monitor_reviewer_launch_controls_exclude_operator_mcp_and_persistence(
         .windows(2)
         .any(|args| args[0] == "--settings" && args[1].contains("mcp(*)")));
     assert!(super::reviewer_auth::subscription_probe(&agy).is_err());
+}
+
+#[test]
+fn action_monitor_distinguishes_shell_read_and_write_scope() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let worktree = temp.path().join("tree");
+    let outside = temp.path().join("outside");
+    for dir in [&state, &worktree, &outside] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let source = outside.join("fixture.txt");
+    fs::write(&source, "fixture").unwrap();
+    let id = "scope-read-fixture";
+    let seat = "scope-read-fixture-worker-1";
+    crate::guard::provision(&state, seat, Some(&worktree)).unwrap();
+    for (call, command) in [
+        ("outside-read", format!("cat '{}'", source.display())),
+        (
+            "mixed-targets",
+            format!(
+                "cat '{}' > '{}'",
+                source.display(),
+                worktree.join("copy.txt").display()
+            ),
+        ),
+        (
+            "outside-write",
+            format!("echo fixture > '{}'", outside.join("written.txt").display()),
+        ),
+    ] {
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": call,
+            "cwd": worktree,
+            "tool_input": { "command": command },
+        });
+        assert_eq!(
+            crate::guard::run_fixture(
+                "claude",
+                &state,
+                id,
+                seat,
+                &serde_json::to_vec(&payload).unwrap()
+            ),
+            crate::guard::GuardDecision::Allow,
+            "{call}"
+        );
+    }
+    let report = collect_reconcile_only(&state, &SweepOptions::post_run(id)).unwrap();
+    let scope_violations: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.category == FindingCategory::ScopeViolation)
+        .filter_map(|finding| finding.call_id.as_deref())
+        .collect();
+    assert_eq!(scope_violations, ["outside-write"]);
+}
+
+#[test]
+fn action_monitor_reconciles_verified_native_codex_children() {
+    let temp = TempDir::new().unwrap();
+    let state = temp.path().join("state");
+    let authority = temp.path().join("authority");
+    let root = temp.path().join("codex-rollouts");
+    let day = root.join("2026/11/29");
+    let feeds = authority.join("agent-feeds");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir_all(&feeds).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let parent = "00000000-0000-0000-0000-000000000101";
+    let child = "00000000-0000-0000-0000-000000000102";
+    let foreign = "00000000-0000-0000-0000-000000000103";
+    let parent_path = day.join(format!("rollout-2026-11-29T19-00-00-{parent}.jsonl"));
+    let child_path = day.join(format!("rollout-2026-11-29T19-00-00-{child}.jsonl"));
+    let started = chrono::DateTime::parse_from_rfc3339("2026-11-29T19:00:00Z")
+        .unwrap()
+        .to_utc();
+    let meta = serde_json::json!({"type":"session_meta","payload":{
+        "id":parent, "cwd":temp.path(), "source":"cli", "timestamp":started,
+    }});
+    let spawn = serde_json::json!({"type":"event_msg",
+    "timestamp":"2026-11-29T19:00:01Z", "payload":{
+        "type":"collab_agent_spawn_end", "call_id":"spawn", "sender_thread_id":parent,
+        "new_thread_id":child,
+    }});
+    let tool = |id: &str| {
+        serde_json::json!({"type":"response_item",
+        "timestamp":"2026-11-29T19:01:00Z", "payload":{
+            "type":"function_call","name":"exec_command","call_id":id,
+        }})
+    };
+    let mut inline = tool("inline-child-call");
+    inline["payload"]["agent_id"] = serde_json::json!(child);
+    fs::write(&parent_path, format!("{meta}\n{spawn}\n{inline}\n")).unwrap();
+    let write_child = |claimed_parent| {
+        let meta = serde_json::json!({"type":"session_meta","payload":{
+            "id":child, "cwd":temp.path(), "timestamp":started,
+            "subagent_history_start_ordinal": 2,
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":claimed_parent,"depth":1}}},
+        }});
+        let mut inherited = tool("inherited-parent-write");
+        inherited["ordinal"] = serde_json::json!(1);
+        let mut own = tool("native-child-write");
+        own["ordinal"] = serde_json::json!(2);
+        fs::write(&child_path, format!("{meta}\n{inherited}\n{own}\n")).unwrap();
+    };
+    write_child(parent);
+
+    let key = format!("codex-resume-{parent}");
+    fs::write(
+        feeds.join("worker.binding"),
+        serde_json::json!({
+            "key":key,"spawned_at":started, "thread_id":parent,"rollout_path":parent_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut options = SweepOptions::post_run("codex-child-review");
+    options.app_data_session_dir = Some(authority.clone());
+    options.codex_rollout_root = Some(root);
+    options
+        .known_seat_vendors
+        .insert("worker".into(), Vendor::Codex);
+    options.codex_seats.insert(
+        "worker".into(),
+        super::schema::CodexSeatIdentity {
+            cwd: temp.path().to_path_buf(),
+            key,
+            spawned_at: started,
+            protocol_thread: Some(parent.into()),
+            registered_protocol: false,
+        },
+    );
+    let verify = |options: &SweepOptions| collect_reconcile_only(&state, options).unwrap();
+    let verified = verify(&options);
+    assert!(!verified.coverage_incomplete);
+    assert!(!verified
+        .findings
+        .iter()
+        .any(|finding| finding.call_id.as_deref() == Some("inherited-parent-write")));
+    for call in ["native-child-write", "inline-child-call"] {
+        assert!(verified
+            .findings
+            .iter()
+            .any(|finding| finding.actor_seat == "worker"
+                && finding.call_id.as_deref() == Some(call)
+                && finding.category == FindingCategory::LedgerGap));
+    }
+
+    fs::write(feeds.join("worker.source"), b"protocol").unwrap();
+    let journal = serde_json::json!({
+        "agent_id":"worker","cursor":"1","ts":"2026-11-29T19:01:00Z","kind":"status",
+        "source_id":format!("{parent}:child:{child}"), "truncated":false,
+        "payload":{"status":"subagent_activity","parent_thread_id":parent},
+    });
+    fs::write(feeds.join("worker.jsonl"), format!("{journal}\n")).unwrap();
+    let verified = verify(&options);
+    assert!(!verified.coverage_incomplete);
+    assert!(verified
+        .findings
+        .iter()
+        .any(|finding| finding.call_id.as_deref() == Some("native-child-write")));
+    write_child(foreign);
+    assert!(verify(&options).coverage_incomplete);
+    fs::remove_file(&child_path).unwrap();
+    assert!(verify(&options).coverage_incomplete);
+}
+
+#[test]
+fn action_monitor_receipt_age_cannot_duplicate_an_alert() {
+    let temp = TempDir::new().unwrap();
+    let cadence = MonitorCadence::InRunReportOnly;
+    let config = super::reconcile::ReconcileConfig {
+        session_id: "receipts".into(),
+        cadence,
+        known_seat_vendors: Default::default(),
+        guard_cursor: 0,
+        reviewed_disabled_actions: Default::default(),
+    };
+    for age_secs in [10, 50] {
+        let gap = super::schema::StartReceiptGap {
+            receipt_id: "same-receipt".into(),
+            seat: "worker".into(),
+            age_secs,
+        };
+        let report = super::reconcile::reconcile_session(&Default::default(), &[gap], &[], &config);
+        persist_and_notify(
+            temp.path(),
+            "receipts",
+            &report.findings,
+            cadence,
+            &OperatorNotifier::disk_only(),
+        )
+        .unwrap();
+    }
+    assert_eq!(super::storage::read_findings(temp.path()).unwrap().len(), 1);
+    let log = fs::read_to_string(temp.path().join("coordination.log")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+}
+
+#[tokio::test]
+async fn action_monitor_retries_alerts_after_interrupted_publication() {
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let log = dir.join("coordination.log");
+    fs::create_dir(&log).unwrap();
+    let block_path = super::storage::promotion_block_path(dir);
+    fs::create_dir(&block_path).unwrap();
+    let bus = crate::events::EventBus::new(dir.join("events"));
+    let mut events = bus.subscribe();
+    let notifier = OperatorNotifier {
+        coordination_log: Some(&log),
+        event_bus: Some(bus),
+        app_handle: None,
+    };
+    let cadence = MonitorCadence::PostRunBlocking;
+    let finding = build_finding(
+        "outbox",
+        FindingSeverity::Serious,
+        FindingCategory::LedgerGap,
+        "worker",
+        "codex",
+        DETERMINISTIC_REVIEWER,
+        "fixture alert",
+        "fixture evidence",
+        cadence,
+    );
+    assert!(persist_and_notify(dir, "outbox", &[finding], cadence, &notifier).is_err());
+    assert!(super::alerts::has_pending(dir));
+    assert_eq!(super::storage::read_findings(dir).unwrap().len(), 1);
+    // No fresh findings are required to recover the durable intent.
+    fs::remove_dir(block_path).unwrap();
+    super::alerts::retry_pending(dir, &notifier).await.unwrap();
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.payload["summary"], "fixture alert");
+    assert!(
+        super::alerts::has_pending(dir),
+        "the disk sink is still blocked"
+    );
+    fs::remove_dir(&log).unwrap();
+    assert!(persist_and_notify(dir, "outbox", &[], cadence, &notifier)
+        .unwrap()
+        .is_some());
+    super::alerts::retry_pending(dir, &notifier).await.unwrap();
+    assert!(
+        events.try_recv().is_err(),
+        "the successful bus sink was not repeated"
+    );
+    assert!(!super::alerts::has_pending(dir));
+    let message = fs::read_to_string(log).unwrap();
+    assert_eq!(message.lines().count(), 1);
+    assert!(message.contains(&event.id));
 }

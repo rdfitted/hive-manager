@@ -17,11 +17,13 @@ use std::path::{Path, PathBuf};
 pub(crate) struct ReviewSession {
     pub saved: PersistedSession,
     pub epoch: Option<DateTime<Utc>>,
+    prior_completion_unreadable: bool,
 }
 
 impl ReviewSession {
     pub fn load(state: &AppState, id: &str) -> Result<Self, StorageError> {
-        let (saved, epoch) = completion::load_session(&state.storage, id)?;
+        let (saved, epoch, prior_completion_unreadable) =
+            completion::load_session(&state.storage, id)?;
         let live_is_terminal =
             state
                 .session_controller
@@ -36,6 +38,7 @@ impl ReviewSession {
         Ok(Self {
             saved,
             epoch: epoch.filter(|_| live_is_terminal),
+            prior_completion_unreadable,
         })
     }
 
@@ -115,9 +118,11 @@ impl ReviewSession {
         options.app_data_session_dir = Some(authority);
         options.available_reviewers = reviewers.to_vec();
         options.completion_epoch = self.epoch;
+        options.prior_completion_unreadable = self.prior_completion_unreadable;
         options.codex_rollout_root = codex_root.map(Path::to_path_buf);
         for agent in &session.agents {
             let Some(vendor) = Vendor::parse(&agent.config.cli) else {
+                options.unsupported_seats.insert(agent.id.clone());
                 continue;
             };
             options.known_seat_vendors.insert(agent.id.clone(), vendor);

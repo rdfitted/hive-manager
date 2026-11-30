@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 const EPOCH: &str = "action_monitor_completion_epoch";
+const PRIOR_UNREADABLE: &str = "action_monitor_prior_completion_unreadable";
 static QUEUED: LazyLock<Mutex<HashMap<PathBuf, HashSet<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -34,13 +35,18 @@ pub(crate) fn session_document(path: &Path, session: &PersistedSession) -> io::R
     {
         return Ok(next);
     }
-    let old = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
-        Err(error) => return Err(error),
+    let (old, previous_epoch) = match prior_completion(path) {
+        Ok(prior) => prior,
+        Err(error) => {
+            tracing::warn!(session_id = %session.id, %error, "Previous action monitor completion record unreadable");
+            next[PRIOR_UNREADABLE] = Value::Bool(true);
+            (Value::Null, None)
+        }
     };
+    if old[PRIOR_UNREADABLE] == Value::Bool(true) {
+        next[PRIOR_UNREADABLE] = Value::Bool(true);
+    }
     let previous_state = old["state"].as_str().unwrap_or_default();
-    let previous_epoch = epoch(&old)?;
     let carries_prior_completion =
         is_terminal(previous_state) || previous_state == "Closing" && old.get(EPOCH).is_some();
     if carries_prior_completion {
@@ -52,19 +58,27 @@ pub(crate) fn session_document(path: &Path, session: &PersistedSession) -> io::R
     Ok(next)
 }
 
-pub(super) fn read_epoch(authority: &Path) -> io::Result<Option<DateTime<Utc>>> {
-    match fs::read(authority.join("session.json")) {
-        Ok(bytes) => epoch(&serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+fn prior_completion(path: &Path) -> io::Result<(Value, Option<DateTime<Utc>>)> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let document = serde_json::from_slice(&bytes)?;
+            let completion = epoch(&document)?;
+            Ok((document, completion))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Value::Null, None)),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn read_epoch(authority: &Path) -> io::Result<Option<DateTime<Utc>>> {
+    prior_completion(&authority.join("session.json")).map(|(_, completion)| completion)
 }
 
 /// Read session state and completion identity from a single committed document.
 pub(super) fn load_session(
     storage: &crate::storage::SessionStorage,
     id: &str,
-) -> Result<(PersistedSession, Option<DateTime<Utc>>), crate::storage::StorageError> {
+) -> Result<(PersistedSession, Option<DateTime<Utc>>, bool), crate::storage::StorageError> {
     use crate::storage::StorageError;
     crate::instance::guard_id(id).map_err(StorageError::InvalidPath)?;
     let path = storage.session_dir(id).join("session.json");
@@ -75,10 +89,11 @@ pub(super) fn load_session(
     })?;
     let document = serde_json::from_slice::<Value>(&bytes)?;
     let completion = epoch(&document)?;
+    let prior_unreadable = document[PRIOR_UNREADABLE] == Value::Bool(true);
     let session = serde_json::from_value::<PersistedSession>(document)?;
     crate::instance::guard_stored_session(id, &session).map_err(StorageError::InvalidPath)?;
     let completion = completion.filter(|_| is_terminal(&session.state));
-    Ok((session, completion))
+    Ok((session, completion, prior_unreadable))
 }
 
 /// Called only after session.json has been replaced successfully.

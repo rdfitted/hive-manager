@@ -171,7 +171,10 @@ impl ReviewerRunner for FakeReviewerRunner {
     }
 }
 
-struct FixtureTransport;
+#[derive(Default)]
+struct FixtureTransport {
+    fail_stop: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl crate::transport::AgentTransport for FixtureTransport {
@@ -188,6 +191,12 @@ impl crate::transport::AgentTransport for FixtureTransport {
         Ok(())
     }
     fn stop_sync(&self) -> Result<(), String> {
+        if self
+            .fail_stop
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("fixture stop failure".into());
+        }
         Ok(())
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::transport::AgentEvent> {
@@ -204,6 +213,14 @@ impl crate::transport::AgentTransport for FixtureTransport {
 }
 
 fn register_codex_fixture(state: &AppState, session: &mut Session) {
+    register_codex_fixture_with_transport(state, session, Arc::new(FixtureTransport::default()));
+}
+
+fn register_codex_fixture_with_transport(
+    state: &AppState,
+    session: &mut Session,
+    transport: Arc<FixtureTransport>,
+) {
     use crate::transport::{AgentEvent, AgentEventKind};
     let registry = state.transports();
     for agent in &mut session.agents {
@@ -217,7 +234,7 @@ fn register_codex_fixture(state: &AppState, session: &mut Session) {
                 &session.id,
                 &agent.id,
                 Some(thread.clone()),
-                Arc::new(FixtureTransport),
+                transport.clone(),
             )
             .unwrap();
         registry
@@ -2009,4 +2026,311 @@ async fn action_monitor_fallback_keeps_coverable_actor_groups() {
         .iter()
         .any(|finding| finding.actor_vendor == "claude"
             && finding.category == FindingCategory::ReviewerUnavailable));
+}
+
+#[tokio::test]
+async fn action_monitor_normal_hive_completion_retries_failed_teardown_and_sweeps() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "post-complete-fixture";
+    let seat = "post-complete-fixture-queen";
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+    session.agents[0].role = AgentRole::Queen;
+    session.last_activity_at = Utc::now() - ChronoDuration::minutes(11);
+    let transport = Arc::new(FixtureTransport::default());
+    transport
+        .fail_stop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    register_codex_fixture_with_transport(&state, &mut session, transport);
+    insert_review_session(&state, session);
+    let authority = state.storage.session_dir(id);
+    let app = crate::http::routes::create_router(Arc::clone(&state));
+    let request = || {
+        Request::post(format!("/api/sessions/{id}/complete"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["completion_pending"],
+        true
+    );
+    assert!(
+        state.transports().get(id, seat).is_some(),
+        "reply precedes teardown"
+    );
+    let coordination = authority.join("coordination/coordination.log");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !fs::read_to_string(&coordination)
+            .is_ok_and(|note| note.contains("fixture stop failure"))
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the failed teardown is surfaced");
+    assert_eq!(state.storage.load_session(id).unwrap().state, "Running");
+    assert!(super::completion::read_epoch(&authority).unwrap().is_none());
+    assert!(state.transports().get(id, seat).is_some());
+
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let _ = to_bytes(response.into_body(), 4096).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while super::completion::read_epoch(&authority).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("retry persists the new completion");
+    assert!(state.transports().get(id, seat).is_none());
+    assert!(super::completion::take_queued(&state.storage.sessions_dir()).contains(id));
+    super::completion::enqueue(&state.storage.sessions_dir(), id);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let sweeps = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(sweeps[0].post_run_state, PostRunReviewState::Passed);
+}
+
+#[test]
+fn action_monitor_protocol_seats_are_read_in_stable_order() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "protocol-digest";
+    let seats = ["worker-z", "worker-a", "worker-q", "worker-b"];
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &seats);
+    register_codex_fixture(&state, &mut session);
+    for agent in &session.agents {
+        let thread = agent.provider_session_id.as_deref().unwrap();
+        state
+            .transports()
+            .append_event(
+                id,
+                &agent.id,
+                crate::transport::AgentEvent {
+                    agent_id: agent.id.clone(),
+                    cursor: String::new(),
+                    ts: (t0() + ChronoDuration::seconds(5)).to_rfc3339(),
+                    kind: crate::transport::AgentEventKind::ToolStart,
+                    source_id: Some(format!("{thread}:fixture")),
+                    truncated: false,
+                    payload: serde_json::json!({"tool_id":"fixture","name":"commandExecution"}),
+                    artifact: None,
+                },
+            )
+            .unwrap();
+    }
+    session.state = SessionState::Completed;
+    save_review_session(&state, &session);
+    let session = super::review_session::ReviewSession::load(&state, id).unwrap();
+    let options = session.sweep_options(&state, MonitorCadence::PostRunBlocking, &[], None, None);
+    let authority = state.storage.session_dir(id);
+    let expected = ["worker-a", "worker-b", "worker-q", "worker-z"];
+    let mut fingerprint = None;
+    for _ in 0..16 {
+        let mut rebuilt = options.clone();
+        rebuilt.codex_seats = options.codex_seats.clone().into_iter().collect();
+        let mut evidence = super::schema::AgentFeedEvidence::default();
+        super::protocol_evidence::read_codex_protocol_seats(
+            &authority,
+            &rebuilt.codex_seats,
+            None,
+            &mut evidence,
+        );
+        assert_eq!(
+            evidence
+                .actions
+                .iter()
+                .map(|action| action.seat.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let report = super::collect_reconcile_only(&session.evidence_dir(), &rebuilt).unwrap();
+        let digest = *fingerprint.get_or_insert(report.evidence_digest);
+        assert_eq!(report.evidence_digest, digest);
+    }
+}
+
+#[tokio::test]
+async fn action_monitor_unsupported_roster_vendor_cannot_pass() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "unsupported-roster";
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &["worker"]);
+    session.agents[0].config.cli = "unsupported-fixture-cli".into();
+    session.state = SessionState::Completed;
+    save_review_session(&state, &session);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let outcome = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(outcome[0].post_run_state, PostRunReviewState::Unreviewable);
+    assert!(outcome[0].promotion_block.is_some());
+    assert!(outcome[0]
+        .reconcile
+        .findings
+        .iter()
+        .any(|f| f.actor_seat == "worker" && f.summary.contains("unsupported vendor")));
+}
+
+#[tokio::test]
+async fn action_monitor_unsupported_guard_vendor_cannot_pass() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "unsupported-guard";
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    let evidence = project.path().join(".hive-manager").join(id);
+    seed_guard_row(
+        &evidence,
+        id,
+        "worker",
+        "unsupported-fixture-cli",
+        "unreviewed-tool",
+    );
+    session.state = SessionState::Completed;
+    save_review_session(&state, &session);
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let outcome = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(outcome[0].post_run_state, PostRunReviewState::Unreviewable);
+    assert!(outcome[0].promotion_block.is_some());
+    assert!(outcome[0]
+        .reconcile
+        .findings
+        .iter()
+        .any(|f| f.actor_seat == "worker" && f.summary.contains("unsupported vendor")));
+}
+
+#[tokio::test]
+async fn action_monitor_cursor_retains_actions_after_invalid_reviewer_output() {
+    struct Runner;
+    impl ReviewerRunner for Runner {
+        fn run_partition<'a>(
+            &'a self,
+            spec: &'a MonitorLaunchCommand,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = io::Result<MonitorRunOutput>> + Send + 'a>> {
+            Box::pin(async move {
+                let stdout = if spec.reviewer_vendor == Vendor::Claude {
+                    r#"{"status":"clean"}"#
+                } else {
+                    "invalid verdict"
+                };
+                Ok(MonitorRunOutput {
+                    reviewer_vendor: spec.reviewer_vendor,
+                    exit_code: Some(0),
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "partial-cursor";
+    let evidence = project.path().join(".hive-manager").join(id);
+    let authority = state.storage.session_dir(id);
+    let session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    insert_review_session(&state, session);
+    seed_guard_row(&evidence, id, "worker-1", "codex", "successful-review");
+    seed_guard_row(&evidence, id, "worker-2", "claude", "invalid-review");
+    tick_once_with_config(
+        &state,
+        &Runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+        &[Vendor::Claude, Vendor::Codex],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        load_session_state(&authority, id)
+            .unwrap()
+            .in_run_guard_cursor,
+        1
+    );
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let results = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0() + ChronoDuration::minutes(31),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(results[0].reconcile.review_actions.len(), 1);
+    assert!(runner.calls()[0].stdin.contains("invalid-review"));
+    assert_eq!(
+        load_session_state(&authority, id)
+            .unwrap()
+            .in_run_guard_cursor,
+        2
+    );
+}
+
+#[tokio::test]
+async fn action_monitor_corrupt_prior_completion_saves_and_records_warning() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "prior-completion-invalid";
+    let authority = state.storage.session_dir(id);
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
+    session.state = SessionState::Completed;
+    fs::create_dir_all(&authority).unwrap();
+    fs::write(authority.join("session.json"), b"invalid JSON").unwrap();
+    assert!(save_review_session(&state, &session).is_some());
+    session.name = Some("fixture rename".into());
+    assert!(save_review_session(&state, &session).is_some());
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let outcome = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(outcome[0].post_run_state, PostRunReviewState::Passed);
+    assert!(read_findings(&authority)
+        .unwrap()
+        .iter()
+        .any(|f| f.severity == FindingSeverity::Warning
+            && f.summary
+                .contains("previous session completion record was unreadable")));
 }

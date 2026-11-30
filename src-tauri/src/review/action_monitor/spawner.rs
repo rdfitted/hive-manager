@@ -476,12 +476,17 @@ fn agy_result_text(stdout: &str) -> io::Result<String> {
 ///   yields a `Serious` review-failure finding (never silently dropped).
 /// - All trusted identity fields (`session`, `cadence`, `actor_seat`, `actor_vendor`,
 ///   `reviewer_vendor`, `finding_id`, `ts`) are bound in trusted code.
-pub fn validate_reviewer_result(
+pub(super) struct ValidatedReview {
+    pub findings: Vec<ActionMonitorFinding>,
+    pub complete: bool,
+}
+
+pub(super) fn validate_reviewer_result(
     session_id: &str,
     partition: &MonitorPartition,
     result: io::Result<MonitorRunOutput>,
     cadence: MonitorCadence,
-) -> Vec<ActionMonitorFinding> {
+) -> ValidatedReview {
     let reviewer = partition.reviewer_vendor;
     let failure = |reason: &str| {
         build_finding(
@@ -499,22 +504,27 @@ pub fn validate_reviewer_result(
             cadence,
         )
     };
+    let invalid = |reason| ValidatedReview {
+        findings: vec![failure(reason)],
+        complete: false,
+    };
     let output = match result {
         Ok(out) => out,
-        Err(err) if err.kind() == io::ErrorKind::TimedOut => return vec![failure("timed out")],
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => return invalid("timed out"),
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            return vec![failure("invalid or oversized output")];
+            return invalid("invalid or oversized output");
         }
-        Err(_) => return vec![failure("process I/O error")],
+        Err(_) => return invalid("process I/O error"),
     };
     if output.reviewer_vendor != reviewer {
-        return vec![failure("reviewer vendor does not match the assignment")];
+        return invalid("reviewer vendor does not match the assignment");
     }
     if output.exit_code != Some(0) {
-        return vec![failure(&format!("exited with {:?}", output.exit_code))];
+        return invalid(&format!("exited with {:?}", output.exit_code));
     }
 
     let mut findings = Vec::new();
+    let mut complete = true;
     let mut clean_markers = 0;
     let mut dto_count = 0;
     let action_index: HashMap<&str, &ReviewAction> = partition
@@ -535,17 +545,21 @@ pub fn validate_reviewer_result(
         dto_count += 1;
         match bind_dto_line(session_id, reviewer, cadence, &action_index, line) {
             Ok(finding) => findings.push(finding),
-            Err(reason) => findings.push(failure(reason)),
+            Err(reason) => {
+                complete = false;
+                findings.push(failure(reason));
+            }
         }
     }
     if (clean_markers == 0 && dto_count == 0)
         || clean_markers > 1
         || (clean_markers == 1 && dto_count > 0)
     {
+        complete = false;
         findings.push(failure("missing or contradictory review verdict"));
     }
 
-    findings
+    ValidatedReview { findings, complete }
 }
 
 fn bind_dto_line(

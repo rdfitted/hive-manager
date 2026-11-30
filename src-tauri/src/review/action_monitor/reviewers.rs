@@ -1,6 +1,6 @@
 //! Select currently usable vendor reviewers and run bounded briefs sequentially.
 
-use super::scheduler::ReviewerRunner;
+use super::scheduler::{ExecutedSweep, MonitorSessionState, ReviewerRunner};
 use super::spawner::{
     build_read_only_launch_command, partition_chunks, validate_reviewer_result, MonitorRunOutput,
 };
@@ -8,7 +8,8 @@ use super::storage::{build_finding, ActionMonitorFinding, FindingCategory, Findi
 use super::vendor::{assign_available_partitions, MonitorPartition, Vendor};
 use super::SweepOptions;
 use crate::cli::health::{CliHealth, LoginStatus};
-use std::collections::VecDeque;
+use chrono::{DateTime, Utc};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,6 +19,7 @@ pub(super) struct ReviewerOutcome {
     pub findings: Vec<ActionMonitorFinding>,
     pub unreviewable: bool,
     pub retry_reason: Option<String>,
+    pub reviewed_actions: HashSet<String>,
 }
 
 pub(super) fn eligible_reviewers(health: &[CliHealth]) -> Vec<Vendor> {
@@ -46,6 +48,7 @@ pub(super) async fn review_partitions(
         findings: Vec::new(),
         unreviewable: false,
         retry_reason: None,
+        reviewed_actions: HashSet::new(),
     };
     while let Some(partition) = pending.pop_front() {
         if !pool.contains(&partition.reviewer_vendor) {
@@ -81,12 +84,14 @@ pub(super) async fn review_partitions(
                 outcome.record_transient(options, chunk.reviewer_vendor, reason);
                 continue;
             }
-            outcome.findings.extend(validate_reviewer_result(
-                &options.session_id,
-                &chunk,
-                output,
-                options.cadence,
-            ));
+            let review =
+                validate_reviewer_result(&options.session_id, &chunk, output, options.cadence);
+            if review.complete && options.cadence == super::MonitorCadence::InRunReportOnly {
+                outcome
+                    .reviewed_actions
+                    .extend(chunk.actions.into_iter().map(|action| action.action_id));
+            }
+            outcome.findings.extend(review.findings);
         }
     }
     outcome
@@ -169,4 +174,28 @@ fn reviewer_unavailable(
         "read-only reviewer",
         options.cadence,
     )
+}
+
+pub(super) fn record_in_run_outcome(
+    bookmark: &mut MonitorSessionState,
+    outcome: &ExecutedSweep,
+    now: DateTime<Utc>,
+) {
+    bookmark.last_in_run_sweep_at = Some(now);
+    bookmark.in_run_guard_cursor = outcome
+        .reconcile
+        .review_actions
+        .iter()
+        .filter(|action| !outcome.reviewed_actions.contains(&action.action_id))
+        .filter_map(|action| action.action_id.strip_prefix("guard:")?.parse().ok())
+        .chain(outcome.reconcile.first_unreviewable_guard_row)
+        .min()
+        .unwrap_or(outcome.reconcile.guard_rows_read);
+    bookmark.reviewed_disabled_actions.extend(
+        outcome
+            .reviewed_actions
+            .iter()
+            .filter(|id| id.starts_with("disabled:"))
+            .cloned(),
+    );
 }

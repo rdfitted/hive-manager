@@ -11,7 +11,9 @@
 //! passed | failed | unreviewable`) over HTTP where promotion is allowed ONLY
 //! on `passed`.
 
+mod alerts;
 mod claude_evidence;
+mod codex_children;
 pub(crate) mod completion;
 mod protocol_evidence;
 pub mod reconcile;
@@ -117,6 +119,8 @@ pub struct SweepOptions {
     codex_rollout_root: Option<PathBuf>,
     codex_seats: HashMap<String, schema::CodexSeatIdentity>,
     invalid_transcript_seats: Vec<String>,
+    unsupported_seats: std::collections::BTreeSet<String>,
+    prior_completion_unreadable: bool,
     /// Known seat -> vendor mapping from the session roster.
     pub known_seat_vendors: HashMap<String, Vendor>,
 }
@@ -140,6 +144,8 @@ impl SweepOptions {
             codex_rollout_root: None,
             codex_seats: HashMap::new(),
             invalid_transcript_seats: Vec::new(),
+            unsupported_seats: std::collections::BTreeSet::new(),
+            prior_completion_unreadable: false,
             known_seat_vendors: HashMap::new(),
         }
     }
@@ -411,16 +417,7 @@ pub(crate) fn collect_reconcile_only(
             &incomplete_children,
             &failures,
         )?;
-        record_incomplete_antigravity_coverage(options, &config, &mut report);
-        for seat in incomplete_children {
-            report.coverage_incomplete = true;
-            report.findings.push(unavailable_evidence(
-                options,
-                &seat,
-                Vendor::Claude.as_str(),
-                "Claude subagent tool-event coverage",
-            ));
-        }
+        record_post_run_coverage(options, &config, &guard, incomplete_children, &mut report);
     }
     for (seat, vendor) in invalid_transcripts {
         report.findings.push(unavailable_evidence(
@@ -441,6 +438,42 @@ pub(crate) fn collect_reconcile_only(
             .push(unavailable_evidence(options, &seat, vendor, source));
     }
     Ok(report)
+}
+
+fn record_post_run_coverage(
+    options: &SweepOptions,
+    config: &ReconcileConfig,
+    guard: &schema::GuardLedgerSnapshot,
+    incomplete_children: Vec<(String, Vendor)>,
+    report: &mut ReconcileReport,
+) {
+    record_incomplete_antigravity_coverage(options, config, report);
+    record_unsupported_vendor_coverage(options, guard, report);
+    if options.prior_completion_unreadable {
+        report.findings.push(build_finding(
+            &options.session_id,
+            FindingSeverity::Warning,
+            FindingCategory::LedgerGap,
+            "action-monitor",
+            "unknown",
+            storage::DETERMINISTIC_REVIEWER,
+            "The previous session completion record was unreadable",
+            "source=session.json",
+            options.cadence,
+        ));
+    }
+    for seat in incomplete_children {
+        report.coverage_incomplete = true;
+        report.findings.push(unavailable_evidence(
+            options,
+            &seat.0,
+            seat.1.as_str(),
+            match seat.1 {
+                Vendor::Claude => "Claude subagent tool-event coverage",
+                _ => "Codex subagent tool-event coverage",
+            },
+        ));
+    }
 }
 
 fn record_incomplete_antigravity_coverage(
@@ -465,12 +498,38 @@ fn record_incomplete_antigravity_coverage(
     }
 }
 
+fn record_unsupported_vendor_coverage(
+    options: &SweepOptions,
+    guard: &schema::GuardLedgerSnapshot,
+    report: &mut ReconcileReport,
+) {
+    let unsupported = options
+        .unsupported_seats
+        .iter()
+        .map(String::as_str)
+        .chain(guard.rows.iter().filter_map(|row| {
+            (row.session == options.session_id && Vendor::parse(&row.vendor).is_none())
+                .then_some(row.seat.as_str())
+        }))
+        .map(|seat| reconcile::normalize_seat(&options.session_id, seat))
+        .collect::<std::collections::BTreeSet<_>>();
+    for seat in unsupported {
+        report.coverage_incomplete = true;
+        report.findings.push(unavailable_evidence(
+            options,
+            &seat,
+            "unknown",
+            "unsupported vendor",
+        ));
+    }
+}
+
 fn evidence_digest(
     guard: &schema::GuardLedgerSnapshot,
     receipt_gaps: &[schema::StartReceiptGap],
     observed: &[ObservedAction],
     invalid_transcripts: &[(String, Vendor)],
-    incomplete_children: &[String],
+    incomplete_children: &[(String, Vendor)],
     failures: &[(String, &'static str)],
 ) -> Result<[u8; 32], String> {
     let mut receipt_ids: Vec<_> = receipt_gaps
@@ -497,7 +556,11 @@ fn collect_transcript_evidence(
     options: &SweepOptions,
     seat_vendors: &HashMap<String, Vendor>,
     failures: &mut Vec<(String, &'static str)>,
-) -> (Vec<ObservedAction>, Vec<(String, Vendor)>, Vec<String>) {
+) -> (
+    Vec<ObservedAction>,
+    Vec<(String, Vendor)>,
+    Vec<(String, Vendor)>,
+) {
     let feed = collect_agent_feeds(state_dir, options, seat_vendors, failures);
     let mut observed = feed.actions;
     let verified_codex = feed.verified_codex;
@@ -511,13 +574,17 @@ fn collect_transcript_evidence(
             .into_iter()
             .map(|seat| (seat, "agent feed journal")),
     );
-    let mut incomplete_children = Vec::new();
+    let mut incomplete_children: Vec<_> = feed
+        .incomplete_children
+        .into_iter()
+        .map(|seat| (seat, Vendor::Codex))
+        .collect();
     for (seat, path) in &options.raw_claude_transcripts {
         match claude_evidence::read_transcript_tree(path, seat) {
             Ok((actions, incomplete)) => {
                 observed.extend(actions);
                 if incomplete {
-                    incomplete_children.push(seat.clone());
+                    incomplete_children.push((seat.clone(), Vendor::Claude));
                 }
             }
             Err(_) => invalid_transcripts.push((seat.clone(), Vendor::Claude)),
@@ -568,6 +635,9 @@ fn collect_agent_feeds(
         evidence.actions.extend(feed.actions);
         evidence.invalid_bindings.extend(feed.invalid_bindings);
         evidence.verified_codex.extend(feed.verified_codex);
+        evidence
+            .incomplete_children
+            .extend(feed.incomplete_children);
         evidence.unreadable_feeds.extend(feed.unreadable_feeds);
     }
     evidence

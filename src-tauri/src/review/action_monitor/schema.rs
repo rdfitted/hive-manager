@@ -48,6 +48,8 @@ pub struct GuardRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
@@ -55,6 +57,16 @@ pub struct GuardRow {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+}
+
+impl GuardRow {
+    pub(super) fn trusted_write_scope(&self, explicit_file_write: bool) -> Option<&str> {
+        // Legacy scope folds read and write targets together. Only explicit
+        // file-write tools establish write intent without separate write scope.
+        self.write_scope
+            .as_deref()
+            .or_else(|| self.scope.as_deref().filter(|_| explicit_file_write))
+    }
 }
 
 /// Result of parsing `judgments/tool-guard.jsonl`.
@@ -366,6 +378,7 @@ pub(super) struct AgentFeedEvidence {
     pub invalid_bindings: Vec<String>,
     pub verified_codex: HashSet<String>,
     pub unreadable_feeds: Vec<String>,
+    pub incomplete_children: Vec<String>,
 }
 
 /// Read normalized journals and validate Codex sidecars against held seat
@@ -387,7 +400,7 @@ pub(super) fn read_agent_feed_actions(
     };
     let mut evidence = AgentFeedEvidence::default();
     let protocol_seats = if include_bindings {
-        read_codex_protocol_seats(session_dir, codex_seats, &mut evidence)
+        read_codex_protocol_seats(session_dir, codex_seats, codex_root, &mut evidence)
     } else {
         HashSet::new()
     };
@@ -424,9 +437,12 @@ pub(super) fn read_agent_feed_actions(
             }
             Some("binding") if include_bindings => {
                 match read_bound_codex_rollout(session_dir, &path, seat, codex_root, codex_seats) {
-                    Ok(actions) => {
-                        evidence.actions.extend(actions);
+                    Ok(rollout) => {
+                        evidence.actions.extend(rollout.actions);
                         evidence.verified_codex.insert(seat.into());
+                        if rollout.incomplete {
+                            evidence.incomplete_children.push(seat.into());
+                        }
                     }
                     Err(_) => evidence.invalid_bindings.push(seat.into()),
                 }
@@ -443,7 +459,7 @@ fn read_bound_codex_rollout(
     seat: &str,
     root: Option<&Path>,
     seats: &HashMap<String, CodexSeatIdentity>,
-) -> Result<Vec<ObservedAction>, String> {
+) -> Result<super::codex_children::ChildEvidence, String> {
     safe_component(seat)?;
     let identity = seats
         .get(seat)
@@ -489,7 +505,31 @@ fn read_bound_codex_rollout(
         }
         remaining = remaining.saturating_sub(source.offset() - before);
     }
-    Ok(actions)
+    let mut children = super::codex_children::from_verified_rollout(
+        root,
+        &binding.rollout_path,
+        &binding.thread_id,
+        seat,
+        identity.spawned_at,
+    )
+    .unwrap_or_else(|_| super::codex_children::ChildEvidence {
+        actions: Vec::new(),
+        incomplete: true,
+    });
+    let child_calls: HashSet<_> = children
+        .actions
+        .iter()
+        .filter_map(|action| action.call_id.clone())
+        .collect();
+    actions.retain(|action| {
+        action
+            .call_id
+            .as_ref()
+            .is_none_or(|id| !child_calls.contains(id))
+    });
+    actions.append(&mut children.actions);
+    children.actions = actions;
+    Ok(children)
 }
 
 /// Read a raw Codex fixture. Production reads use a checked seat binding.
@@ -647,8 +687,11 @@ pub fn parse_codex_events_jsonl(content: &str, seat: &str) -> Vec<ObservedAction
     actions
 }
 
-#[cfg(test)]
-fn parse_codex_record(line_no: usize, record: &Value, seat: &str) -> Option<ObservedAction> {
+pub(super) fn parse_codex_record(
+    line_no: usize,
+    record: &Value,
+    seat: &str,
+) -> Option<ObservedAction> {
     if record.get("type").and_then(Value::as_str) == Some("response_item") {
         let payload = record.get("payload")?;
         let ptype = payload.get("type").and_then(Value::as_str)?;

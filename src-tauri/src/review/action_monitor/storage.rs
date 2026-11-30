@@ -2,11 +2,11 @@
 //! promotion-block flag (`action-monitor-blocked.json`), secret scrubbing,
 //! and operator alerting.
 
-use super::schema::{COORDINATION_LOG_FILE, JUDGMENTS_DIR};
-use crate::domain::event::{Event, EventType, Severity};
+use super::alerts::{self, StoredFinding};
+use super::schema::JUDGMENTS_DIR;
 use crate::events::EventBus;
 use crate::guard::redact::redact as guard_redact;
-use crate::tauri_shim::{AppHandle, Emitter};
+use crate::tauri_shim::AppHandle;
 use chrono::{DateTime, SecondsFormat, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -283,17 +283,25 @@ pub fn append_findings(
     state_dir: &Path,
     findings: &[ActionMonitorFinding],
 ) -> io::Result<Vec<ActionMonitorFinding>> {
+    append_findings_with_alerts(state_dir, findings, false)
+}
+
+fn append_findings_with_alerts(
+    state_dir: &Path,
+    findings: &[ActionMonitorFinding],
+    record_alerts: bool,
+) -> io::Result<Vec<ActionMonitorFinding>> {
     if findings.is_empty() {
         return Ok(Vec::new());
     }
     let dir = state_dir.join(JUDGMENTS_DIR);
     fs::create_dir_all(&dir)?;
-    let _lock = acquire_lock(&dir.join("action-monitor.jsonl.lock"))?;
-    let mut history = read_findings(state_dir)?;
+    let _lock = lock_findings(state_dir)?;
+    let mut history = read_stored_findings(state_dir)?;
     let mut positions: HashMap<_, _> = history
         .iter()
         .enumerate()
-        .map(|(index, finding)| (finding_key(finding), index))
+        .map(|(index, entry)| (finding_key(&entry.finding), index))
         .collect();
     let mut changed = std::collections::BTreeSet::new();
     for finding in findings {
@@ -305,7 +313,7 @@ pub fn append_findings(
         }
         let key = finding_key(finding);
         if let Some(index) = positions.get(&key) {
-            let existing = &mut history[*index];
+            let existing = &mut history[*index].finding;
             if finding.severity > existing.severity {
                 let id = existing.finding_id.clone();
                 *existing = finding.clone();
@@ -315,13 +323,25 @@ pub fn append_findings(
         } else {
             changed.insert(history.len());
             positions.insert(key, history.len());
-            history.push(finding.clone());
+            history.push(StoredFinding {
+                finding: finding.clone(),
+                alert_id: None,
+            });
         }
     }
     if changed.is_empty() {
         return Ok(Vec::new());
     }
 
+    if record_alerts {
+        alerts::record_intent(
+            state_dir,
+            history
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, entry)| changed.contains(&index).then_some(entry)),
+        )?;
+    }
     let mut temp = NamedTempFile::new_in(&dir)?;
     for finding in &history {
         serde_json::to_writer(&mut temp, finding)?;
@@ -332,7 +352,7 @@ pub fn append_findings(
         .map_err(|error| error.error)?;
     Ok(changed
         .into_iter()
-        .map(|index| history[index].clone())
+        .map(|index| history[index].finding.clone())
         .collect())
 }
 
@@ -368,6 +388,13 @@ fn finding_key(
 
 /// Read all persisted `hive.action-monitor.finding` rows from `<state-dir>/judgments/action-monitor.jsonl`.
 pub fn read_findings(state_dir: &Path) -> io::Result<Vec<ActionMonitorFinding>> {
+    Ok(read_stored_findings(state_dir)?
+        .into_iter()
+        .map(|entry| entry.finding)
+        .collect())
+}
+
+pub(super) fn read_stored_findings(state_dir: &Path) -> io::Result<Vec<StoredFinding>> {
     let content = match fs::read_to_string(findings_path(state_dir)) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -379,8 +406,8 @@ pub fn read_findings(state_dir: &Path) -> io::Result<Vec<ActionMonitorFinding>> 
         if line.is_empty() {
             continue;
         }
-        if let Ok(finding) = serde_json::from_str::<ActionMonitorFinding>(line) {
-            if finding.surface == FINDINGS_SURFACE {
+        if let Ok(finding) = serde_json::from_str::<StoredFinding>(line) {
+            if finding.finding.surface == FINDINGS_SURFACE {
                 out.push(finding);
             }
         }
@@ -468,7 +495,7 @@ pub(super) fn persist_for_epoch(
     for finding in &mut findings {
         finding.completion_epoch = epoch;
     }
-    let changed = append_findings(state_dir, &findings)?;
+    append_findings_with_alerts(state_dir, &findings, true)?;
     // A previous attempt may have synced findings before its block was published.
     // Reuse its durable post-run evidence even when this attempt returns clean.
     let post_run_findings;
@@ -487,85 +514,24 @@ pub(super) fn persist_for_epoch(
                 && f.severity == FindingSeverity::Serious
         })
         .collect();
-    if serious.is_empty() {
-        return Ok(None);
-    }
-
-    let flag = if cadence == MonitorCadence::PostRunBlocking {
+    let flag = if !serious.is_empty() && cadence == MonitorCadence::PostRunBlocking {
         Some(set_promotion_block(state_dir, session, &serious, epoch)?)
     } else {
         None
     };
 
-    let new_serious: Vec<_> = changed
-        .iter()
-        .filter(|finding| {
-            finding.session == session && finding.severity == FindingSeverity::Serious
-        })
-        .collect();
-    if !new_serious.is_empty() {
-        notify_operator(state_dir, session, &new_serious, flag.is_some(), notifier)?;
+    if let Err(error) = alerts::deliver_local(state_dir, notifier) {
+        tracing::warn!(%session, %error, "Action monitor alert delivery pending");
     }
     Ok(flag)
 }
 
-fn notify_operator(
-    state_dir: &Path,
-    session: &str,
-    serious: &[&ActionMonitorFinding],
-    promotion_blocked: bool,
-    notifier: &OperatorNotifier<'_>,
-) -> io::Result<()> {
-    let lead = serious[0];
-    let safe_summary = scrub_secret_text(&lead.summary, &[]);
-    let alert_line = format!(
-        "[{}] ACTION-MONITOR → OPERATOR: SERIOUS finding ({} total, promotion_blocked={}): [{}] {}\n",
-        Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
-        serious.len(),
-        promotion_blocked,
-        lead.actor_seat,
-        safe_summary
-    );
-    let fallback_log = state_dir.join(COORDINATION_LOG_FILE);
-    let log_path = notifier.coordination_log.unwrap_or(&fallback_log);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut log_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
-    log_file.write_all(alert_line.as_bytes())?;
-
-    let payload = serde_json::json!({
-        "surface": FINDINGS_SURFACE,
-        "session": session,
-        "serious_count": serious.len(),
-        "promotion_blocked": promotion_blocked,
-        "finding_ids": serious.iter().map(|f| f.finding_id.as_str()).collect::<Vec<_>>(),
-        "summary": safe_summary,
-    });
-    if let Some(bus) = notifier.event_bus.clone() {
-        let event = Event {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_id: session.to_string(),
-            cell_id: None,
-            agent_id: Some(lead.actor_seat.clone()),
-            event_type: EventType::ArtifactUpdated,
-            timestamp: Utc::now(),
-            payload: payload.clone(),
-            severity: Severity::Error,
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = bus.publish(event).await;
-            });
-        }
-    }
-    if let Some(handle) = notifier.app_handle {
-        let _ = handle.emit("action-monitor-finding", payload);
-    }
-    Ok(())
+pub(super) fn lock_findings(state_dir: &Path) -> io::Result<File> {
+    acquire_lock(
+        &state_dir
+            .join(JUDGMENTS_DIR)
+            .join("action-monitor.jsonl.lock"),
+    )
 }
 
 fn acquire_lock(path: &Path) -> io::Result<File> {

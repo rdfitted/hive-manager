@@ -571,6 +571,26 @@ async fn post_test_completion(
         .unwrap()
 }
 
+
+async fn assert_hive_completion_accepted(
+    response: axum::response::Response,
+    controller: &Arc<RwLock<SessionController>>,
+    session_id: &str,
+) {
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["completion_pending"], true);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !controller.read().get_session(session_id)
+            .is_some_and(|session| matches!(session.state, SessionState::Completed))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }).await.expect("the accepted Hive completion must finish");
+}
+
 #[tokio::test]
 async fn test_health_check() {
     let app = setup_test_app().await;
@@ -8766,7 +8786,7 @@ async fn test_completed_heartbeat_does_not_extend_quiescence() {
     }
 
     let response = post_test_completion(&app, &session_id).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_hive_completion_accepted(response, &controller, &session_id).await;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -9043,7 +9063,7 @@ async fn test_queen_completed_heartbeat_releases_session() {
     }
 
     let response = post_test_completion(&app, &session_id).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_hive_completion_accepted(response, &controller, &session_id).await;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -9150,12 +9170,7 @@ async fn test_complete_session_allows_quiet_evaluator_backed_session() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let session = controller
-        .read()
-        .get_session("session-complete-ok")
-        .expect("session should remain loaded");
-    assert!(matches!(session.state, SessionState::Completed));
+    assert_hive_completion_accepted(response, &controller, "session-complete-ok").await;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
