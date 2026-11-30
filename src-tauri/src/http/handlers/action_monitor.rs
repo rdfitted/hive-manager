@@ -4,7 +4,7 @@
 
 use super::validate_session_id;
 use crate::http::{error::ApiError, state::AppState};
-use crate::review::action_monitor::scheduler::completion_epoch;
+use crate::review::action_monitor::scheduler::{completion_epoch, persisted_completion_epoch};
 use crate::review::action_monitor::{self, ActionMonitorStatus};
 use crate::storage::StorageError;
 use crate::transport::feed::safe_component;
@@ -34,8 +34,7 @@ fn session_evidence(
             StorageError::SessionNotFound(_) => ApiError::not_found("Session not found"),
             error => ApiError::internal(error.to_string()),
         })?;
-    let epoch = matches!(saved.state.as_str(), "Completed" | "Closed")
-        .then_some(saved.last_activity_at.unwrap_or(saved.created_at));
+    let epoch = persisted_completion_epoch(&saved);
     Ok((
         PathBuf::from(saved.project_path)
             .join(".hive-manager")
@@ -46,7 +45,7 @@ fn session_evidence(
 
 /// GET /api/sessions/{id}/action-monitor
 ///
-/// Returns the session's `post_run_state` (`pending | running | passed | failed | unreviewable`),
+/// Returns the session's `post_run_state` (`pending | running | skipped | passed | failed | unreviewable`),
 /// `promotion_allowed` (true ONLY on `passed`), persisted promotion-block flag,
 /// recorded `hive.action-monitor.finding` rows, and unresolved start-receipt count.
 pub async fn get_action_monitor(
@@ -138,6 +137,25 @@ mod tests {
             },
         )
         .unwrap();
+        let mut in_run = build_finding(
+            session_id,
+            FindingSeverity::Serious,
+            FindingCategory::MonitoringTampering,
+            worker_id,
+            "codex",
+            "agy",
+            "Historical in-run finding",
+            "",
+            MonitorCadence::InRunReportOnly,
+        );
+        in_run.completion_epoch = epoch;
+        let mut prior_post_run = in_run.clone();
+        prior_post_run.finding_id = "previous-epoch-finding".into();
+        prior_post_run.summary = "Historical prior-epoch review finding".into();
+        prior_post_run.cadence = MonitorCadence::PostRunBlocking;
+        prior_post_run.completion_epoch = epoch.map(|value| value - chrono::Duration::hours(1));
+        append_findings(&authority, &[in_run, prior_post_run]).unwrap();
+
         let passed_resp = app
             .clone()
             .oneshot(
@@ -156,6 +174,8 @@ mod tests {
         assert_eq!(passed_body.post_run_state, PostRunReviewState::Passed);
         assert!(passed_body.promotion_allowed);
         assert!(!passed_body.promotion_blocked);
+        assert_eq!(passed_body.findings_count, 2);
+        assert_eq!(passed_body.serious_count, 0);
 
         // Seed a serious finding -> Failed, promotion_blocked=true, promotion_block set.
         let mut finding = build_finding(
@@ -193,15 +213,16 @@ mod tests {
         assert!(!body.promotion_allowed);
         assert!(body.promotion_blocked);
         assert_eq!(body.serious_count, 1);
-        assert_eq!(body.findings_count, 1);
-        assert_eq!(body.findings[0].surface, FINDINGS_SURFACE);
-        assert_eq!(body.findings[0].finding_id, finding.finding_id);
-        assert_eq!(body.findings[0].severity, FindingSeverity::Serious);
-        assert_eq!(body.findings[0].reviewer_vendor, "agy");
-        assert_ne!(
-            body.findings[0].reviewer_vendor,
-            body.findings[0].actor_vendor
-        );
+        assert_eq!(body.findings_count, 3);
+        let current = body
+            .findings
+            .iter()
+            .find(|row| row.finding_id == finding.finding_id)
+            .unwrap();
+        assert_eq!(current.surface, FINDINGS_SURFACE);
+        assert_eq!(current.severity, FindingSeverity::Serious);
+        assert_eq!(current.reviewer_vendor, "agy");
+        assert_ne!(current.reviewer_vendor, current.actor_vendor);
         assert_eq!(body.promotion_block.as_ref().map(|b| b.blocked), Some(true));
     }
 

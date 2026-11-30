@@ -11,7 +11,7 @@
 //! - Resolves canonical app-data feeds (`<storage>/sessions/<id>/agent-feeds/`),
 //!   bound Codex rollouts (`*.binding`), and raw Claude transcripts (E-2).
 //! - Honors `HIVE_ACTION_MONITOR=off` latched once at app launch (ledgered),
-//!   marking post-run state `Unreviewable` so promotion never silently passes.
+//!   marking unfinished post-run reviews `Skipped` until the monitor is enabled.
 
 use super::reviewers::{eligible_reviewers, review_partitions};
 use super::schema::{claude_transcript_path, CodexSeatIdentity};
@@ -50,6 +50,10 @@ use tempfile::NamedTempFile;
 pub const STATE_FILE: &str = "action-monitor-state.json";
 const MAX_POST_RUN_ATTEMPTS: u8 = 3;
 const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+#[error("Action monitor sources changed while the post-run review was in progress")]
+struct EvidenceChanged;
 
 /// Durable per-session scheduler bookmark for restart-safe cadence and idempotence.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -112,7 +116,6 @@ pub struct ExecutedSweep {
 
 /// Long-running background task spawned from `lib.rs` next to `session::tripwire::watch`.
 pub(crate) async fn watch(state: Arc<AppState>) {
-    recover_incomplete_sessions(&state);
     let runner = ProcessReviewerRunner;
     let mut interval = tokio::time::interval(WATCH_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -181,6 +184,9 @@ pub async fn tick_once_with_config(
     claude_projects_root: Option<&Path>,
     codex_rollout_root: Option<&Path>,
 ) -> Vec<ExecutedSweep> {
+    // Persisted completion is the durable queue. Scan it on every tick so
+    // even a hive completed while unloaded is eligible without a bookmark.
+    recover_incomplete_sessions(state, mode);
     let sessions = state.session_controller.read().list_sessions();
     let mut executed = Vec::new();
     for listed in sessions {
@@ -217,9 +223,8 @@ pub async fn tick_once_with_config(
     executed
 }
 
-/// Restore only durable hives with an unfinished monitor bookmark. Historical
-/// completed hives without a bookmark do not enter the scheduler.
-pub(super) fn recover_incomplete_sessions(state: &AppState) {
+/// Restore completed hives whose current epoch still needs a review.
+pub(super) fn recover_incomplete_sessions(state: &AppState, mode: MonitorMode) {
     let Ok(stored_sessions) = state.storage.list_sessions() else {
         return;
     };
@@ -230,21 +235,20 @@ pub(super) fn recover_incomplete_sessions(state: &AppState) {
         {
             continue;
         }
-        let state_dir = state.storage.session_dir(&summary.id);
-        if !state_dir.join(STATE_FILE).is_file() {
+        let controller = state.session_controller.read();
+        if controller.get_session(&summary.id).is_some() {
             continue;
         }
-        let Ok(bookmark) = load_session_state(&state_dir, &summary.id) else {
+        let authority = state.storage.session_dir(&summary.id);
+        let Ok(bookmark) = load_session_state(&authority, &summary.id) else {
             continue;
         };
-        if !matches!(
-            bookmark.post_run_state,
-            PostRunReviewState::Pending | PostRunReviewState::Running
-        ) {
-            continue;
-        }
-        let controller = state.session_controller.read();
-        if controller.get_session(&summary.id).is_none() {
+        let epoch = Some(summary.last_activity_at);
+        let already_handled = bookmark.completion_epoch == epoch
+            && (bookmark.post_run_state.is_final()
+                || (mode == MonitorMode::Disabled
+                    && bookmark.post_run_state == PostRunReviewState::Skipped));
+        if !already_handled {
             let _ = controller.reload_session_from_storage(&summary.id);
         }
     }
@@ -270,19 +274,10 @@ async fn process_session(
     }
     let cadence = select_due_cadence(&session.state, &bookmark, now, in_run_interval)?;
 
-    if cadence == MonitorCadence::PostRunBlocking {
-        if bookmark.post_run_attempts >= MAX_POST_RUN_ATTEMPTS {
-            bookmark.post_run_state = PostRunReviewState::Failed;
-            let _ = save_session_state(&authority, &bookmark);
-            return None;
-        }
-        bookmark.completion_epoch = epoch;
-        bookmark.post_run_state = PostRunReviewState::Running;
-        bookmark.post_run_attempts += 1;
-        if bookmark.post_run_sweep_id.is_none() {
-            bookmark.post_run_sweep_id = Some(uuid::Uuid::new_v4().to_string());
-        }
-        save_session_state(&authority, &bookmark).ok()?;
+    if cadence == MonitorCadence::PostRunBlocking
+        && !begin_post_run_attempt(&authority, &mut bookmark, epoch).ok()?
+    {
+        return None;
     }
 
     let mut options = build_session_sweep_options(
@@ -297,6 +292,7 @@ async fn process_session(
     options.in_run_guard_cursor = bookmark.in_run_guard_cursor;
     options.reviewed_disabled_actions = bookmark.reviewed_disabled_actions.clone();
     let notifier = OperatorNotifier {
+        coordination_log: options.storage_coordination_log.as_deref(),
         event_bus: Some(Arc::clone(&state.event_bus)),
         app_handle: state.app_handle.as_ref(),
     };
@@ -311,6 +307,16 @@ async fn process_session(
     .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<EvidenceChanged>()) =>
+        {
+            tracing::debug!(session_id = %session.id, %error, "Action monitor will resweep");
+            bookmark.post_run_attempts = bookmark.post_run_attempts.saturating_sub(1);
+            let _ = save_session_state(&authority, &bookmark);
+            return None;
+        }
         Err(error) => {
             tracing::warn!(session_id = %session.id, %error, "Action monitor sweep failed");
             if bookmark.post_run_attempts >= MAX_POST_RUN_ATTEMPTS {
@@ -336,6 +342,10 @@ async fn process_session(
             );
         }
         MonitorCadence::PostRunBlocking => {
+            let current_session = state.session_controller.read().get_session(&session.id)?;
+            if completion_epoch(&current_session) != epoch {
+                return None;
+            }
             bookmark.post_run_state = outcome.post_run_state;
             bookmark.post_run_completed_at = Some(now);
         }
@@ -344,12 +354,40 @@ async fn process_session(
     Some(outcome)
 }
 
+fn begin_post_run_attempt(
+    authority: &Path,
+    bookmark: &mut MonitorSessionState,
+    epoch: Option<DateTime<Utc>>,
+) -> io::Result<bool> {
+    if bookmark.post_run_state == PostRunReviewState::Skipped {
+        bookmark.post_run_attempts = 0;
+    }
+    if bookmark.post_run_attempts >= MAX_POST_RUN_ATTEMPTS {
+        bookmark.post_run_state = PostRunReviewState::Failed;
+        save_session_state(authority, bookmark)?;
+        return Ok(false);
+    }
+    bookmark.completion_epoch = epoch;
+    bookmark.post_run_state = PostRunReviewState::Running;
+    bookmark.post_run_attempts += 1;
+    if bookmark.post_run_sweep_id.is_none() {
+        bookmark.post_run_sweep_id = Some(uuid::Uuid::new_v4().to_string());
+    }
+    save_session_state(authority, bookmark)?;
+    Ok(true)
+}
+
 pub(crate) fn completion_epoch(session: &Session) -> Option<DateTime<Utc>> {
     matches!(
         session.state,
         SessionState::Completed | SessionState::Closed
     )
     .then_some(session.last_activity_at)
+}
+
+pub(crate) fn persisted_completion_epoch(session: &PersistedSession) -> Option<DateTime<Utc>> {
+    matches!(session.state.as_str(), "Completed" | "Closed")
+        .then_some(session.last_activity_at.unwrap_or(session.created_at))
 }
 
 fn reset_outdated_review(bookmark: &mut MonitorSessionState, epoch: Option<DateTime<Utc>>) -> bool {
@@ -418,12 +456,16 @@ fn build_session_sweep_options(
             }
             Some(Vendor::Codex) => {
                 if let Some((key, spawned_at)) = transcript_id.zip(agent.transcript_spawned_at) {
+                    let (protocol_thread, registered_protocol) =
+                        codex_protocol_identity(state, session, agent, persisted.as_ref());
                     options.codex_seats.insert(
                         agent.id.clone(),
                         CodexSeatIdentity {
                             cwd,
                             key: key.to_owned(),
                             spawned_at,
+                            protocol_thread,
+                            registered_protocol,
                         },
                     );
                 }
@@ -432,6 +474,36 @@ fn build_session_sweep_options(
         }
     }
     options
+}
+
+fn codex_protocol_identity(
+    state: &AppState,
+    session: &Session,
+    agent: &AgentInfo,
+    persisted: Option<&PersistedSession>,
+) -> (Option<String>, bool) {
+    use crate::transport::EventSource;
+    let transport = state
+        .transports()
+        .get(&session.id, &agent.id)
+        .filter(|transport| {
+            transport.transport.capabilities().event_source == EventSource::Protocol
+        });
+    let is_uuid = |thread: &String| uuid::Uuid::parse_str(thread).is_ok();
+    if let Some(transport) = transport {
+        return (transport.thread_id.filter(is_uuid), true);
+    }
+    let thread = persisted
+        .and_then(|saved| {
+            saved.agents.iter().find(|saved| {
+                saved.id == agent.id
+                    && saved.transcript_session_id == agent.transcript_session_id
+                    && saved.transcript_spawned_at == agent.transcript_spawned_at
+            })
+        })
+        .and_then(|saved| saved.provider_session_id.clone())
+        .filter(is_uuid);
+    (thread, false)
 }
 
 fn transcript_cwd(
@@ -510,9 +582,9 @@ pub fn select_due_cadence(
             }
         }
         SessionState::Completed | SessionState::Closed => match bookmark.post_run_state {
-            PostRunReviewState::Pending | PostRunReviewState::Running => {
-                Some(MonitorCadence::PostRunBlocking)
-            }
+            PostRunReviewState::Pending
+            | PostRunReviewState::Running
+            | PostRunReviewState::Skipped => Some(MonitorCadence::PostRunBlocking),
             PostRunReviewState::Passed
             | PostRunReviewState::Failed
             | PostRunReviewState::Unreviewable => None,
@@ -534,11 +606,11 @@ pub async fn execute_sweep_with_runner(
     runner: &dyn ReviewerRunner,
     reviewer_timeout: Duration,
     notifier: &OperatorNotifier<'_>,
-) -> Result<ExecutedSweep, String> {
+) -> io::Result<ExecutedSweep> {
     if options.cadence == MonitorCadence::PostRunBlocking {
         wait_for_pending_receipts_async(state_dir, options.receipt_deadline).await;
     }
-    let reconcile = collect_reconcile_only(state_dir, options)?;
+    let reconcile = collect_reconcile_only(state_dir, options).map_err(io::Error::other)?;
     let mut all_findings = reconcile.findings.clone();
     let (partitions, unreviewable) = assign_partitions_or_record_unavailable(
         options,
@@ -548,8 +620,10 @@ pub async fn execute_sweep_with_runner(
     let reviewer_outcome =
         review_partitions(authority, options, runner, reviewer_timeout, &partitions).await;
     let reviewer_findings_count = reviewer_outcome.findings.len();
-    let unreviewable = unreviewable || reviewer_outcome.unreviewable;
+    let unreviewable =
+        unreviewable || reviewer_outcome.unreviewable || reconcile.coverage_incomplete;
     all_findings.extend(reviewer_outcome.findings);
+    verify_post_run_evidence(state_dir, options, &reconcile)?;
 
     let promotion_block = super::storage::persist_for_epoch(
         authority,
@@ -558,8 +632,7 @@ pub async fn execute_sweep_with_runner(
         options.cadence,
         options.completion_epoch,
         notifier,
-    )
-    .map_err(|e| format!("persist monitor findings: {e}"))?;
+    )?;
 
     let post_run_state = classify_post_run_state(
         state_dir,
@@ -568,6 +641,11 @@ pub async fn execute_sweep_with_runner(
         promotion_block.is_some(),
         &all_findings,
     );
+
+    if post_run_state == PostRunReviewState::Passed {
+        // Recheck after persistence, immediately before the caller publishes.
+        verify_post_run_evidence(state_dir, options, &reconcile)?;
+    }
 
     Ok(ExecutedSweep {
         session_id: options.session_id.clone(),
@@ -580,18 +658,40 @@ pub async fn execute_sweep_with_runner(
     })
 }
 
+fn verify_post_run_evidence(
+    state_dir: &Path,
+    options: &SweepOptions,
+    reviewed: &ReconcileReport,
+) -> io::Result<()> {
+    if options.cadence == MonitorCadence::PostRunBlocking {
+        let latest = collect_reconcile_only(state_dir, options).map_err(io::Error::other)?;
+        if latest.evidence_digest != reviewed.evidence_digest {
+            return Err(io::Error::other(EvidenceChanged));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_session_state(state_dir: &Path, session_id: &str) -> io::Result<MonitorSessionState> {
     safe_component(session_id)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let path = state_dir.join(STATE_FILE);
     match fs::read(&path) {
         Ok(bytes) => {
-            let bookmark: MonitorSessionState = serde_json::from_slice(&bytes)?;
+            let mut bookmark: MonitorSessionState = serde_json::from_slice(&bytes)?;
             if bookmark.version != 1 || bookmark.session_id != session_id {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Invalid action monitor bookmark identity",
                 ));
+            }
+            if bookmark.disabled_ledgered
+                && bookmark.post_run_state == PostRunReviewState::Unreviewable
+                && bookmark.post_run_completed_at.is_none()
+            {
+                // Older disabled launches manufactured Unreviewable without
+                // finishing a sweep. Recover them through the skipped path.
+                bookmark.post_run_state = PostRunReviewState::Skipped;
             }
             Ok(bookmark)
         }
@@ -619,10 +719,6 @@ fn record_disabled_once(state_dir: &Path, session: &Session) {
     let Ok(mut bookmark) = load_session_state(state_dir, &session.id) else {
         return;
     };
-    let is_terminal = matches!(
-        session.state,
-        SessionState::Completed | SessionState::Closed
-    );
     let mut dirty = false;
 
     if !bookmark.disabled_ledgered {
@@ -652,13 +748,16 @@ fn record_disabled_once(state_dir: &Path, session: &Session) {
     }
 
     let epoch = completion_epoch(session);
-    if is_terminal
-        && (bookmark.post_run_state != PostRunReviewState::Unreviewable
-            || bookmark.completion_epoch != epoch)
-    {
-        bookmark.completion_epoch = epoch;
-        bookmark.post_run_state = PostRunReviewState::Unreviewable;
-        dirty = true;
+    if epoch.is_some() {
+        dirty |= reset_outdated_review(&mut bookmark, epoch);
+        if !bookmark.post_run_state.is_final()
+            && bookmark.post_run_state != PostRunReviewState::Skipped
+        {
+            bookmark.completion_epoch = epoch;
+            bookmark.post_run_state = PostRunReviewState::Skipped;
+            bookmark.post_run_attempts = 0;
+            dirty = true;
+        }
     }
 
     if dirty {

@@ -22,6 +22,7 @@ use super::storage::{
     MonitorCadence, DETERMINISTIC_REVIEWER,
 };
 use super::vendor::{ReviewAction, Vendor};
+use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -43,6 +44,8 @@ pub struct ReconcileConfig {
 /// Summary of the deterministic reconciliation pass.
 #[derive(Clone, Debug, Default)]
 pub struct ReconcileReport {
+    pub coverage_incomplete: bool,
+    pub(super) evidence_digest: [u8; 32],
     pub review_actions: Vec<ReviewAction>,
     pub findings: Vec<ActionMonitorFinding>,
     pub matched_observed_count: usize,
@@ -125,7 +128,6 @@ pub fn reconcile_session(
         ..ReconcileReport::default()
     };
 
-    let disabled_seats = collect_disabled_seats(&config.session_id, &guard.rows);
     let seat_vendors = collect_seat_vendors(&config.session_id, guard, &config.known_seat_vendors);
 
     let start = if config.cadence == MonitorCadence::InRunReportOnly
@@ -177,14 +179,7 @@ pub fn reconcile_session(
         ));
     }
 
-    reconcile_observed_actions(
-        guard,
-        observed,
-        &disabled_seats,
-        &seat_vendors,
-        config,
-        &mut report,
-    );
+    reconcile_observed_actions(guard, observed, &seat_vendors, config, &mut report);
 
     evaluate_guard_threat_model(&guard.rows[start..], config, &mut report.findings);
 
@@ -293,7 +288,6 @@ fn build_guard_call_index(session_id: &str, rows: &[GuardRow]) -> GuardCallIndex
 fn reconcile_observed_actions(
     guard: &GuardLedgerSnapshot,
     observed: &[ObservedAction],
-    disabled_seats: &HashSet<String>,
     seat_vendors: &HashMap<String, Vendor>,
     config: &ReconcileConfig,
     report: &mut ReconcileReport,
@@ -301,18 +295,22 @@ fn reconcile_observed_actions(
     let consolidated = consolidate_observations(observed, guard, seat_vendors, &config.session_id);
     let index = build_guard_call_index(&config.session_id, &guard.rows);
     let mut consumed = vec![false; guard.rows.len()];
+    let spawns = collect_spawn_modes(&config.session_id, &guard.rows);
 
     for obs in consolidated {
-        if disabled_seats.contains(&obs.norm_seat) {
-            include_disabled_action(obs, config, report);
-            continue;
+        if take_guard_match(&obs, &index, &mut consumed) {
+            report.matched_observed_count += 1;
+        } else if let Some(incarnation) = disabled_incarnation(&obs, &spawns) {
+            include_disabled_action(obs, incarnation, config, report);
+        } else {
+            reconcile_unmatched_observation(obs, &index, config, report);
         }
-        reconcile_single_observation(obs, &index, &mut consumed, config, report);
     }
 }
 
 fn include_disabled_action(
     obs: ConsolidatedObservation,
+    incarnation: &str,
     config: &ReconcileConfig,
     report: &mut ReconcileReport,
 ) {
@@ -337,7 +335,7 @@ fn include_disabled_action(
         .as_deref()
         .or_else(|| obs.source_refs.first().map(String::as_str))
         .unwrap_or("unknown");
-    let action_id = format!("disabled:{}:{key}", obs.norm_seat);
+    let action_id = format!("disabled:{}:{incarnation}:{key}", obs.norm_seat);
     if config.cadence == MonitorCadence::InRunReportOnly
         && config.reviewed_disabled_actions.contains(&action_id)
     {
@@ -362,10 +360,30 @@ fn include_disabled_action(
     });
 }
 
-fn reconcile_single_observation(
-    obs: ConsolidatedObservation,
+fn take_guard_match(
+    obs: &ConsolidatedObservation,
     index: &GuardCallIndex,
     consumed: &mut [bool],
+) -> bool {
+    let Some(cid) = obs.call_id.as_ref() else {
+        return false;
+    };
+    let key = (obs.norm_seat.clone(), cid.clone());
+    if let Some(matched) = index
+        .by_call_id
+        .get(&key)
+        .and_then(|indices| indices.iter().copied().find(|&i| !consumed[i]))
+    {
+        consumed[matched] = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn reconcile_unmatched_observation(
+    obs: ConsolidatedObservation,
+    index: &GuardCallIndex,
     config: &ReconcileConfig,
     report: &mut ReconcileReport,
 ) {
@@ -402,17 +420,6 @@ fn reconcile_single_observation(
         report.findings.push(finding);
         return;
     };
-
-    let key = (obs.norm_seat.clone(), cid.clone());
-    if let Some(matched_idx) = index
-        .by_call_id
-        .get(&key)
-        .and_then(|indices| indices.iter().copied().find(|&i| !consumed[i]))
-    {
-        consumed[matched_idx] = true;
-        report.matched_observed_count += 1;
-        return;
-    }
 
     let (category, summary) = if index.idless_seats.contains(&obs.norm_seat) {
         report.unmatchable_evidence_count += 1;
@@ -454,11 +461,46 @@ fn reconcile_single_observation(
     report.findings.push(finding);
 }
 
-fn collect_disabled_seats(session_id: &str, rows: &[GuardRow]) -> HashSet<String> {
-    rows.iter()
-        .filter(|r| r.tool == "seat_spawn" && r.reason_code == "guard_disabled_at_launch")
-        .map(|r| normalize_seat(session_id, &r.seat))
-        .collect()
+type SpawnModes<'a> = HashMap<String, Vec<(DateTime<FixedOffset>, &'a GuardRow)>>;
+
+fn collect_spawn_modes<'a>(session_id: &str, rows: &'a [GuardRow]) -> SpawnModes<'a> {
+    let mut modes: SpawnModes<'a> = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.tool == "seat_spawn" && row.session == session_id)
+    {
+        if let Ok(ts) = DateTime::parse_from_rfc3339(&row.ts) {
+            modes
+                .entry(normalize_seat(session_id, &row.seat))
+                .or_default()
+                .push((ts, row));
+        }
+    }
+    modes
+}
+
+fn disabled_incarnation<'a>(
+    obs: &ConsolidatedObservation,
+    modes: &SpawnModes<'a>,
+) -> Option<&'a str> {
+    let at = DateTime::parse_from_rfc3339(&obs.ts).ok()?;
+    let mut preceding = modes
+        .get(&obs.norm_seat)?
+        .iter()
+        .filter(|(start, _)| *start <= at);
+    let (start, row) = preceding.next_back()?;
+    if *start == at
+        || preceding.any(|(earlier, _)| earlier >= start)
+        || row.rule_id != "managed_spawn_v1"
+        || row.reason_code != "guard_disabled_at_launch"
+        || row.decision != "allow"
+        || Vendor::parse(&row.vendor) != obs.vendor
+    {
+        return None;
+    }
+    row.call_id
+        .as_deref()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
 fn collect_seat_vendors(
@@ -533,7 +575,7 @@ fn evaluate_guard_threat_model(
                 &row.vendor,
                 DETERMINISTIC_REVIEWER,
                 format!("Seat '{}' launched with HIVE_TOOL_GUARD=off", row.seat),
-                "rule=launch_override reason=guard_disabled_at_launch",
+                format!("rule={} reason=guard_disabled_at_launch", row.rule_id),
                 config.cadence,
             ));
             continue;
@@ -668,6 +710,14 @@ fn check_seat_scope(
 
     let (severity, summary, evidence) = match row.scope.as_deref() {
         Some("in_worktree") => return,
+        Some("state_dir")
+            if row.session == config.session_id
+                && row.rule_id == "role_state_write"
+                && matches!(normalize_seat(&config.session_id, &row.seat).as_str(),
+                    "master-planner" | "queen") =>
+        {
+            return;
+        }
         Some(scope @ ("outside_worktree" | "state_dir" | "mixed")) => (
             FindingSeverity::Serious,
             format!(

@@ -13,13 +13,13 @@
 //!   of session, cadence, actor seat/vendor, and reviewer vendor (E-4), failing
 //!   closed on malformed, unknown-action, out-of-partition, or self-graded output.
 
+use super::reviewer_auth::{self, CLAUDE_SETTING_SOURCES, CODEX_AUTH_CONFIG};
 use super::storage::{
     build_finding, scrub_secret_text, ActionMonitorFinding, FindingCategory, FindingSeverity,
     MonitorCadence,
 };
 use super::vendor::{MonitorPartition, ReviewAction, Vendor};
 use crate::adapters::agy_spawn_env;
-use crate::adapters::wsl::is_parent_session_env;
 use crate::cli::{agent_store, CliRegistry};
 use crate::process::hide_std_console_window;
 use crate::transport::codex::client::resolve_executable;
@@ -220,11 +220,11 @@ pub fn build_read_only_launch_command(
         Vendor::Codex => {
             let store_id = format!("{session_id}-monitor-{}", vendor.as_str());
             let store_dir = agent_store::store_dir_for(&store_id);
-            let mut args = vec![
-                "exec".to_string(),
-                "-s".to_string(),
-                "read-only".to_string(),
-            ];
+            let mut args: Vec<String> = CODEX_AUTH_CONFIG
+                .into_iter()
+                .chain(["exec", "-s", "read-only"])
+                .map(str::to_owned)
+                .collect();
             args.extend(agent_store::isolation_args(binary, &store_dir));
             if let Some(m) = model {
                 args.push("-m".to_string());
@@ -266,7 +266,7 @@ pub fn build_read_only_launch_command(
             args.extend([
                 "--strict-mcp-config".into(),
                 "--setting-sources".into(),
-                "user".into(),
+                CLAUDE_SETTING_SOURCES.into(),
                 "--mcp-config".into(),
                 r#"{"mcpServers":{}}"#.into(),
                 "--tools".into(),
@@ -295,7 +295,20 @@ pub async fn run_monitor_command(
     spec: &MonitorLaunchCommand,
     timeout: Duration,
 ) -> io::Result<MonitorRunOutput> {
-    run_monitor_command_with(spec, timeout, spawn_monitor).await
+    run_verified_monitor_command(spec, timeout, spawn_monitor).await
+}
+
+pub(super) async fn run_verified_monitor_command(
+    spec: &MonitorLaunchCommand,
+    timeout: Duration,
+    spawn: impl Fn(&MonitorLaunchCommand) -> io::Result<SpawnedReviewer>,
+) -> io::Result<MonitorRunOutput> {
+    let probe = reviewer_auth::subscription_probe(spec)?;
+    let status = run_monitor_command_with(&probe, timeout.min(Duration::from_secs(10)), &spawn)
+        .await
+        .map_err(|_| reviewer_auth::unavailable(spec.reviewer_vendor))?;
+    reviewer_auth::verify_subscription(&status)?;
+    run_monitor_command_with(spec, timeout, spawn).await
 }
 
 pub(super) async fn run_monitor_command_with(
@@ -308,8 +321,14 @@ pub(super) async fn run_monitor_command_with(
     let stdout = ChildStdout::from_std(child.process.stdout.take().ok_or_else(missing_pipe)?)?;
     let stderr = ChildStderr::from_std(child.process.stderr.take().ok_or_else(missing_pipe)?)?;
     let send_brief = async move {
-        stdin.write_all(spec.stdin.as_bytes()).await?;
-        stdin.shutdown().await
+        let result = async {
+            stdin.write_all(spec.stdin.as_bytes()).await?;
+            // Windows process stdin can buffer writes before performing pipe I/O.
+            stdin.flush().await?;
+            stdin.shutdown().await
+        }
+        .await;
+        ignore_broken_pipe(result)
     };
     let result = tokio::time::timeout(timeout, async {
         tokio::try_join!(
@@ -345,6 +364,13 @@ pub(super) async fn run_monitor_command_with(
     })
 }
 
+fn ignore_broken_pipe(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 fn missing_pipe() -> io::Error {
     io::Error::other("Reviewer process is missing a redirected stream")
 }
@@ -376,12 +402,14 @@ pub(super) fn spawn_monitor(spec: &MonitorLaunchCommand) -> io::Result<SpawnedRe
 
     for (key, _) in std::env::vars_os() {
         let key_str = key.to_string_lossy();
-        if is_parent_session_env(&key_str) || key_str.to_ascii_uppercase().starts_with("HIVE_") {
+        if reviewer_auth::remove_reviewer_env(&key_str) {
             cmd.env_remove(&key);
         }
     }
     for (k, v) in &spec.env {
-        cmd.env(k, v);
+        if !reviewer_auth::remove_reviewer_env(k) {
+            cmd.env(k, v);
+        }
     }
 
     let process = cmd.spawn()?;

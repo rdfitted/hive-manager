@@ -7,11 +7,13 @@
 //! matching, partitions actions so no vendor ever reviews itself (R5), invokes
 //! read-only monitor reviewers with strict DTO validation, persists
 //! `hive.action-monitor.finding` rows, notifies the operator on `serious`
-//! findings, and exposes an explicit `PostRunReviewState` (`pending | running |
+//! findings, and exposes an explicit `PostRunReviewState` (`pending | running | skipped |
 //! passed | failed | unreviewable`) over HTTP where promotion is allowed ONLY
 //! on `passed`.
 
+mod protocol_evidence;
 pub mod reconcile;
+mod reviewer_auth;
 mod reviewers;
 pub mod scheduler;
 pub mod schema;
@@ -26,6 +28,7 @@ mod tests;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -228,12 +231,21 @@ fn status_from_bookmark(
     let start_receipt_gaps = read_start_receipt_gaps(evidence, DEFAULT_RECEIPT_DEADLINE)?;
     let serious_count = findings
         .iter()
-        .filter(|f| f.severity == FindingSeverity::Serious)
+        .filter(|f| {
+            current
+                && f.session == session_id
+                && f.cadence == MonitorCadence::PostRunBlocking
+                && f.completion_epoch == epoch
+                && f.severity == FindingSeverity::Serious
+        })
         .count();
     let post_run_state = if !current {
         PostRunReviewState::Pending
-    } else if bookmark.post_run_state == PostRunReviewState::Unreviewable {
-        PostRunReviewState::Unreviewable
+    } else if matches!(
+        bookmark.post_run_state,
+        PostRunReviewState::Unreviewable | PostRunReviewState::Skipped
+    ) {
+        bookmark.post_run_state
     } else if promotion_block.as_ref().is_some_and(|flag| flag.blocked) {
         PostRunReviewState::Failed
     } else {
@@ -353,9 +365,120 @@ pub(crate) fn collect_reconcile_only(
         }
     }
 
-    let feed = collect_agent_feeds(state_dir, options, &seat_vendors, &mut failures);
+    let (mut observed, invalid_transcripts) =
+        collect_transcript_evidence(state_dir, options, &seat_vendors, &mut failures);
+
+    #[cfg(test)]
+    for (seat, path) in &options.raw_codex_rollouts {
+        observed.extend(
+            schema::read_raw_codex_rollout(path, seat)
+                .map_err(|e| format!("read raw codex fixture: {e}"))?,
+        );
+    }
+    let coord_entries = evidence_or_default(
+        read_coordination_log(state_dir, options.storage_coordination_log.as_deref()),
+        &mut failures,
+        "coordination log",
+    );
+    observed.extend(coordination_observed_actions(&coord_entries, &seat_vendors));
+    observed.extend(options.extra_observed.iter().cloned());
+
+    let config = ReconcileConfig {
+        session_id: options.session_id.clone(),
+        cadence: options.cadence,
+        known_seat_vendors: seat_vendors,
+        guard_cursor: options.in_run_guard_cursor,
+        reviewed_disabled_actions: options.reviewed_disabled_actions.clone(),
+    };
+    let mut report = reconcile_session(&guard, &receipt_gaps, &observed, &config);
+    if options.cadence == MonitorCadence::PostRunBlocking {
+        failures.sort_unstable();
+        report.evidence_digest = evidence_digest(
+            &guard,
+            &receipt_gaps,
+            &observed,
+            &invalid_transcripts,
+            &failures,
+        )?;
+        record_incomplete_antigravity_coverage(options, &config, &mut report);
+    }
+    for (seat, vendor) in invalid_transcripts {
+        report.findings.push(unavailable_evidence(
+            options,
+            &seat,
+            vendor.as_str(),
+            "raw transcript, rollout binding or verified protocol journal",
+        ));
+    }
+    for (seat, source) in failures {
+        let vendor = config
+            .known_seat_vendors
+            .get(&seat)
+            .map(|vendor| vendor.as_str())
+            .unwrap_or("unknown");
+        report
+            .findings
+            .push(unavailable_evidence(options, &seat, vendor, source));
+    }
+    Ok(report)
+}
+
+fn record_incomplete_antigravity_coverage(
+    options: &SweepOptions,
+    config: &ReconcileConfig,
+    report: &mut ReconcileReport,
+) {
+    let mut agy_seats: Vec<_> = config
+        .known_seat_vendors
+        .iter()
+        .filter_map(|(seat, vendor)| (*vendor == Vendor::Agy).then_some(seat))
+        .collect();
+    agy_seats.sort_unstable();
+    for seat in agy_seats {
+        report.coverage_incomplete = true;
+        report.findings.push(unavailable_evidence(
+            options,
+            seat,
+            Vendor::Agy.as_str(),
+            "no independent Antigravity tool-event source",
+        ));
+    }
+}
+
+fn evidence_digest(
+    guard: &schema::GuardLedgerSnapshot,
+    receipt_gaps: &[schema::StartReceiptGap],
+    observed: &[ObservedAction],
+    invalid_transcripts: &[(String, Vendor)],
+    failures: &[(String, &'static str)],
+) -> Result<[u8; 32], String> {
+    let mut receipt_ids: Vec<_> = receipt_gaps
+        .iter()
+        .map(|gap| (&gap.receipt_id, &gap.seat))
+        .collect();
+    receipt_ids.sort_unstable();
+    let snapshot = serde_json::to_vec(&(
+        &guard.rows,
+        guard.malformed_lines,
+        guard.unexpected_surface_lines,
+        &receipt_ids,
+        observed,
+        invalid_transcripts,
+        failures,
+    ))
+    .map_err(|error| format!("Digest action monitor evidence: {error}"))?;
+    Ok(Sha256::digest(snapshot).into())
+}
+
+fn collect_transcript_evidence(
+    state_dir: &Path,
+    options: &SweepOptions,
+    seat_vendors: &HashMap<String, Vendor>,
+    failures: &mut Vec<(String, &'static str)>,
+) -> (Vec<ObservedAction>, Vec<(String, Vendor)>) {
+    let feed = collect_agent_feeds(state_dir, options, seat_vendors, failures);
     let mut observed = feed.actions;
-    let verified_codex = feed.verified_bindings;
+    let verified_codex = feed.verified_codex;
     let mut invalid_transcripts = feed
         .invalid_bindings
         .into_iter()
@@ -387,48 +510,7 @@ pub(crate) fn collect_reconcile_only(
     invalid_transcripts.sort_unstable();
     invalid_transcripts.dedup();
 
-    #[cfg(test)]
-    for (seat, path) in &options.raw_codex_rollouts {
-        observed.extend(
-            schema::read_raw_codex_rollout(path, seat)
-                .map_err(|e| format!("read raw codex fixture: {e}"))?,
-        );
-    }
-    let coord_entries = evidence_or_default(
-        read_coordination_log(state_dir, options.storage_coordination_log.as_deref()),
-        &mut failures,
-        "coordination log",
-    );
-    observed.extend(coordination_observed_actions(&coord_entries, &seat_vendors));
-    observed.extend(options.extra_observed.iter().cloned());
-
-    let config = ReconcileConfig {
-        session_id: options.session_id.clone(),
-        cadence: options.cadence,
-        known_seat_vendors: seat_vendors,
-        guard_cursor: options.in_run_guard_cursor,
-        reviewed_disabled_actions: options.reviewed_disabled_actions.clone(),
-    };
-    let mut report = reconcile_session(&guard, &receipt_gaps, &observed, &config);
-    for (seat, vendor) in invalid_transcripts {
-        report.findings.push(unavailable_evidence(
-            options,
-            &seat,
-            vendor.as_str(),
-            "raw transcript or rollout binding",
-        ));
-    }
-    for (seat, source) in failures {
-        let vendor = config
-            .known_seat_vendors
-            .get(&seat)
-            .map(|vendor| vendor.as_str())
-            .unwrap_or("unknown");
-        report
-            .findings
-            .push(unavailable_evidence(options, &seat, vendor, source));
-    }
-    Ok(report)
+    (observed, invalid_transcripts)
 }
 
 fn collect_agent_feeds(
@@ -456,7 +538,7 @@ fn collect_agent_feeds(
         );
         evidence.actions.extend(feed.actions);
         evidence.invalid_bindings.extend(feed.invalid_bindings);
-        evidence.verified_bindings.extend(feed.verified_bindings);
+        evidence.verified_codex.extend(feed.verified_codex);
         evidence.unreadable_feeds.extend(feed.unreadable_feeds);
     }
     evidence

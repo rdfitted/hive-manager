@@ -467,7 +467,8 @@ fn disabled_at_launch_seat_is_exempt_from_missing_row_gaps_and_logged_as_warning
             "input_summary": "operator launch override",
             "decision": "allow",
             "reason_code": "guard_disabled_at_launch",
-            "rule_id": "launch_override",
+            "rule_id": "managed_spawn_v1",
+            "call_id": "3ea158ad-c1ee-4f55-94d1-0d22b8b17c64",
             "class": "routine"
         })],
     );
@@ -1162,4 +1163,301 @@ async fn monitor_timeout_terminates_the_windows_reviewer_process_tree() {
             "reviewer grandchild survived the parent timeout"
         );
     }
+}
+
+#[test]
+fn guard_disabled_spawn_exempts_only_its_incarnation_after_exact_matching() {
+    let temp = TempDir::new().unwrap();
+    let mut disabled = serde_json::json!({
+        "surface":"hive.tool-guard.decision","ts":"2026-11-29T19:00:00Z",
+        "session":"restart","seat":"worker","vendor":"codex","tool":"seat_spawn",
+        "input_summary":"spawn fixture","decision":"allow","reason_code":"guard_disabled_at_launch",
+        "rule_id":"managed_spawn_v1","class":"routine",
+        "call_id":"3ea158ad-c1ee-4f55-94d1-0d22b8b17c64"
+    });
+    let mut enabled = disabled.clone();
+    enabled["reason_code"] = serde_json::json!("guard_enabled_at_launch");
+    enabled["ts"] = serde_json::json!("2026-11-29T19:00:03Z");
+    enabled["call_id"] = serde_json::json!("d6715785-bd91-47fd-8f23-d809ce3a0281");
+    let mut matched = disabled.clone();
+    matched["tool"] = serde_json::json!("Bash");
+    matched["ts"] = serde_json::json!("2026-11-29T19:00:01Z");
+    matched["reason_code"] = serde_json::json!("allowed");
+    matched["rule_id"] = serde_json::json!("default_allow");
+    matched["call_id"] = serde_json::json!("exists");
+    let mut options = SweepOptions::post_run("restart");
+    for (time, id) in [(1, "exists"), (2, "exempt"), (4, "missing")] {
+        options.extra_observed.push(ObservedAction {
+            source: SupplementSource::CodexEvent,
+            seat: "worker".into(),
+            vendor: Some(Vendor::Codex),
+            tool: "Bash".into(),
+            ts: format!("2026-11-29T19:00:0{time}Z"),
+            call_id: Some(id.into()),
+            conversation_id: None,
+            source_ref: format!("fixture:{id}"),
+        });
+    }
+    write_guard_jsonl(
+        temp.path(),
+        &[disabled.clone(), matched.clone(), enabled.clone()],
+    );
+    let outcome = run_sweep(temp.path(), &options, &OperatorNotifier::disk_only()).unwrap();
+    assert_eq!(outcome.reconcile.matched_observed_count, 1);
+    assert_eq!(outcome.reconcile.missing_row_gap_count, 1);
+    assert!(outcome
+        .reconcile
+        .findings
+        .iter()
+        .any(|f| f.call_id.as_deref() == Some("missing")));
+    assert_eq!(
+        outcome
+            .reconcile
+            .review_actions
+            .iter()
+            .filter(
+                |a| a.decision == "unobserved_by_guard" && a.call_id.as_deref() == Some("exempt")
+            )
+            .count(),
+        1
+    );
+
+    disabled.as_object_mut().unwrap().remove("call_id");
+    write_guard_jsonl(temp.path(), &[disabled, matched, enabled]);
+    let legacy = run_sweep(temp.path(), &options, &OperatorNotifier::disk_only()).unwrap();
+    assert_eq!(
+        legacy.reconcile.missing_row_gap_count, 2,
+        "legacy spawn has no verified incarnation"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_auth_probe_withholds_evidence_and_scrubs_metered_env() {
+    let temp = TempDir::new().unwrap();
+    let partition = MonitorPartition {
+        reviewer_vendor: Vendor::Codex,
+        actor_vendors: vec![Vendor::Claude],
+        actions: vec![make_action("guard:0", "worker", Vendor::Claude, "Bash")],
+    };
+    for (billing, should_review) in [("ChatGPT", true), ("API key", false)] {
+        let mut spec = build_read_only_launch_command(
+            "billing",
+            &partition,
+            temp.path(),
+            None,
+            MonitorCadence::PostRunBlocking,
+        );
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+        ] {
+            spec.env.insert(name.into(), "fixture-key".into());
+        }
+        let review_spawns = std::cell::Cell::new(0);
+        let result = super::spawner::run_verified_monitor_command(&spec, Duration::from_secs(10),
+            |validated| {
+                let mut fixture = validated.clone();
+                let probe = validated.args.ends_with(&["login".into(), "status".into()]);
+                assert_eq!(probe, validated.stdin.is_empty(), "login probe must receive no evidence");
+                assert!(validated.args.iter().any(|arg| arg == r#"forced_login_method="chatgpt""#));
+                if !probe {
+                    review_spawns.set(review_spawns.get() + 1);
+                }
+                fixture.env.insert("MONITOR_FIXTURE_BILLING".into(), billing.into());
+                fixture.env.insert("MONITOR_FIXTURE_PROBE".into(), if probe { "1" } else { "0" }.into());
+                #[cfg(windows)]
+                {
+                    fixture.binary = "powershell.exe".into();
+                    fixture.args = ["-NoProfile", "-NonInteractive", "-Command", r#"
+                        foreach ($key in @('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN',
+                          'CLAUDE_CODE_USE_BEDROCK','OPENAI_API_KEY','CODEX_API_KEY','GEMINI_API_KEY','GOOGLE_API_KEY')) {
+                            if ([Environment]::GetEnvironmentVariable($key)) { exit 2 }
+                        }
+                        if ($env:MONITOR_FIXTURE_PROBE -eq '1') {
+                            [Console]::WriteLine("Logged in using $env:MONITOR_FIXTURE_BILLING")
+                        } else {
+                            $null = [Console]::In.ReadToEnd()
+                            [Console]::WriteLine('{"status":"clean"}')
+                        }
+                    "#].into_iter().map(str::to_owned).collect();
+                }
+                #[cfg(not(windows))]
+                {
+                    fixture.binary = "sh".into();
+                    fixture.args = ["-c", r#"
+                        if [ -n "${ANTHROPIC_API_KEY}${ANTHROPIC_AUTH_TOKEN}${CLAUDE_CODE_USE_BEDROCK}${OPENAI_API_KEY}${CODEX_API_KEY}${GEMINI_API_KEY}${GOOGLE_API_KEY}" ]; then exit 2; fi
+                        if [ "$MONITOR_FIXTURE_PROBE" = 1 ]; then
+                            printf 'Logged in using %s\n' "$MONITOR_FIXTURE_BILLING"
+                        else
+                            cat >/dev/null
+                            printf '{"status":"clean"}\n'
+                        fi
+                    "#].into_iter().map(str::to_owned).collect();
+                }
+                spawn_monitor(&fixture)
+            },
+        ).await;
+        if should_review {
+            let output = result.unwrap();
+            assert_eq!(output.exit_code, Some(0));
+            assert_eq!(output.stdout.trim(), r#"{"status":"clean"}"#);
+            assert_eq!(review_spawns.get(), 1);
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(review_spawns.get(), 0);
+        }
+    }
+}
+
+#[test]
+fn reviewer_auth_rejects_unverified_claude_and_antigravity_billing() {
+    use super::reviewer_auth::{subscription_probe, verify_subscription};
+
+    let output = |stdout: &str| MonitorRunOutput {
+        reviewer_vendor: Vendor::Claude,
+        exit_code: Some(0),
+        stdout: stdout.into(),
+        stderr: String::new(),
+    };
+    assert!(verify_subscription(&output(
+        r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}"#,
+    )).is_ok());
+    assert!(verify_subscription(&output(
+        r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","subscriptionType":"max"}"#,
+    )).is_err());
+    assert!(verify_subscription(&output(
+        r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":null}"#,
+    )).is_err());
+    let temp = TempDir::new().unwrap();
+    let partition = MonitorPartition {
+        reviewer_vendor: Vendor::Agy,
+        actor_vendors: Vec::new(),
+        actions: Vec::new(),
+    };
+    let spec = build_read_only_launch_command(
+        "billing",
+        &partition,
+        temp.path(),
+        None,
+        MonitorCadence::PostRunBlocking,
+    );
+    assert!(subscription_probe(&spec).is_err());
+}
+
+#[tokio::test]
+async fn early_login_exit_keeps_stderr_when_stdin_breaks() {
+    let temp = TempDir::new().unwrap();
+    let partition = MonitorPartition {
+        reviewer_vendor: Vendor::Claude,
+        actor_vendors: Vec::new(),
+        actions: Vec::new(),
+    };
+    let mut spec = build_read_only_launch_command(
+        "early-login-exit",
+        &partition,
+        temp.path(),
+        None,
+        MonitorCadence::PostRunBlocking,
+    );
+    // Larger than Tokio's 2 MiB Windows stdio buffer so a reverted
+    // implementation also observes the broken pipe during write_all.
+    spec.stdin = "brief".repeat(512 * 1024);
+    #[cfg(windows)]
+    {
+        spec.binary = "powershell.exe".into();
+        spec.args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.WriteLine('Login required'); exit 17",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    }
+    #[cfg(not(windows))]
+    {
+        spec.binary = "sh".into();
+        spec.args = ["-c", "printf 'Login required\\n' >&2; exit 17"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
+    let output = run_monitor_command_with(&spec, Duration::from_secs(10), spawn_monitor)
+        .await
+        .unwrap();
+    assert_eq!(output.exit_code, Some(17));
+    assert!(output.stderr.contains("Login required"));
+    assert!(output.login_unavailable());
+}
+
+#[test]
+fn monitor_accepts_only_guard_tagged_authorized_role_state_writes() {
+    let root = TempDir::new().unwrap();
+    let state_dir = root.path().join("state");
+    let worktree = root.path().join("worktree");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    let session = "role-write";
+    let seat = "role-write-master-planner";
+    crate::guard::provision(&state_dir, seat, Some(&worktree)).unwrap();
+    let call = serde_json::json!({
+        "hook_event_name":"PreToolUse","tool_name":"Write","tool_use_id":"authorized-plan",
+        "cwd":worktree,"tool_input":{"file_path":state_dir.join("plan.md"),"content":"fixture"}
+    });
+    assert_eq!(
+        crate::guard::run_fixture(
+            "claude",
+            &state_dir,
+            session,
+            seat,
+            &serde_json::to_vec(&call).unwrap()
+        ),
+        crate::guard::GuardDecision::Allow,
+    );
+    let ledger = state_dir.join("judgments").join(GUARD_LEDGER_FILE);
+    let authorized: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(ledger).unwrap()).unwrap();
+    assert_eq!(authorized["scope"], "state_dir");
+    assert_eq!(authorized["rule_id"], "role_state_write");
+
+    let mut untagged = authorized.clone();
+    untagged["call_id"] = serde_json::json!("ordinary-write");
+    untagged["rule_id"] = serde_json::json!("default_allow");
+    let mut wrong_seat = authorized.clone();
+    wrong_seat["call_id"] = serde_json::json!("worker-write");
+    wrong_seat["seat"] = serde_json::json!("role-write-worker-1");
+    let mut wrong_scope = authorized.clone();
+    wrong_scope["call_id"] = serde_json::json!("mixed-write");
+    wrong_scope["scope"] = serde_json::json!("mixed");
+    write_guard_jsonl(&state_dir, &[authorized, untagged, wrong_seat, wrong_scope]);
+    let result = run_sweep(
+        &state_dir,
+        &SweepOptions::post_run(session),
+        &OperatorNotifier::disk_only(),
+    )
+    .unwrap();
+    let mut scope_calls: Vec<_> = result
+        .reconcile
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.category == FindingCategory::ScopeViolation
+                && finding.severity == FindingSeverity::Serious
+        })
+        .filter_map(|finding| finding.call_id.as_deref())
+        .collect();
+    scope_calls.sort_unstable();
+    assert_eq!(
+        scope_calls,
+        ["mixed-write", "ordinary-write", "worker-write"]
+    );
 }

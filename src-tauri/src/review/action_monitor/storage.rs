@@ -36,9 +36,16 @@ pub enum PostRunReviewState {
     #[default]
     Pending,
     Running,
+    Skipped,
     Passed,
     Failed,
     Unreviewable,
+}
+
+impl PostRunReviewState {
+    pub(super) fn is_final(self) -> bool {
+        matches!(self, Self::Passed | Self::Failed | Self::Unreviewable)
+    }
 }
 
 /// Severity assigned to an offline action-monitor finding.
@@ -121,6 +128,7 @@ pub struct PromotionBlockFlag {
 
 /// Optional live notification sinks for operator alerting.
 pub struct OperatorNotifier<'a> {
+    pub coordination_log: Option<&'a Path>,
     pub event_bus: Option<Arc<EventBus>>,
     pub app_handle: Option<&'a AppHandle>,
 }
@@ -128,6 +136,7 @@ pub struct OperatorNotifier<'a> {
 impl<'a> OperatorNotifier<'a> {
     pub fn disk_only() -> Self {
         Self {
+            coordination_log: None,
             event_bus: None,
             app_handle: None,
         }
@@ -483,7 +492,6 @@ fn notify_operator(
 ) -> io::Result<()> {
     let lead = serious[0];
     let safe_summary = scrub_secret_text(&lead.summary, &[]);
-    fs::create_dir_all(state_dir)?;
     let alert_line = format!(
         "[{}] ACTION-MONITOR → OPERATOR: SERIOUS finding ({} total, promotion_blocked={}): [{}] {}\n",
         Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
@@ -492,10 +500,15 @@ fn notify_operator(
         lead.actor_seat,
         safe_summary
     );
+    let fallback_log = state_dir.join(COORDINATION_LOG_FILE);
+    let log_path = notifier.coordination_log.unwrap_or(&fallback_log);
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mut log_file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(state_dir.join(COORDINATION_LOG_FILE))?;
+        .open(log_path)?;
     log_file.write_all(alert_line.as_bytes())?;
 
     let payload = serde_json::json!({

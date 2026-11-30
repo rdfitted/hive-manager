@@ -68,10 +68,11 @@ pub(super) async fn review_partitions(
         let mut chunks = chunks.into_iter();
         while let Some(chunk) = chunks.next() {
             let output = review_chunk(authority, options, runner, timeout, &chunk).await;
-            if output
-                .as_ref()
-                .is_ok_and(MonitorRunOutput::login_unavailable)
-            {
+            let auth_unavailable = match &output {
+                Ok(output) => output.login_unavailable(),
+                Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
+            };
+            if auth_unavailable {
                 pool.retain(|vendor| *vendor != chunk.reviewer_vendor);
                 pending.push_front(chunk);
                 pending.extend(chunks);

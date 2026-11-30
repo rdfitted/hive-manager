@@ -8,6 +8,7 @@
 //! metadata (`source`, `seat`, `vendor`, `tool`, `ts`, `call_id`, `source_ref`)
 //! and NEVER copy raw command lines or tool arguments into `ObservedAction`.
 
+use super::protocol_evidence::read_codex_protocol_seats;
 use super::vendor::Vendor;
 use crate::transport::codex_rollout_source::{load_binding, CodexRolloutSource};
 use crate::transport::feed::{contained_file, safe_component};
@@ -355,13 +356,15 @@ pub(super) struct CodexSeatIdentity {
     pub cwd: PathBuf,
     pub key: String,
     pub spawned_at: DateTime<Utc>,
+    pub protocol_thread: Option<String>,
+    pub registered_protocol: bool,
 }
 
 #[derive(Default)]
 pub(super) struct AgentFeedEvidence {
     pub actions: Vec<ObservedAction>,
     pub invalid_bindings: Vec<String>,
-    pub verified_bindings: HashSet<String>,
+    pub verified_codex: HashSet<String>,
     pub unreadable_feeds: Vec<String>,
 }
 
@@ -383,6 +386,11 @@ pub(super) fn read_agent_feed_actions(
         Err(err) => return Err(err),
     };
     let mut evidence = AgentFeedEvidence::default();
+    let protocol_seats = if include_bindings {
+        read_codex_protocol_seats(session_dir, codex_seats, &mut evidence)
+    } else {
+        HashSet::new()
+    };
     let mut paths = Vec::new();
     for entry in entries {
         match entry {
@@ -397,6 +405,9 @@ pub(super) fn read_agent_feed_actions(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
+        if protocol_seats.contains(seat) {
+            continue;
+        }
         match path.extension().and_then(|e| e.to_str()) {
             Some("jsonl") => {
                 let content = contained_file(session_dir, &path)
@@ -415,7 +426,7 @@ pub(super) fn read_agent_feed_actions(
                 match read_bound_codex_rollout(session_dir, &path, seat, codex_root, codex_seats) {
                     Ok(actions) => {
                         evidence.actions.extend(actions);
-                        evidence.verified_bindings.insert(seat.into());
+                        evidence.verified_codex.insert(seat.into());
                     }
                     Err(_) => evidence.invalid_bindings.push(seat.into()),
                 }
