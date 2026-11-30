@@ -71,6 +71,14 @@ pub fn timestamp() -> String {
 }
 
 pub fn append(state_dir: &Path, row: &DecisionRow) -> io::Result<()> {
+    append_until(state_dir, row, Instant::now() + LOCK_WAIT)
+}
+
+pub(super) fn append_until(
+    state_dir: &Path,
+    row: &DecisionRow,
+    deadline: Instant,
+) -> io::Result<()> {
     if row.surface != SURFACE {
         return Err(invalid("unexpected guard ledger surface"));
     }
@@ -81,7 +89,7 @@ pub fn append(state_dir: &Path, row: &DecisionRow) -> io::Result<()> {
         return Err(invalid("guard ledger row exceeds size limit"));
     }
     line.push(b'\n');
-    let _lock = acquire_lock(&directory.join("tool-guard.jsonl.lock"))?;
+    let _lock = acquire_lock(&directory.join("tool-guard.jsonl.lock"), deadline)?;
     let mut ledger = OpenOptions::new()
         .create(true)
         .append(true)
@@ -90,26 +98,27 @@ pub fn append(state_dir: &Path, row: &DecisionRow) -> io::Result<()> {
     ledger.sync_data()
 }
 
-fn acquire_lock(path: &Path) -> io::Result<File> {
+fn acquire_lock(path: &Path, deadline: Instant) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    let start = Instant::now();
-    loop {
+    while Instant::now() < deadline {
         match FileExt::try_lock_exclusive(&lock) {
             Ok(()) => return Ok(lock),
-            Err(error)
-                if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                    && start.elapsed() < LOCK_WAIT =>
-            {
-                thread::sleep(Duration::from_millis(2))
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(2)));
             }
             Err(error) => return Err(error),
         }
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "guard ledger lock deadline",
+    ))
 }
 
 pub fn record_disabled_spawn(

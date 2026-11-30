@@ -2,11 +2,13 @@
 
 use super::call::{Access, Call, Input};
 use super::command::Segment;
-use super::paths::{components, within, Target};
+use super::paths::{components, shell_reference_only, within, Target};
+use super::session_io::SeatContext;
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
+use std::cell::OnceCell;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +26,12 @@ pub(super) struct Rule {
     predicate: Predicate,
     pub action: GuardDecision,
     pub message: String,
+}
+
+pub(super) struct Evaluated<'a> {
+    pub rule: &'a Rule,
+    pub rule_id: &'a str,
+    pub scope: Option<DecisionScope>,
 }
 
 #[derive(Deserialize)]
@@ -91,21 +99,26 @@ impl Policy {
         seat: &SeatState,
         state_dir: &Path,
     ) -> Result<&Rule, &'static str> {
-        self.decide_with_scope(call, seat, state_dir)
-            .map(|(rule, _)| rule)
+        let identity = SeatContext {
+            session: "",
+            seat: "",
+            state_dir,
+        };
+        self.decide_with_scope(call, seat, &identity)
+            .map(|decision| decision.rule)
     }
 
     pub fn decide_with_scope(
         &self,
         call: &Call,
         seat: &SeatState,
-        state_dir: &Path,
-    ) -> Result<(&Rule, Option<DecisionScope>), &'static str> {
+        identity: &SeatContext<'_>,
+    ) -> Result<Evaluated<'_>, &'static str> {
         let segments = match &call.input {
             Input::Command(command) => Segment::parse(command)?,
             _ => Vec::new(),
         };
-        let (mut evaluated, unresolved) = command_targets(&segments, &call.cwd, seat);
+        let mut observed = command_targets(&segments, &call.cwd, seat);
         let (paths, optional, references) = match &call.input {
             Input::Paths(paths) => (paths.as_slice(), false, [].as_slice()),
             Input::Command(_) => ([].as_slice(), false, [].as_slice()),
@@ -115,21 +128,21 @@ impl Policy {
                 input.references.as_slice(),
             ),
         };
-        evaluated.extend(paths.iter().filter_map(|raw| {
+        observed.targets.extend(paths.iter().filter_map(|raw| {
             let target = evaluate_target(raw, &call.cwd, seat);
             (!optional || target.is_resolved()).then_some((target, call.access))
         }));
-        let references: Vec<_> = references
-            .iter()
-            .map(|raw| Target::rejected(raw, &call.cwd, seat))
-            .collect();
+        observed.references.extend(
+            references
+                .iter()
+                .map(|raw| (Target::rejected(raw, &call.cwd, seat), call.access)),
+        );
         let context = EvalContext {
             seat,
-            state_dir,
-            targets: &evaluated,
-            references: &references,
-            reference_access: call.access,
+            identity,
+            observed: &observed,
             segments: &segments,
+            broker_roots: OnceCell::new(),
         };
         for class in [DecisionClass::Tripwire, DecisionClass::Routine] {
             for rule in self
@@ -138,44 +151,58 @@ impl Policy {
                 .filter(|rule| rule.class == class && rule.action == GuardDecision::Deny)
             {
                 if rule.predicate.matches(&context) {
-                    return Ok((rule, context.scope()));
+                    return Ok(context.evaluated(rule));
                 }
             }
         }
         if segments.iter().any(Segment::ambiguous) {
             return Err("command_ambiguous");
         }
-        if unresolved || evaluated.iter().any(|(target, _)| !target.is_resolved()) {
+        if observed.unresolved
+            || observed
+                .targets
+                .iter()
+                .any(|(target, _)| !target.is_resolved())
+        {
             return Err("path_unresolved");
         }
         let rule = self.rules.last().ok_or("policy_invalid")?;
-        Ok((rule, context.scope()))
+        Ok(context.evaluated(rule))
     }
 }
 
-fn command_targets(
-    segments: &[Segment],
-    cwd: &Path,
-    seat: &SeatState,
-) -> (Vec<(Target, Access)>, bool) {
+#[derive(Default)]
+struct ObservedPaths {
+    targets: Vec<(Target, Access)>,
+    references: Vec<(Target, Access)>,
+    unresolved: bool,
+}
+
+fn command_targets(segments: &[Segment], cwd: &Path, seat: &SeatState) -> ObservedPaths {
     let mut directories = vec![cwd.to_path_buf()];
-    let mut targets = Vec::new();
-    let mut unresolved = false;
+    let mut observed = ObservedPaths::default();
     for segment in segments {
         if segment.changes_directory() {
-            unresolved |=
+            observed.unresolved |=
                 !add_possible_directories(&mut directories, segment.directory_operand(), seat);
             continue;
         }
         for directory in &directories {
-            targets.extend(
-                segment
-                    .paths()
-                    .map(|(path, access)| (evaluate_target(path, directory, seat), access)),
-            );
+            for operand in segment.paths() {
+                let raw = operand.spelling;
+                if !operand.required && shell_reference_only(raw) {
+                    observed
+                        .references
+                        .push((Target::rejected(raw, directory, seat), operand.access));
+                } else {
+                    observed
+                        .targets
+                        .push((evaluate_target(raw, directory, seat), operand.access));
+                }
+            }
         }
     }
-    (targets, unresolved)
+    observed
 }
 
 fn evaluate_target(raw: &str, cwd: &Path, seat: &SeatState) -> Target {
@@ -213,18 +240,50 @@ fn add_possible_directories(
 
 struct EvalContext<'a> {
     seat: &'a SeatState,
-    state_dir: &'a Path,
-    targets: &'a [(Target, Access)],
-    references: &'a [Target],
-    reference_access: Access,
+    identity: &'a SeatContext<'a>,
+    observed: &'a ObservedPaths,
     segments: &'a [Segment],
+    broker_roots: OnceCell<Vec<PathBuf>>,
 }
 
 impl EvalContext<'_> {
+    fn evaluated<'a>(&self, rule: &'a Rule) -> Evaluated<'a> {
+        let scope = self.scope();
+        let rule_id = if rule.action == GuardDecision::Allow
+            && scope == Some(DecisionScope::StateDir)
+            && self.authorized_state_writes()
+        {
+            "role_state_write"
+        } else {
+            &rule.id
+        };
+        Evaluated {
+            rule,
+            rule_id,
+            scope,
+        }
+    }
+
+    fn authorized_state_writes(&self) -> bool {
+        let mut writes = self
+            .observed
+            .targets
+            .iter()
+            .filter(|(_, access)| *access == Access::Write);
+        writes
+            .next()
+            .is_some_and(|(target, _)| self.identity.can_write_state(target))
+            && writes.all(|(target, _)| self.identity.can_write_state(target))
+    }
+
     fn scope(&self) -> Option<DecisionScope> {
-        let mut targets = self.targets.iter().map(|(target, _)| target.resolved());
+        let mut targets = self
+            .observed
+            .targets
+            .iter()
+            .map(|(target, _)| target.resolved());
         let first = targets.next()??;
-        let state_dir = std::fs::canonicalize(self.state_dir).ok()?;
+        let state_dir = std::fs::canonicalize(self.identity.state_dir).ok()?;
         let classify = |path: &Path| {
             if within(path, &state_dir) {
                 Some(DecisionScope::StateDir)
@@ -246,21 +305,41 @@ impl EvalContext<'_> {
             })
         })
     }
+
+    fn matches_path(&self, pattern: &PathPattern, access: Option<Access>) -> bool {
+        self.observed
+            .targets
+            .iter()
+            .map(|path| (path, false))
+            .chain(self.observed.references.iter().map(|path| (path, true)))
+            .any(|((target, observed), reference)| {
+                matches!(pattern, PathPattern::GuardState) && self.broker_path(target)
+                    || access.is_none_or(|access| access == *observed)
+                        && pattern.matches(target, self, reference)
+            })
+    }
+
+    fn broker_path(&self, target: &Target) -> bool {
+        let roots = self.broker_roots.get_or_init(|| {
+            let anchored = crate::cred_broker::context::app_root().ok();
+            let conventional = dirs::config_dir().map(|root| root.join("hive-manager"));
+            [anchored, conventional]
+                .into_iter()
+                .flatten()
+                .flat_map(|root| {
+                    let canonical = std::fs::canonicalize(&root).ok();
+                    std::iter::once(root).chain(canonical)
+                })
+                .collect()
+        });
+        target.either(|path| roots.iter().any(|root| within(path, root)))
+    }
 }
 
 impl Predicate {
     fn matches(&self, context: &EvalContext<'_>) -> bool {
         match self {
-            Self::Path { pattern, access } => {
-                context.targets.iter().any(|(target, observed)| {
-                    access.is_none_or(|access| access == *observed)
-                        && pattern.matches(target, context, false)
-                }) || access.is_none_or(|access| access == context.reference_access)
-                    && context
-                        .references
-                        .iter()
-                        .any(|target| pattern.matches(target, context, true))
-            }
+            Self::Path { pattern, access } => context.matches_path(pattern, *access),
             Self::Command { pattern } => {
                 context
                     .segments
@@ -274,7 +353,7 @@ impl Predicate {
                                     && segment.piped_process_control(&context.segments[index - 1])
                         }
                         CommandPattern::GitPush => segment.git_push(),
-                        CommandPattern::Upload => segment.upload(),
+                        CommandPattern::Upload => segment.upload(context.identity.session),
                     })
             }
             Self::Always => true,
@@ -286,27 +365,29 @@ impl PathPattern {
     fn matches(&self, target: &Target, context: &EvalContext<'_>, reference: bool) -> bool {
         let seat = context.seat;
         match self {
-            Self::GuardState => target.either(|path| {
-                let parts = lower_components(path);
-                within(path, context.state_dir)
-                    || contains(&parts, &[".hive-manager", "sessions"])
-                    || parts.windows(2).any(|pair| {
-                        pair[0] == ".hive-manager" && uuid::Uuid::parse_str(&pair[1]).is_ok()
+            Self::GuardState => {
+                !context.identity.can_write_state(target)
+                    && target.either(|path| {
+                        let parts = lower_components(path);
+                        within(path, context.identity.state_dir)
+                            || contains(&parts, &[".hive-manager", "sessions"])
+                            || parts.windows(2).any(|pair| {
+                                pair[0] == ".hive-manager"
+                                    && uuid::Uuid::parse_str(&pair[1]).is_ok()
+                            })
+                            || parts.iter().any(|part| part == POLICY_FILE)
+                            || contains(&parts, &["guard", "policy.default.toml"])
+                            || seat.app_data.as_ref().is_some_and(|root| {
+                                within(path, &root.join("hive-manager/sessions"))
+                            })
+                            || seat
+                                .local_app_data
+                                .as_ref()
+                                .is_some_and(|root| within(path, &root.join("Hive Manager")))
                     })
-                    || parts.iter().any(|part| part == POLICY_FILE)
-                    || contains(&parts, &["guard", "policy.default.toml"])
-                    || seat
-                        .app_data
-                        .as_ref()
-                        .is_some_and(|root| within(path, &root.join("hive-manager/sessions")))
-                    || seat
-                        .local_app_data
-                        .as_ref()
-                        .is_some_and(|root| within(path, &root.join("Hive Manager")))
-            }),
-            Self::SeatHookDirectory => {
-                target.either(|path| within(path, &context.state_dir.join(super::HOOK_DIR)))
             }
+            Self::SeatHookDirectory => target
+                .either(|path| within(path, &context.identity.state_dir.join(super::HOOK_DIR))),
             Self::HookSettings => target.either(|path| hook_settings(path, seat)),
             Self::Credential => target.either(|path| {
                 let parts = lower_components(path);

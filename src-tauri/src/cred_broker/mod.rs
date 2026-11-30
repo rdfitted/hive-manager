@@ -1,6 +1,7 @@
 //! Credential use through an exact command profile and a redacted child boundary.
 
 pub(crate) mod approval;
+mod channel;
 mod child;
 pub(crate) mod context;
 pub(crate) mod http;
@@ -178,15 +179,20 @@ impl<'a> Broker<'a> {
 
     fn dispatch(&self, invocation: Invocation, token: &str) -> Result<child::Output> {
         let matched = self.admit(&invocation)?;
-        match &matched.profile.source {
-            Source::RepoEnvFile { .. } => self.execute(&invocation, matched, false),
-            Source::AppEnv { .. } => match http::request(self.context, token, &invocation) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.refuse(Some(&invocation.profile), Some(matched.profile.tier), error)
-                }
-            },
+        if matched.profile.tier != Tier::ProdWrite
+            && matches!(matched.profile.source, Source::RepoEnvFile { .. })
+        {
+            return self.execute(&invocation, matched, false);
         }
+        match http::request(self.context, token, &invocation) {
+            Ok(result) => result,
+            Err(error) => self.refuse(Some(&invocation.profile), Some(matched.profile.tier), error),
+        }
+    }
+
+    fn execute_from_app(&self, invocation: &Invocation) -> Result<child::Output> {
+        let matched = self.admit(invocation)?;
+        self.execute(invocation, matched, true)
     }
 
     fn select(&self, invocation: &Invocation) -> Result<Matched> {
@@ -244,6 +250,13 @@ impl<'a> Broker<'a> {
         in_app: bool,
     ) -> Result<child::Output> {
         let tier = matched.profile.tier;
+        if tier == Tier::ProdWrite && !in_app {
+            return self.refuse(
+                Some(&invocation.profile),
+                Some(tier),
+                Failure::ApprovalUnavailable,
+            );
+        }
         let preparation = (|| {
             if tier == Tier::ProdWrite {
                 let fingerprint = matched.fingerprint(invocation)?;

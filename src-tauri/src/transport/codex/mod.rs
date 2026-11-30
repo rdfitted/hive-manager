@@ -251,7 +251,10 @@ impl CodexTransport {
                 .client
                 .write(json!({"method":"initialized","params":{}}))?;
             if self.core.options.guarded && !guarded_protocol_version(&init) {
-                return Err("Codex app-server tool guard requires Codex 0.172.0 or newer; select PTY".into());
+                return Err(format!(
+                    "Codex app-server tool guard requires Codex {} or newer; update the installed CLI before launching a guarded app-server seat",
+                    client::PINNED_VERSION,
+                ));
             }
             if !init["userAgent"]
                 .as_str()
@@ -312,12 +315,21 @@ impl CodexTransport {
 }
 
 fn guarded_protocol_version(response: &Value) -> bool {
-    let version = response["userAgent"].as_str()
+    let version = response["userAgent"]
+        .as_str()
         .and_then(|agent| agent.split_ascii_whitespace().next())
-        .and_then(|product| product.rsplit_once('/').map(|(_, version)| version));
-    let Some(version) = version else { return false; };
-    let numbers: Result<Vec<u32>, _> = version.split('.').map(str::parse).collect();
-    matches!(numbers.as_deref(), Ok([major, minor, patch]) if (*major, *minor, *patch) >= (0, 172, 0))
+        .and_then(|product| product.rsplit_once('/').map(|(_, version)| version))
+        .and_then(version_numbers);
+    // The pinned app-server's ConfigManager accepts the typed thread override
+    // for bypass_hook_trust and merges the CLI hook config into the thread.
+    let minimum = version_numbers(client::PINNED_VERSION).expect("invalid Codex protocol pin");
+    version.is_some_and(|version| version >= minimum)
+}
+
+fn version_numbers(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let numbers = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+    parts.next().is_none().then_some(numbers)
 }
 
 pub(crate) fn require_chatgpt(response: &Value) -> Result<(), String> {

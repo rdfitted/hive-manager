@@ -91,7 +91,7 @@ pub fn heartbeat_snippet_for_cli(
     } else { "" };
 
     format!(
-        r#"{shell_guidance}cat <<'JSON' | {api_curl} -fsS -X POST "{api_base_url}/api/sessions/{session_id}/heartbeat" \
+        r#"{shell_guidance}cat <<'JSON' | {api_curl} -q --noproxy '*' -fsS -X POST "{api_base_url}/api/sessions/{session_id}/heartbeat" \
   -H "Content-Type: application/json" \
   -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" \
   --data-binary @-
@@ -3143,14 +3143,14 @@ mod tests {
         );
 
         assert!(rendered.contains("cat <<'JSON' | curl"));
-        assert!(rendered.contains("curl -fsS -X POST"));
+        assert!(rendered.contains("curl -q --noproxy '*' -fsS -X POST"));
         assert!(rendered.contains("--data-binary @-"));
         assert!(rendered.contains(r#""summary":"Don't block""#));
         assert!(!rendered.contains("completed_nodes"));
         assert!(!rendered.contains(" -d '"));
         assert_eq!(
             rendered,
-            "cat <<'JSON' | curl -fsS -X POST \"http://localhost:18800/api/sessions/session-123/heartbeat\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\" \\\n  --data-binary @-\n{\"agent_id\":\"worker-1\",\"status\":\"working\",\"summary\":\"Don't block\"}\nJSON"
+            "cat <<'JSON' | curl -q --noproxy '*' -fsS -X POST \"http://localhost:18800/api/sessions/session-123/heartbeat\" \\\n  -H \"Content-Type: application/json\" \\\n  -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\" \\\n  --data-binary @-\n{\"agent_id\":\"worker-1\",\"status\":\"working\",\"summary\":\"Don't block\"}\nJSON"
         );
     }
 

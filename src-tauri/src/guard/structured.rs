@@ -33,7 +33,11 @@ pub(super) struct Structured {
     pub mcp: bool,
 }
 
-pub(super) fn scan(args: &Map<String, Value>, mcp: bool) -> Result<Structured, &'static str> {
+pub(super) fn scan(
+    args: &Map<String, Value>,
+    mcp: bool,
+    scan_references: bool,
+) -> Result<Structured, &'static str> {
     let mut found = Structured {
         paths: Vec::new(),
         references: Vec::new(),
@@ -41,7 +45,9 @@ pub(super) fn scan(args: &Map<String, Value>, mcp: bool) -> Result<Structured, &
     };
     let mut remaining = MAX_VALUES;
     for (key, value) in args {
-        found.visit(value, 1, mcp_path_key(key), &mut remaining)?;
+        if scan_references {
+            found.visit(value, 1, path_role(key), &mut remaining)?;
+        }
         if !mcp && PATH_KEYS.contains(&key.as_str()) {
             collect_native_paths(value, &mut found.paths)?;
         }
@@ -49,12 +55,19 @@ pub(super) fn scan(args: &Map<String, Value>, mcp: bool) -> Result<Structured, &
     Ok(found)
 }
 
+#[derive(Clone, Copy)]
+enum PathRole {
+    Argument,
+    Target,
+    Content,
+}
+
 impl Structured {
     fn visit(
         &mut self,
         value: &Value,
         depth: usize,
-        path_field: bool,
+        role: PathRole,
         remaining: &mut usize,
     ) -> Result<(), &'static str> {
         if depth > MAX_DEPTH || *remaining == 0 {
@@ -64,16 +77,24 @@ impl Structured {
         match value {
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    self.visit(value, depth + 1, mcp_path_key(key), remaining)?;
+                    let nested = match role {
+                        PathRole::Content => PathRole::Content,
+                        _ => path_role(key),
+                    };
+                    self.visit(value, depth + 1, nested, remaining)?;
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.visit(item, depth + 1, path_field, remaining)?;
+                    self.visit(item, depth + 1, role, remaining)?;
                 }
             }
             Value::String(text) => {
-                if self.mcp && path_field && !text.is_empty() && uri_parts(text).is_none() {
+                if self.mcp
+                    && matches!(role, PathRole::Target)
+                    && !text.is_empty()
+                    && uri_parts(text).is_none()
+                {
                     self.paths.push(text.clone());
                 }
                 self.collect_references(text)?;
@@ -105,11 +126,30 @@ impl Structured {
     }
 }
 
-fn mcp_path_key(key: &str) -> bool {
-    PATH_KEYS
+fn path_role(key: &str) -> PathRole {
+    if PATH_KEYS
         .iter()
         .chain(MCP_PATH_KEYS)
         .any(|known| key.eq_ignore_ascii_case(known))
+    {
+        return PathRole::Target;
+    }
+    if matches!(
+        key.to_ascii_lowercase().as_str(),
+        "body"
+            | "content"
+            | "contents"
+            | "text"
+            | "old_string"
+            | "new_string"
+            | "replacement"
+            | "replacement_text"
+            | "patch"
+    ) {
+        PathRole::Content
+    } else {
+        PathRole::Argument
+    }
 }
 
 fn collect_native_paths(value: &Value, paths: &mut Vec<String>) -> Result<(), &'static str> {

@@ -191,7 +191,7 @@ fn read_repo_secret(root: &Path, path: &Path, key: &str) -> Result<String> {
 }
 
 #[cfg(windows)]
-fn opened_path(file: &File) -> Option<PathBuf> {
+pub(super) fn opened_path(file: &File) -> Option<PathBuf> {
     use std::ffi::c_void;
     use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
     #[link(name = "kernel32")]

@@ -518,6 +518,13 @@ impl PtyManager {
         let _ = self.guarded_projects.set(projects);
     }
 
+    /// Whether a successful launch of this seat requires the managed guard.
+    pub(crate) fn seat_uses_managed_guard(&self, agent_id: &str) -> bool {
+        crate::guard::launch_mode() == crate::guard::GuardMode::Enabled
+            && self.guarded_projects.get().is_some()
+            && managed_session_id(agent_id).is_some()
+    }
+
     pub fn transport_registry(&self) -> Option<Arc<crate::transport::TransportRegistry>> {
         self.transports.read().clone()
     }
@@ -1663,6 +1670,44 @@ mod cross_platform_spawn_tests {
     use super::{AgentRole, PtyManager};
     #[cfg(windows)]
     use std::{sync::{mpsc, Arc}, thread, time::Duration};
+
+    #[test]
+    fn seat_uses_managed_guard_requires_mode_attachment_and_managed_id() {
+        use std::process::{Command, Stdio};
+
+        const DISABLED_CHILD: &str = "HM_TEST_SEAT_GUARD_DISABLED_CHILD";
+        const AGENT_ID: &str = "3dc17391-88d6-46c7-93ba-037f37d36894-worker-1";
+        let manager = PtyManager::new();
+        assert!(!manager.seat_uses_managed_guard(AGENT_ID));
+        manager.set_session_projects(std::sync::Arc::new(|_| None));
+        assert!(!manager.seat_uses_managed_guard(AGENT_ID));
+        manager.attach_managed_guard();
+
+        if std::env::var_os(DISABLED_CHILD).is_some() {
+            assert_eq!(crate::guard::initialize_launch_mode(), crate::guard::GuardMode::Disabled);
+            assert!(!manager.seat_uses_managed_guard(AGENT_ID));
+            return;
+        }
+
+        assert!(manager.seat_uses_managed_guard(AGENT_ID));
+        assert!(!manager.seat_uses_managed_guard("scratch:session:shell"));
+        assert!(!manager.seat_uses_managed_guard("3dc17391-88d6-46c7-93ba-037f37d36894-"));
+
+        // Launch mode is snapshotted once per process.
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::seat_uses_managed_guard_requires_mode_attachment_and_managed_id");
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg(test)
+            .env(DISABLED_CHILD, "1")
+            .env("HIVE_TOOL_GUARD", "off")
+            .stdin(Stdio::null());
+        crate::process::hide_std_console_window(&mut child);
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
 
     #[test]
     fn restore_seed_cannot_clobber_actual_spawn_and_respawn_overwrites() {

@@ -13,6 +13,12 @@ pub(super) struct Segment {
     opaque_wrapper: bool,
 }
 
+pub(super) struct PathOperand<'a> {
+    pub spelling: &'a str,
+    pub access: Access,
+    pub required: bool,
+}
+
 impl Segment {
     fn new(words: Vec<String>, piped: bool) -> Self {
         let program_index = words.iter().position(|word| !environment_assignment(word));
@@ -105,26 +111,27 @@ impl Segment {
         let mut quote = None;
         let mut piped = false;
         while let Some(ch) = chars.next() {
-            if let Some(delimiter) = quote {
-                if ch == delimiter {
-                    if chars.peek() == Some(&delimiter) {
-                        word.push(ch);
-                        chars.next();
-                    } else {
-                        quote = None;
-                    }
-                } else if ch == '\\' && chars.peek() == Some(&delimiter) {
-                    word.push(ch);
-                    word.push(chars.next().unwrap_or(delimiter));
-                } else {
-                    word.push(ch);
+            if let Some((delimiter, keep)) = quote {
+                if append_quoted_character(&mut chars, &mut word, delimiter, keep, ch) {
+                    quote = None;
                 }
                 continue;
             }
             match ch {
-                '\'' | '"' => quote = Some(ch),
+                '\'' | '"' => {
+                    let keep = word.is_empty() && requires_literal_curl_argument(&words);
+                    if keep {
+                        word.push(ch);
+                    }
+                    quote = Some((ch, keep));
+                }
                 '\\' if chars.peek().is_some_and(|next| next.is_whitespace()) => {
-                    word.push(chars.next().unwrap_or(' '));
+                    match chars.next() {
+                        Some('\n') => {}
+                        Some('\r') if chars.next_if_eq(&'\n').is_some() => {}
+                        Some(escaped) => word.push(escaped),
+                        None => {}
+                    }
                 }
                 ';' | '|' | '&' | '\n' => {
                     finish_word(&mut word, &mut words);
@@ -161,7 +168,7 @@ impl Segment {
         Ok(segments)
     }
 
-    pub fn paths(&self) -> impl Iterator<Item = (&str, Access)> {
+    pub fn paths(&self) -> impl Iterator<Item = PathOperand<'_>> {
         let first = self.program_index().unwrap_or(0);
         let access = self.access();
         let file_operands = self.uses_file_operands();
@@ -192,10 +199,18 @@ impl Segment {
                     && !word.is_empty()
                     && !word.contains("://")
                     && !word.starts_with("/dev/");
-                Some(candidate.then_some((word, redirected.unwrap_or(access))))
+                Some(candidate.then_some(PathOperand {
+                    spelling: word,
+                    access: redirected.unwrap_or(access),
+                    required: redirected.is_some() || plain_operand,
+                }))
             })
             .flatten();
-        explicit.chain(searches_cwd.then_some((".", Access::Read)))
+        explicit.chain(searches_cwd.then_some(PathOperand {
+            spelling: ".",
+            access: Access::Read,
+            required: true,
+        }))
     }
 
     pub fn ambiguous(&self) -> bool {
@@ -315,11 +330,18 @@ impl Segment {
         self.program() == "git" && options::unsafe_git_push(self.args())
     }
 
-    pub fn upload(&self) -> bool {
+    pub fn upload(&self, session: &str) -> bool {
         let program = self.program();
         match program {
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
-                options::upload(program, &self.args().collect::<Vec<_>>())
+                let args: Vec<_> = self.args().collect();
+                let local = self.program_index() == Some(0)
+                    && matches!(
+                        self.words.first().map(String::as_str),
+                        Some("curl" | "curl.exe")
+                    )
+                    && super::session_io::local_json_post(&args, session);
+                !local && options::upload(program, &args)
             }
             _ => false,
         }
@@ -396,6 +418,40 @@ impl Segment {
             )
             .map(String::as_str)
     }
+}
+
+fn requires_literal_curl_argument(words: &[String]) -> bool {
+    if !matches!(words.first().map(String::as_str), Some("curl" | "curl.exe")) {
+        return false;
+    }
+    let mut previous = words.iter().rev().map(String::as_str);
+    // Preserve the shell's literal spelling for the local curl exception.
+    match previous.next() {
+        Some("--noproxy") => true,
+        Some("POST") => previous.next() == Some("-X"),
+        _ => false,
+    }
+}
+
+fn append_quoted_character(
+    remaining: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    word: &mut String,
+    delimiter: char,
+    keep: bool,
+    ch: char,
+) -> bool {
+    if ch == delimiter {
+        let doubled = remaining.next_if_eq(&delimiter).is_some();
+        if keep || doubled {
+            word.push(ch);
+        }
+        return !doubled;
+    }
+    word.push(ch);
+    if ch == '\\' {
+        word.extend(remaining.next_if_eq(&delimiter));
+    }
+    false
 }
 
 enum Wrapped {

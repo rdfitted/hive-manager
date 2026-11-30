@@ -127,7 +127,8 @@ fn await_decision(context: &Context, pending: &Pending) -> Result<()> {
 
 fn consume(context: &Context, pending: &Pending, decision: Decision) -> Result<()> {
     let bytes = signing_material(pending, decision.approved)?;
-    let key = signature::UnparsedPublicKey::new(&signature::ED25519, &context.approval_key);
+    let public_key = public_key()?;
+    let key = signature::UnparsedPublicKey::new(&signature::ED25519, public_key);
     if pending != &decision.pending || key.verify(&bytes, &decision.signature).is_err() {
         return Err(Failure::ApprovalUnavailable);
     }
@@ -308,4 +309,54 @@ fn publish(path: &Path, record: &impl Serialize) -> io::Result<()> {
     file.persist_noclobber(path)
         .map(|_| ())
         .map_err(|err| err.error)
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_decision_signature_is_rejected_without_claiming_approval() {
+        let scratch = tempfile::tempdir().unwrap();
+        let context = Context {
+            session: "approval-session".into(),
+            seat: "approval-seat".into(),
+            vendor: "codex".into(),
+            state_dir: scratch.path().to_owned(),
+            project_root: scratch.path().to_owned(),
+            worktree: scratch.path().to_owned(),
+            api_port: 0,
+            scrubbed_app_env: Vec::new(),
+            token_tag: Vec::new(),
+            record_path: None,
+            live: false,
+        };
+        let pending = pending_record(
+            &context.session,
+            &context.seat,
+            "fixture",
+            1,
+            "fixture".into(),
+        );
+        fs::create_dir(scratch.path().join(DIR)).unwrap();
+        let unexpected = Decision {
+            pending: pending.clone(),
+            approved: true,
+            signature: vec![0; 64],
+        };
+        assert!(matches!(
+            consume(&context, &pending, unexpected),
+            Err(Failure::ApprovalUnavailable)
+        ));
+        assert!(!record(&context.state_dir, pending.invocation_id, "consumed").exists());
+
+        let signature = sign_response(&signing_material(&pending, true).unwrap()).unwrap();
+        let authentic = Decision {
+            pending: pending.clone(),
+            approved: true,
+            signature,
+        };
+        assert!(consume(&context, &pending, authentic).is_ok());
+        assert!(record(&context.state_dir, pending.invocation_id, "consumed").is_file());
+    }
 }

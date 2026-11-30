@@ -59,10 +59,10 @@ impl Fixture {
             project_root: project.clone(),
             worktree: project,
             api_port: 0,
-            approval_key: approval::public_key().map_err(io::Error::other)?,
             scrubbed_app_env: Vec::new(),
             token_tag: Vec::new(),
             record_path: None,
+            live: false,
         };
         Ok(Self {
             _temp: temp,
@@ -159,7 +159,11 @@ pub(crate) fn run_prod_write_fixture(
     let fixture =
         Fixture::in_project(temp, project_path, session, seat, "prod_write", REPO_SOURCE)?;
     Ok(tokio::task::spawn_blocking(move || {
-        fixture.dispatch(fixture.argv()).map(|output| output.status)
+        let invocation = Invocation::parse(fixture.argv().into_iter()).unwrap();
+        fixture
+            .broker()
+            .execute_from_app(&invocation)
+            .map(|output| output.status)
     }))
 }
 

@@ -351,15 +351,22 @@ while($null -ne ($line=[Console]::ReadLine())) {
  $m=$line|ConvertFrom-Json
  [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'requests.jsonl'),$line+"`n")
  switch($m.method) {
-  'initialize' {if(!(Test-Path (Join-Path $PSScriptRoot 'hang'))){Reply $m @{userAgent='codex-cli/0.166.0'}}}
+  'initialize' {
+   if(!(Test-Path (Join-Path $PSScriptRoot 'hang'))){
+    $version=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'server-version') -Raw
+    Reply $m @{userAgent="codex-cli/$version (fixture)"}
+   }
+  }
   'account/read' {$kind='chatgpt';if(Test-Path (Join-Path $PSScriptRoot 'api-account')){$kind='apiKey'};Reply $m @{account=@{type=$kind};requiresOpenaiAuth=$true}}
   'thread/start' {Reply $m @{thread=@{id='held-fixture';cwd=$PSScriptRoot};modelProvider='openai'};if(Test-Path (Join-Path $PSScriptRoot 'close-input')){Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class PipeClose{[DllImport("kernel32.dll")]public static extern IntPtr GetStdHandle(int n);[DllImport("kernel32.dll")]public static extern bool CloseHandle(IntPtr h);}';[PipeClose]::CloseHandle([PipeClose]::GetStdHandle(-10))|Out-Null;[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'input-closed'),'yes');Start-Sleep -Seconds 300}}
+  'thread/resume' {Reply $m @{thread=@{id=$m.params.threadId;cwd=$PSScriptRoot};modelProvider='openai'}}
   'turn/start' {$seq++;$turn="turn-$seq";Notify 'turn/started' @{threadId='held-fixture';turn=@{id=$turn;status='inProgress'}};Reply $m @{turn=@{id=$turn;status='inProgress'}}}
   'turn/interrupt' {if($m.params.turnId -ne $turn){[Console]::Out.WriteLine((@{id=$m.id;error=@{code=-32602;message='wrong turn'}}|ConvertTo-Json -Compress -Depth 8));break};if(Test-Path (Join-Path $PSScriptRoot 'natural-exit')){exit 0};Notify 'turn/completed' @{threadId='held-fixture';turn=@{id=$turn;status='interrupted'}};Reply $m @{}}
   'fixture/exit' {exit 0}
  }
 }
 "#;
+    std::fs::write(temp.path().join("server-version"), client::PINNED_VERSION).unwrap();
     std::fs::write(temp.path().join("server.ps1"), script).unwrap();
     std::fs::write(temp.path().join("codex.cmd"),"@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0server.ps1\"\r\n").unwrap();
     if hang {
@@ -377,6 +384,46 @@ while($null -ne ($line=[Console]::ReadLine())) {
             .collect(),
     );
     (temp, manager, registry, session, agent)
+}
+
+#[cfg(windows)]
+#[test]
+fn guarded_protocol_accepts_pinned_start_and_resume_and_refuses_older_server() {
+    for (version, resume, accepted) in [
+        (client::PINNED_VERSION, false, true),
+        (client::PINNED_VERSION, true, true),
+        ("0.165.0", false, false),
+    ] {
+        let (temp, _manager, registry, session, agent) = fake_server(false);
+        std::fs::write(temp.path().join("server-version"), version).unwrap();
+        let cmd = temp.path().join("codex.cmd");
+        let mut launch = CodexOptions::from_pty(
+            cmd.to_str().unwrap(), &[], temp.path().into(), vec![], session, agent,
+        ).unwrap();
+        let thread = uuid::Uuid::new_v4().to_string();
+        launch.resume_thread_id = resume.then_some(thread.clone());
+        launch.guarded = true;
+        let transport = CodexTransport::new(launch, &registry);
+        let started = transport.start_blocking();
+        let requests: Vec<Value> = std::fs::read_to_string(temp.path().join("requests.jsonl"))
+            .unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        if !accepted {
+            assert!(started.unwrap_err().contains(client::PINNED_VERSION));
+            assert!(!transport.is_alive());
+            assert!(requests.iter().all(|request| matches!(
+                request["method"].as_str(), Some("initialize" | "initialized")
+            )));
+            continue;
+        }
+        started.unwrap();
+        let method = if resume { "thread/resume" } else { "thread/start" };
+        let request = requests.iter().find(|request| request["method"] == method).unwrap();
+        assert_eq!(request["params"]["config"]["bypass_hook_trust"], true);
+        if resume {
+            assert_eq!(transport.thread_id().as_deref(), Some(thread.as_str()));
+        }
+        transport.stop_sync().unwrap();
+    }
 }
 
 #[cfg(windows)]

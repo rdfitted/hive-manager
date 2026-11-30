@@ -331,6 +331,44 @@ fn resume_fixture(
 }
 
 #[test]
+fn guarded_cold_resume_resolves_the_saved_project_before_spawning() {
+    let (_temp, controller, _storage, source) = resume_fixture(false);
+    let queen = &source.agents[0].id;
+    assert!(controller.get_session(&source.id).is_none());
+    controller.pty_manager.read().attach_managed_guard();
+    let state_dir = crate::session::tripwire::state_dir(&source.project_path, &source.id);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    crate::guard::frozen::freeze(
+        &state_dir,
+        &crate::guard::frozen::FreezeRecord {
+            ts: "2026-11-29T19:14:00Z".into(),
+            seat: queen.clone(),
+            vendor: "claude".into(),
+            tool: "Write".into(),
+            reason_code: "protected_path".into(),
+            rule_id: "fixture".into(),
+            input_summary: "fixture".into(),
+        },
+    )
+    .unwrap();
+
+    let restored = controller.resume_session(&source.id).unwrap();
+    let notice = restored
+        .agent_resume_report
+        .iter()
+        .find(|notice| notice.agent_id.as_ref() == Some(queen))
+        .expect("cold resume must report why it refused the coordinator spawn");
+    assert!(notice.message.contains("hive_frozen:"), "{}", notice.message);
+    assert!(!controller.launching_projects.read().contains_key(&source.id));
+
+    let manager = controller.pty_manager.read();
+    assert!(manager.instance_id(queen).is_none());
+    let unknown_queen = format!("{}-queen", Uuid::new_v4());
+    let refusal = manager.ensure_input_unfrozen(&unknown_queen).unwrap_err();
+    assert!(refusal.to_string().contains("Cannot resolve the session's tripwire state"));
+}
+
+#[test]
 fn g49_load_resumes_only_queen_then_explicitly_resumes_one_worker_in_saved_cwd() {
     let (temp, controller, storage, source) = resume_fixture(false);
     let queen = source.agents[0].id.clone();

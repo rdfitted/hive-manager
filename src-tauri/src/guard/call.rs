@@ -173,7 +173,8 @@ fn normalize_action(
         }
         _ => return Err("tool_unsupported"),
     };
-    let mut input = structured::scan(args, mcp)?;
+    let scan_references = mcp || path_optional || access == Access::Read;
+    let mut input = structured::scan(args, mcp, scan_references)?;
     if input.paths.is_empty() && !path_optional && !mcp {
         if matches!(name, "glob" | "grep") {
             input.paths.push(".".into());

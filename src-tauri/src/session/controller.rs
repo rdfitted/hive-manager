@@ -8281,8 +8281,8 @@ Heartbeat while coordinating:
 With the default `"submit":true`, the sender delivers the payload inside one bracketed-paste envelope, then presses Enter as a discrete bare carriage-return write outside the envelope after the adapter's configured gap. The closed envelope is what lets composers with paste-coalescing (codex) register the Enter as a keystroke instead of swallowing it into the paste. Trailing `\r`/`\n` on the message are always stripped before writing, so a payload can never self-submit. Use `"submit":false` only when intentionally leaving text in the composer; text already staged in a composer can be flushed with `{{"message":"","submit":true}}`, which writes only the bare Enter.
 
 ```bash
-{api_curl} -sS -X POST "http://localhost:18800/api/sessions/{session_id}/inject" \\
-  -H "Content-Type: application/json" \\
+{api_curl} -sS -X POST "http://localhost:18800/api/sessions/{session_id}/inject" \
+  -H "Content-Type: application/json" \
   -d '{{"target_agent_id":"{session_id}-worker-N","message":"your message here"}}'
 ```
 
@@ -17144,22 +17144,24 @@ The backend composed and persisted the following authoritative skeleton before l
                 matches!(agent.role, AgentRole::Worker { index: 1, parent: None }) && agent.parent_id.is_none()
             } else { matches!(agent.role, AgentRole::Queen) }
         }).filter(|agent| agent.provider_session_id.is_some()).map(|agent| agent.id.clone());
-        let mut respawned = false;
         // Loading ended runs is metadata-only. Explicit per-agent Resume still
         // validates and uses the saved cwd, even when the project root exists.
-        if !session.state.is_terminal() {
-            if let Some(agent_id) = &coordinator {
-                match self.respawn_saved_agent(&mut session, agent_id) {
-                    Ok(_) => respawned = true,
-                    Err(message) => {
-                        if let Some(notice) = session.agent_resume_report.iter_mut()
-                            .find(|notice| notice.agent_id.as_deref() == Some(agent_id.as_str())) {
-                            notice.message = message;
-                        } else {
-                            session.agent_resume_report.push(AgentResumeNotice {
-                                agent_id: Some(agent_id.clone()), reason: "resume_failed".into(), message,
-                            });
-                        }
+        let resume_coordinator = coordinator.as_ref().filter(|_| !session.state.is_terminal());
+        // The guarded spawn resolves the project before this session joins the roster.
+        let _launch_project = resume_coordinator
+            .map(|_| self.launching_project(session_id, &session.project_path));
+        let mut respawned = false;
+        if let Some(agent_id) = resume_coordinator {
+            match self.respawn_saved_agent(&mut session, agent_id) {
+                Ok(_) => respawned = true,
+                Err(message) => {
+                    if let Some(notice) = session.agent_resume_report.iter_mut()
+                        .find(|notice| notice.agent_id.as_deref() == Some(agent_id.as_str())) {
+                        notice.message = message;
+                    } else {
+                        session.agent_resume_report.push(AgentResumeNotice {
+                            agent_id: Some(agent_id.clone()), reason: "resume_failed".into(), message,
+                        });
                     }
                 }
             }
@@ -21570,7 +21572,7 @@ mod tests {
                 completion.contains(r#""status":"completed""#),
                 "missing completed status for {specialization}"
             );
-            assert!(completion.contains("curl -fsS -X POST"));
+            assert!(completion.contains("curl -q --noproxy '*' -fsS -X POST"));
         }
     }
 
@@ -23673,7 +23675,7 @@ End with `PLAN READY FOR REVIEW`. Produce no second plan and no implementation c
             extract_markdown_section(&fusion_prompt, "## Completion Protocol (MANDATORY)");
         assert!(fusion_completion.contains(r#""agent_id":"session-scope-equality-fusion-1""#));
         assert!(fusion_completion.contains(r#""status":"completed""#));
-        assert!(fusion_completion.contains("curl -fsS -X POST"));
+        assert!(fusion_completion.contains("curl -q --noproxy '*' -fsS -X POST"));
     }
 
     #[test]

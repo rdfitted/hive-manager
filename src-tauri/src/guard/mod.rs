@@ -10,6 +10,7 @@ pub mod ledger;
 mod paths;
 mod policy;
 pub mod redact;
+mod session_io;
 mod structured;
 
 use serde::{Deserialize, Serialize};

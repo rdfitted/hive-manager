@@ -47,6 +47,10 @@ impl Target {
         root.is_some_and(|root| within(&self.requested, root))
     }
 
+    pub fn requested(&self) -> &Path {
+        &self.requested
+    }
+
     pub fn is_resolved(&self) -> bool {
         self.resolved.is_some()
     }
@@ -150,6 +154,49 @@ fn validate_raw(value: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Inferred shell operands that look like formats, expressions, or globs
+/// still reach the lexical denial rules without requiring a resolved path.
+pub(super) fn shell_reference_only(word: &str) -> bool {
+    validate_raw(word).is_err() && !known_root_spelling(word)
+}
+
+fn known_root_spelling(word: &str) -> bool {
+    if word.starts_with(['/']) || word.starts_with("\\\\") {
+        return true;
+    }
+    if let [drive, b':', ..] = word.as_bytes() {
+        if drive.is_ascii_alphabetic() {
+            return true;
+        }
+    }
+    let Some((prefix, _)) = word.split_once(['/', '\\']) else {
+        return false;
+    };
+    prefix == "~" || environment_root_spelling(prefix)
+}
+
+fn environment_root_spelling(prefix: &str) -> bool {
+    let prefix = prefix.to_ascii_lowercase();
+    if let Some(variable) = prefix
+        .strip_prefix('%')
+        .and_then(|name| name.strip_suffix('%'))
+    {
+        return !variable.is_empty();
+    }
+    let Some(variable) = prefix.strip_prefix('$') else {
+        return false;
+    };
+    let variable = variable
+        .strip_prefix('{')
+        .and_then(|name| name.strip_suffix('}'))
+        .unwrap_or(variable);
+    let variable = variable.strip_prefix("env:").unwrap_or(variable);
+    !variable.is_empty()
+        && variable
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn lexical(path: &Path) -> io::Result<PathBuf> {

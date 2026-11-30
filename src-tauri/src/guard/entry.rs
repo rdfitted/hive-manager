@@ -4,6 +4,7 @@ use super::call::{normalize, Call, Vendor};
 use super::frozen::{self, FreezeRecord};
 use super::ledger::{self, Receipt, SURFACE};
 use super::policy::Policy;
+use super::session_io::SeatContext;
 use super::{
     read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, DecisionScope, GuardDecision,
 };
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const INTERNAL_DEADLINE: Duration = Duration::from_secs(1);
 const INPUT_LIMIT: u64 = 256 * 1024;
+const AUDIT_GRACE: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
 struct Args {
@@ -128,7 +130,7 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> i32 {
     }
     std::panic::set_hook(Box::new(|_| {}));
     let vendor = vendor_from_args(args);
-    let deadline = INTERNAL_DEADLINE.saturating_sub(start.elapsed());
+    let deadline = start + INTERNAL_DEADLINE;
     let verdict = catch_unwind(AssertUnwindSafe(|| {
         Args::parse(args).map_or_else(
             || Verdict::failure("payload_invalid"),
@@ -137,11 +139,17 @@ pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> i32 {
                 let receipt = Receipt::new(&args.state_dir);
                 let timeout_receipt = receipt.clone();
                 supervise(
-                    deadline,
-                    move |cancelled| process(&args, io::stdin(), cancelled, &receipt),
+                    deadline.saturating_duration_since(Instant::now()),
+                    move |cancelled| process(&args, io::stdin(), cancelled, &receipt, deadline),
                     move |verdict| {
                         let row = row(&timeout_args, None, verdict);
-                        if ledger::append(&timeout_args.state_dir, &row).is_ok() {
+                        if ledger::append_until(
+                            &timeout_args.state_dir,
+                            &row,
+                            Instant::now() + AUDIT_GRACE,
+                        )
+                        .is_ok()
+                        {
                             let _ = timeout_receipt.finish();
                         }
                     },
@@ -205,13 +213,19 @@ fn supervise(
                     audit_timeout(&Verdict::failure("guard_deadline"));
                     let _ = done.send(());
                 });
-            let _ = finished.recv_timeout(Duration::from_millis(20));
+            let _ = finished.recv_timeout(AUDIT_GRACE);
             verdict
         }
     }
 }
 
-fn process(args: &Args, stdin: impl Read, cancelled: &AtomicBool, receipt: &Receipt) -> Verdict {
+fn process(
+    args: &Args,
+    stdin: impl Read,
+    cancelled: &AtomicBool,
+    receipt: &Receipt,
+    deadline: Instant,
+) -> Verdict {
     if receipt.start(&args.seat).is_err() {
         return Verdict::failure("ledger_unavailable");
     }
@@ -259,7 +273,8 @@ fn process(args: &Args, stdin: impl Read, cancelled: &AtomicBool, receipt: &Rece
     if cancelled.load(Ordering::Acquire) {
         return Verdict::failure("guard_deadline");
     }
-    if ledger::append(&args.state_dir, &entry).is_err() {
+    let lock_deadline = deadline.checked_sub(AUDIT_GRACE).unwrap_or(deadline);
+    if ledger::append_until(&args.state_dir, &entry, lock_deadline).is_err() {
         return if verdict.decision == GuardDecision::Allow {
             Verdict::failure("ledger_unavailable")
         } else {
@@ -289,6 +304,7 @@ pub(crate) fn run_fixture(
         input,
         &AtomicBool::new(false),
         &Receipt::new(state_dir),
+        Instant::now() + INTERNAL_DEADLINE,
     )
     .decision
 }
@@ -324,7 +340,13 @@ fn evaluate(
     })?;
     let policy = Policy::parse(&bytes).map_err(|_| "policy_invalid")?;
     let state = seat_state(&args.state_dir, &args.seat).map_err(|_| "seat_state_invalid")?;
-    let (rule, scope) = policy.decide_with_scope(call, &state, &args.state_dir)?;
+    let identity = SeatContext {
+        session: &args.session,
+        seat: &args.seat,
+        state_dir: &args.state_dir,
+    };
+    let evaluated = policy.decide_with_scope(call, &state, &identity)?;
+    let rule = evaluated.rule;
     Ok(Verdict {
         decision: rule.action,
         code: if rule.action == GuardDecision::Allow {
@@ -332,9 +354,9 @@ fn evaluate(
         } else {
             "policy_denied"
         },
-        rule: rule.id.clone(),
+        rule: evaluated.rule_id.to_owned(),
         class: rule.class,
-        scope,
+        scope: evaluated.scope,
         message: rule.message.clone(),
     })
 }

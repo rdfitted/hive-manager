@@ -122,9 +122,7 @@ fn prepare_guard<'a>(
             Some(vendor) => vendor.name(),
             None => stem.as_str(),
         };
-        crate::guard::ledger::record_disabled_spawn(
-            spec.state_dir, spec.session, spec.seat, vendor_name,
-        ).map_err(|error| format!("could not record the operator launch override: {error}"))?;
+        record_guard_spawn(spec, vendor_name, mode)?;
         return Ok(GuardAttachment { caller_args: args.to_vec(), trusted: None });
     }
     let vendor = vendor.ok_or("this CLI has no supported PreToolUse attachment")?;
@@ -144,7 +142,41 @@ fn prepare_guard<'a>(
         GuardVendor::Codex => codex::guard_args(args, &hook)?,
         GuardVendor::Agy => antigravity::guard_args(args, spec, &hook)?,
     };
+    record_guard_spawn(spec, vendor.name(), mode)?;
     Ok(GuardAttachment { caller_args, trusted: Some(TrustedGuardArgs { vendor, argv }) })
+}
+
+fn record_guard_spawn(
+    spec: &GuardSpawn<'_>,
+    vendor: &str,
+    mode: crate::guard::GuardMode,
+) -> Result<(), String> {
+    use crate::guard::ledger::{self, DecisionClass, DecisionRow, GuardDecision};
+
+    let (reason, summary) = match mode {
+        crate::guard::GuardMode::Enabled => ("guard_enabled_at_launch", "managed guard attachment"),
+        crate::guard::GuardMode::Disabled => ("guard_disabled_at_launch", "operator launch override"),
+    };
+    ledger::append(spec.state_dir, &DecisionRow {
+        surface: ledger::SURFACE.into(),
+        ts: ledger::timestamp(),
+        session: spec.session.into(),
+        seat: spec.seat.into(),
+        vendor: vendor.into(),
+        tool: "seat_spawn".into(),
+        input_summary: summary.into(),
+        decision: GuardDecision::Allow,
+        reason_code: reason.into(),
+        rule_id: "managed_spawn_v1".into(),
+        class: DecisionClass::Routine,
+        // For a seat_spawn record, call_id is the spawn incarnation, not a tool call.
+        call_id: Some(uuid::Uuid::new_v4().to_string()),
+        scope: None,
+        subagent_id: None,
+        conversation_id: None,
+        profile: None,
+        tier: None,
+    }).map_err(|error| format!("could not record the managed guard spawn: {error}"))
 }
 
 fn packaged_guard() -> Result<PathBuf, String> {

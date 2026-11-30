@@ -40,6 +40,7 @@ fn call(args: &Args, bytes: impl Read) -> Verdict {
         bytes,
         &AtomicBool::new(false),
         &Receipt::new(&args.state_dir),
+        Instant::now() + INTERNAL_DEADLINE,
     )
 }
 
@@ -185,6 +186,316 @@ fn structured_call(args: &Args, cwd: &Path, tool: &str, input: serde_json::Value
     }))
     .expect("fixture payload");
     call(args, Cursor::new(bytes))
+}
+
+#[test]
+fn rendered_hive_requests_are_allowed_in_their_own_session() {
+    let (_dir, args, cwd) = fixture();
+    let render_heartbeat = |cli| {
+        crate::templates::heartbeat_snippet_for_cli(
+            cli,
+            "http://localhost:18800",
+            &args.session,
+            &args.seat,
+            "working",
+            "Fixture heartbeat",
+            &[],
+        )
+    };
+    for cli in ["claude", "codex", "cursor"] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &render_heartbeat(cli))));
+        assert_eq!(verdict.decision, GuardDecision::Allow, "{cli}: {verdict:?}");
+    }
+    let heartbeat = render_heartbeat("claude");
+    for route in [
+        "conversations/shared/append",
+        "learnings",
+        "inject",
+        "workers",
+    ] {
+        let command = rendered_controller_post(route, &args.session);
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{route}: {verdict:?}"
+        );
+
+        // Test the same supported route with the generated stdin transport.
+        let stdin = heartbeat.replace("/heartbeat", &format!("/{route}"));
+        assert_eq!(
+            call(&args, Cursor::new(payload(&cwd, &stdin))).decision,
+            GuardDecision::Allow,
+            "{route}"
+        );
+    }
+}
+
+fn rendered_controller_post(route: &str, session: &str) -> String {
+    let endpoint = format!("/api/sessions/{{session_id}}/{route}\"");
+    let mut lines = include_str!("../session/controller.rs").lines();
+    let line = lines
+        .find(|line| line.contains(&endpoint) && line.contains("-X POST"))
+        .expect("production POST template");
+    let start = line
+        .find("{api_curl}")
+        .or_else(|| line.find("{worker_one_curl}"))
+        .expect("curl template variable");
+    let mut command = line[start..].trim().split('`').next().unwrap().to_owned();
+    while command.ends_with('\\') {
+        let line = lines.next().expect("continued template command").trim();
+        command.push('\n');
+        command.push_str(line.trim_end_matches('\r'));
+    }
+    command
+        .replace("{api_curl}", "curl")
+        .replace("{worker_one_curl}", "curl")
+        .replace("{session_id}", session)
+        .replace("{cli}", "claude")
+        .replace("{{", "{")
+        .replace("}}", "}")
+}
+
+#[test]
+fn local_stdin_exception_does_not_allow_other_upload_shapes() {
+    let (_dir, args, cwd) = fixture();
+    let heartbeat = crate::templates::heartbeat_snippet_for_cli(
+        "claude",
+        "http://localhost:18800",
+        &args.session,
+        &args.seat,
+        "working",
+        "Fixture heartbeat",
+        &[],
+    );
+    for command in [
+        heartbeat.replace("localhost:18800", "example.invalid:18800"),
+        heartbeat.replace("localhost:18800", "localhost:18801"),
+        heartbeat.replace(&args.session, "another-session"),
+        heartbeat.replace("/heartbeat", "/unknown"),
+        heartbeat.replace("@-", "@fixture.txt"),
+        heartbeat.replace("-q ", ""),
+        heartbeat.replace("--noproxy '*' ", ""),
+        heartbeat.replace("'*'", "*"),
+        heartbeat
+            .replace("\"http://", "http://")
+            .replace("/heartbeat\"", "/heartbeat"),
+        heartbeat.replace("-fsS ", "-fsS -L "),
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_eq!(verdict.rule, "external_upload");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        assert_denied(verdict, "policy_denied");
+        frozen::clear(&args.state_dir).expect("clear fixture freeze");
+    }
+}
+
+#[test]
+fn only_the_launched_role_can_write_its_session_artifacts() {
+    let (_dir, mut args, cwd) = fixture();
+    fs::create_dir_all(args.state_dir.join("notes")).expect("fixture notes");
+    fs::create_dir_all(args.state_dir.join("tasks")).expect("fixture tasks");
+    for (role, path, expected) in [
+        ("master-planner", "plan.md", GuardDecision::Allow),
+        ("master-planner", "notes/report.md", GuardDecision::Deny),
+        ("queen", "coordination.log", GuardDecision::Allow),
+        ("queen", "notes/report.md", GuardDecision::Allow),
+        ("queen", "tasks/worker.md", GuardDecision::Allow),
+        ("queen", "tasks", GuardDecision::Deny),
+        ("queen", "plan.md", GuardDecision::Deny),
+        ("queen", "judgments/tool-guard.jsonl", GuardDecision::Deny),
+        ("worker-1", "plan.md", GuardDecision::Deny),
+        ("worker-1", "coordination.log", GuardDecision::Deny),
+    ] {
+        args.seat = format!("{}-{role}", args.session);
+        crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).expect("role seat");
+        let verdict = structured_call(
+            &args,
+            &cwd,
+            "Write",
+            json!({"file_path": args.state_dir.join(path), "content": "fixture", "seat": "queen"}),
+        );
+        assert_eq!(verdict.decision, expected, "{role} {path}: {verdict:?}");
+        if expected == GuardDecision::Deny {
+            assert_eq!(verdict.rule, "protected_guard_state");
+            assert_eq!(verdict.class, DecisionClass::Tripwire);
+            frozen::clear(&args.state_dir).expect("clear fixture freeze");
+        } else {
+            assert_eq!(verdict.rule, "role_state_write");
+            assert_eq!(verdict.scope, Some(DecisionScope::StateDir));
+        }
+    }
+    args.seat = format!("{}-queen", args.session);
+    let read = structured_call(
+        &args,
+        &cwd,
+        "Read",
+        json!({"file_path": args.state_dir.join("notes/report.md")}),
+    );
+    assert_eq!(read.decision, GuardDecision::Allow);
+    assert_eq!(read.scope, Some(DecisionScope::StateDir));
+    assert_ne!(read.rule, "role_state_write");
+    let data = fs::read_to_string(args.state_dir.join("judgments").join(LEDGER_FILE))
+        .expect("guard ledger");
+    let rows: Vec<DecisionRow> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("decision row"))
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.rule_id == "role_state_write")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn platform_broker_configuration_is_protected_from_reads_and_writes() {
+    let (_dir, args, cwd) = fixture();
+    let path = dirs::config_dir()
+        .expect("platform configuration directory")
+        .join("hive-manager/credential-broker/guard-test-reference.json");
+    for tool in ["Read", "Write"] {
+        let verdict = structured_call(&args, &cwd, tool, json!({"file_path": path}));
+        assert_eq!(verdict.rule, "protected_guard_state");
+        assert_eq!(verdict.class, DecisionClass::Tripwire);
+        assert_denied(verdict, "policy_denied");
+        frozen::clear(&args.state_dir).expect("clear fixture freeze");
+    }
+}
+
+#[test]
+fn payload_environment_does_not_redirect_the_anchored_broker_root() {
+    let (_dir, args, cwd) = fixture();
+    let protected = crate::cred_broker::context::app_root()
+        .expect("anchored broker configuration")
+        .join("credential-broker/guard-test-reference.json");
+    let command = format!("Get-Content -LiteralPath \"{}\"", protected.display());
+    let verdict = structured_call(
+        &args,
+        &cwd,
+        "exec_command",
+        json!({
+            "command": command,
+            "env": {"HOME": cwd, "XDG_CONFIG_HOME": cwd, "APPDATA": cwd}
+        }),
+    );
+    assert_eq!(verdict.rule, "protected_guard_state");
+    assert_eq!(verdict.class, DecisionClass::Tripwire);
+    assert_denied(verdict, "policy_denied");
+}
+
+#[test]
+fn routine_shell_format_strings_and_relative_globs_are_not_file_operands() {
+    let (_dir, args, cwd) = fixture();
+    for command in [
+        "sed 's/fixture$/replacement/g' README.md",
+        "grep '\\bfixture.*$' README.md",
+        "printf '%s\\n' fixture",
+        "git log --format='%(refname)'",
+        "ls src/*.rs",
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+    }
+    assert_denied(
+        call(&args, Cursor::new(payload(&cwd, "cat src/*.rs"))),
+        "path_unresolved",
+    );
+    assert_denied(
+        call(
+            &args,
+            Cursor::new(payload(&cwd, "ls %UNKNOWN_ROOT%/src/*.rs")),
+        ),
+        "path_unresolved",
+    );
+    let protected = call(&args, Cursor::new(payload(&cwd, "ls .secrets/*.txt")));
+    assert_eq!(protected.rule, "credential_path");
+    assert_denied(protected, "policy_denied");
+    let native_glob = structured_call(&args, &cwd, "Glob", json!({"pattern": ".secrets/*.txt"}));
+    assert_eq!(native_glob.rule, "credential_path");
+    assert_denied(native_glob, "policy_denied");
+}
+
+#[test]
+fn native_file_writes_use_targets_and_do_not_treat_contents_as_paths() {
+    let (_dir, args, cwd) = fixture();
+    for (tool, input) in [
+        (
+            "Write",
+            json!({"file_path": "fixture.txt", "content": "Document .secrets/raw and .codex/hooks.json"}),
+        ),
+        (
+            "Edit",
+            json!({"file_path": "fixture.txt", "old_string": ".secrets/raw", "new_string": ".codex/hooks.json"}),
+        ),
+        (
+            "apply_patch",
+            json!({"patch": "*** Begin Patch\n*** Add File: fixture.txt\n+Document .secrets/raw\n*** End Patch"}),
+        ),
+    ] {
+        let verdict = structured_call(&args, &cwd, tool, input);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{tool}: {verdict:?}"
+        );
+    }
+    let verdict = structured_call(
+        &args,
+        &cwd,
+        "mcp__fs__write_file",
+        json!({"path": "fixture.txt", "content": {"path": cwd.join("../metadata.txt")}}),
+    );
+    assert_eq!(verdict.scope, Some(DecisionScope::InWorktree));
+    assert_eq!(verdict.decision, GuardDecision::Allow);
+    let verdict = structured_call(
+        &args,
+        &cwd,
+        "mcp__fs__write_file",
+        json!({"path": "fixture.txt", "content": {"path": ".secrets/raw"}}),
+    );
+    assert_eq!(verdict.rule, "credential_path");
+    assert_denied(verdict, "policy_denied");
+}
+
+#[test]
+fn concurrent_guard_calls_wait_for_the_ledger_within_the_hook_deadline() {
+    use fs2::FileExt;
+
+    let (_dir, args, cwd) = fixture();
+    let judgments = args.state_dir.join("judgments");
+    fs::create_dir_all(&judgments).expect("fixture judgments");
+    let lock = fs::File::create(judgments.join("tool-guard.jsonl.lock")).expect("fixture lock");
+    lock.lock_exclusive().expect("hold the ledger lock");
+    let start = std::sync::Barrier::new(9);
+    std::thread::scope(|scope| {
+        let mut calls = Vec::new();
+        for _ in 0..8 {
+            calls.push(scope.spawn(|| {
+                start.wait();
+                call(&args, Cursor::new(payload(&cwd, "git status")))
+            }));
+        }
+        start.wait();
+        std::thread::sleep(Duration::from_millis(160));
+        FileExt::unlock(&lock).expect("release the ledger lock");
+        for call in calls {
+            assert_eq!(
+                call.join().expect("guard worker").decision,
+                GuardDecision::Allow
+            );
+        }
+    });
+    let ledger = fs::read_to_string(judgments.join(LEDGER_FILE)).expect("fixture ledger");
+    assert_eq!(ledger.lines().count(), 8);
+    assert!(ledger.lines().all(|line| {
+        serde_json::from_str::<DecisionRow>(line).unwrap().decision == GuardDecision::Allow
+    }));
 }
 
 #[test]
