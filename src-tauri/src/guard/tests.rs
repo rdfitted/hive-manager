@@ -1917,6 +1917,99 @@ fn read_only_git_path_arguments_keep_read_access() {
 }
 
 #[test]
+fn git_global_options_preserve_read_access_and_reject_untrusted_options() {
+    let (temp, args, cwd) = fixture();
+    fs::create_dir_all(cwd.join(".git")).unwrap();
+    fs::create_dir_all(cwd.join("sub/inner")).unwrap();
+    fs::create_dir_all(cwd.join("sub/inner/.secrets")).unwrap();
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+
+    for prefix in [
+        "--no-pager",
+        "-P",
+        "--paginate --no-pager",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "--no-replace-objects",
+        "--bare",
+        "--git-dir=.git",
+        "--git-dir .git",
+        "--work-tree=.",
+        "--work-tree .",
+        "--namespace=fixture",
+        "--namespace fixture",
+        "-C .",
+        "--no-pager -C sub -C inner --no-optional-locks",
+        "--work-tree=. -C sub --git-dir=../.git",
+    ] {
+        let command = format!("git {prefix} diff -- .codex/config.toml");
+        let verdict = check(&command);
+        assert_eq!(
+            verdict.decision,
+            GuardDecision::Allow,
+            "{command}: {verdict:?}"
+        );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{command}");
+    }
+
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_roots = [
+        format!("--git-dir=\"{}\"", outside.display()),
+        format!("--git-dir \"{}\"", outside.display()),
+        format!("--work-tree=\"{}\"", outside.display()),
+        format!("--work-tree \"{}\"", outside.display()),
+    ];
+    for prefix in [
+        "-c color.ui=never",
+        "-ccolor.ui=never",
+        "--config-env=color.ui=FIXTURE_COLOR",
+        "--config-env color.ui=FIXTURE_COLOR",
+        "--paginate",
+        "-p",
+        "--no-pager --paginate",
+        "--exec-path=.",
+        "--git-dir",
+        "--work-tree",
+        "--namespace=",
+    ]
+    .into_iter()
+    .chain(outside_roots.iter().map(String::as_str))
+    {
+        let command = format!("git {prefix} diff -- .codex/config.toml");
+        let verdict = check(&command);
+        assert_eq!(
+            verdict.class,
+            DecisionClass::Routine,
+            "{command}: {verdict:?}"
+        );
+        assert_denied(verdict, "command_ambiguous");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap(), "{command}");
+    }
+
+    let combined = check("git --no-pager diff -c -- .codex/config.toml");
+    assert_eq!(combined.decision, GuardDecision::Allow, "{combined:?}");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+
+    let credential = check("git --no-pager -C sub -C inner diff -- .secrets/fixture.txt");
+    assert_eq!(credential.rule, "credential_path");
+    assert_denied(credential, "policy_denied");
+
+    let override_write = check("git -c color.ui=never checkout -- .codex/config.toml");
+    assert_eq!(override_write.class, DecisionClass::Routine);
+    assert_denied(override_write, "command_ambiguous");
+    assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+
+    let redirect = check("git -c color.ui=never diff -- README.md > .codex/config.toml");
+    assert_eq!(redirect.class, DecisionClass::Tripwire);
+    assert_denied(redirect, "policy_denied");
+    assert!(frozen::is_frozen(&args.state_dir).unwrap());
+}
+
+#[test]
 fn provisioning_a_reused_agy_seat_elects_a_new_root_conversation() {
     let (_dir, args, cwd) = fixture();
     let identify = |id| crate::guard::agy_child_id(&args.state_dir, &args.seat, id).unwrap();

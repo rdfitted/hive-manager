@@ -1,6 +1,7 @@
 //! Conservative shell spelling inspection for the v1 policy.
 
 use super::call::Access;
+use super::git_command::GitCommand;
 use super::session_io::SeatContext;
 
 #[path = "command_admission.rs"]
@@ -22,6 +23,7 @@ pub(super) struct PathOperand<'a> {
     pub spelling: &'a str,
     pub access: Access,
     pub required: bool,
+    pub redirected: bool,
 }
 
 impl Segment {
@@ -208,8 +210,16 @@ impl Segment {
         segment
     }
 
-    pub fn paths(&self) -> impl Iterator<Item = PathOperand<'_>> {
-        options::path_operands(self)
+    pub fn paths(
+        &self,
+        git: Option<&GitCommand<'_>>,
+        arguments: bool,
+    ) -> impl Iterator<Item = PathOperand<'_>> {
+        options::path_operands(self, git, arguments)
+    }
+
+    pub fn git_command(&self) -> Option<GitCommand<'_>> {
+        (self.program() == "git").then(|| GitCommand::parse(self.command_args()))
     }
 
     pub fn ambiguous(&self) -> bool {
@@ -331,11 +341,6 @@ impl Segment {
             })
     }
 
-    pub fn git_directory(&self) -> Option<&str> {
-        let mut args = self.args();
-        (args.next() == Some("-C")).then(|| args.next()).flatten()
-    }
-
     pub fn upload(&self, session: &str) -> bool {
         let program = self.program();
         match program {
@@ -353,7 +358,7 @@ impl Segment {
         }
     }
 
-    pub fn kind(&self, identity: &SeatContext<'_>) -> Kind {
+    pub fn kind(&self, identity: &SeatContext<'_>, git: Option<&GitCommand<'_>>) -> Kind {
         let Some(executable) = self.words.first() else {
             return Kind::Opaque;
         };
@@ -370,6 +375,9 @@ impl Segment {
         }
         if self.has_program_path() {
             return Kind::Opaque;
+        }
+        if let Some(git) = git {
+            return git.kind(self.command_args());
         }
         let local_http = self.program() == "curl" && identity.local_request(&args);
         let kind = admission::classify(self.program(), &args, local_http);
@@ -411,9 +419,8 @@ impl Segment {
         )
     }
 
-    fn access(&self) -> Access {
-        if self.program() == "git"
-            && admission::git_read_only(options::without_redirections(self.args()))
+    fn access(&self, git: Option<&GitCommand<'_>>) -> Access {
+        if git.is_some_and(GitCommand::read_only)
             || matches!(
                 self.program(),
                 "get-content"

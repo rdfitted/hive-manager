@@ -129,11 +129,16 @@ fn sensitive_argument(arg: &str) -> bool {
     .any(|marker| arg.contains(marker))
 }
 
-pub(super) fn path_operands(segment: &Segment) -> impl Iterator<Item = PathOperand<'_>> {
+pub(super) fn path_operands<'a>(
+    segment: &'a Segment,
+    git: Option<&super::GitCommand<'_>>,
+    arguments: bool,
+) -> impl Iterator<Item = PathOperand<'a>> {
     let first = segment.program_index().unwrap_or(0);
-    let access = segment.access();
+    let access = segment.access(git);
     let file_operands = segment.uses_file_operands();
-    let changes_directory = segment.changes_directory();
+    let arguments = arguments && !segment.changes_directory();
+    let mut git_prefix = git.map_or(0, |git| git.prefix_len);
     segment
         .words
         .iter()
@@ -144,8 +149,14 @@ pub(super) fn path_operands(segment: &Segment) -> impl Iterator<Item = PathOpera
                 return Some(None);
             }
             let redirected = redirection.take();
-            if redirected.is_none() && (index <= first || changes_directory) {
-                return Some(None);
+            if redirected.is_none() {
+                if index <= first || !arguments {
+                    return Some(None);
+                }
+                if git_prefix != 0 {
+                    git_prefix -= 1;
+                    return Some(None);
+                }
             }
             let (flag, argument) = option_value(word);
             if argument.is_some() && ps_parameter(flag, "value") {
@@ -168,6 +179,7 @@ pub(super) fn path_operands(segment: &Segment) -> impl Iterator<Item = PathOpera
                 spelling: word,
                 access: redirected.unwrap_or(access),
                 required: redirected.is_some() || plain_operand,
+                redirected: redirected.is_some(),
             }))
         })
         .flatten()

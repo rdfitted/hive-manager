@@ -1,7 +1,7 @@
 //! Version 1 deterministic rules, evaluated against normalized calls.
 
 use super::call::{Access, Call, Input};
-use super::command::{Kind, Segment};
+use super::command::{Kind, PathOperand, Segment};
 use super::paths::{
     components, requested_spelling, same_protected_path, shell_reference_only, within,
     within_protected, Target,
@@ -195,42 +195,82 @@ fn command_targets(
     let mut directories = vec![call.cwd.clone()];
     let mut observed = ObservedPaths::default();
     for segment in segments {
-        observed.admit_segment(segment, &directories, seat, identity);
-        let search = segment.search_sources();
-        observed.opaque |= matches!(search, Some(Err(())));
-        for directory in &directories {
-            if let Some(Ok(files)) = &search {
-                for raw in files {
-                    let target = evaluate_target(raw, directory, seat);
-                    observed.opaque |= !target.resolved().is_some_and(Path::is_file);
-                    observed.targets.push((target, Access::Read));
-                }
-            }
-            observed.check_push(super::git_push::inspect(
-                segment,
-                directory,
-                seat.worktree.as_deref(),
-                !call.git_environment_override,
-            ));
-            for operand in segment.paths() {
-                let raw = operand.spelling;
-                if !operand.required && shell_reference_only(raw) {
-                    observed
-                        .references
-                        .push((Target::rejected(raw, directory, seat), operand.access));
-                } else {
-                    observed
-                        .targets
-                        .push((evaluate_target(raw, directory, seat), operand.access));
-                }
-            }
-        }
+        observe_segment(segment, &directories, call, seat, identity, &mut observed);
         if segment.changes_directory() {
             observed.unresolved |=
                 !add_possible_directories(&mut directories, segment.directory_operand(), seat);
         }
     }
     observed
+}
+
+fn observe_segment(
+    segment: &Segment,
+    directories: &[PathBuf],
+    call: &Call,
+    seat: &SeatState,
+    identity: &SeatContext<'_>,
+    observed: &mut ObservedPaths,
+) {
+    let git = segment.git_command();
+    let kind = segment.kind(identity, git.as_ref());
+    let search = segment.search_sources();
+    observed.opaque |= matches!(search, Some(Err(())));
+
+    for directory in directories {
+        if let Some(Ok(files)) = &search {
+            for raw in files {
+                let target = evaluate_target(raw, directory, seat);
+                observed.opaque |= !target.resolved().is_some_and(Path::is_file);
+                observed.targets.push((target, Access::Read));
+            }
+        }
+
+        let git_paths = git
+            .as_ref()
+            .map(|git| {
+                let cwd = git.directory(directory, seat).ok_or(())?;
+                let worktree = git.work_tree(&cwd, seat).ok_or(())?;
+                Ok::<_, ()>((cwd, worktree))
+            })
+            .transpose();
+        let arguments = git_paths.is_ok();
+        let git_paths = git_paths.ok().flatten();
+        let effective = git_paths
+            .as_ref()
+            .map_or(directory.as_path(), |(cwd, _)| cwd);
+        observed.admit_segment(
+            if arguments { kind } else { Kind::Opaque },
+            effective,
+            seat,
+            identity,
+        );
+        if let (Some(git), Some((cwd, _))) = (&git, &git_paths) {
+            observed.check_push(super::git_push::inspect(
+                git,
+                segment.command_args(),
+                cwd,
+                seat.worktree.as_deref(),
+                !call.git_environment_override,
+            ));
+        }
+
+        for operand in segment.paths(git.as_ref(), arguments) {
+            let cwd = if operand.redirected {
+                directory
+            } else {
+                effective
+            };
+            observed.push_operand(&operand, cwd, seat);
+            if !operand.redirected {
+                if let Some((_, Some(worktree))) = &git_paths {
+                    if worktree != effective {
+                        observed.push_operand(&operand, worktree, seat);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ObservedPaths {
@@ -243,14 +283,25 @@ impl ObservedPaths {
         }
     }
 
+    fn push_operand(&mut self, operand: &PathOperand<'_>, cwd: &Path, seat: &SeatState) {
+        let raw = operand.spelling;
+        if !operand.required && shell_reference_only(raw) {
+            self.references
+                .push((Target::rejected(raw, cwd, seat), operand.access));
+        } else {
+            self.targets
+                .push((evaluate_target(raw, cwd, seat), operand.access));
+        }
+    }
+
     fn admit_segment(
         &mut self,
-        segment: &Segment,
-        directories: &[PathBuf],
+        kind: Kind,
+        directory: &Path,
         seat: &SeatState,
         identity: &SeatContext<'_>,
     ) {
-        match segment.kind(identity) {
+        match kind {
             Kind::Inspected => {}
             Kind::Opaque => self.opaque = true,
             Kind::CredentialBroker => self.credential_broker = true,
@@ -261,16 +312,11 @@ impl ObservedPaths {
                     .filter(|root| root.ends_with(".hive-manager"))
                     .and_then(Path::parent);
                 let root = seat.worktree.as_deref().or(main_checkout);
-                self.opaque |= !directories.iter().all(|cwd| {
-                    let directory = cwd.join(segment.git_directory().unwrap_or("."));
-                    trusted_directory(&directory, root, seat)
-                });
+                self.opaque |= !trusted_directory(directory, root, seat);
             }
             Kind::ProjectRunner => {
                 self.project_runner = true;
-                self.opaque |= !directories
-                    .iter()
-                    .all(|cwd| trusted_directory(cwd, seat.worktree.as_deref(), seat));
+                self.opaque |= !trusted_directory(directory, seat.worktree.as_deref(), seat);
             }
         }
     }

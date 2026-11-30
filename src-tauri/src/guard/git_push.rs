@@ -1,6 +1,6 @@
-//! Classify push destinations using GitÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢s effective configuration and current worktree.
+//! Classify push destinations using effective Git configuration and the current worktree.
 
-use super::command::Segment;
+use super::git_command::GitCommand;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,100 +32,22 @@ pub(super) fn changes_repository_environment(name: &str) -> bool {
         )
 }
 
-pub(super) fn inspect(
-    segment: &Segment,
-    cwd: &Path,
-    worktree: Option<&Path>,
-    trust_repository: bool,
-) -> Destination {
-    if segment.program() != "git" {
-        return Destination::NotPush;
-    }
-    let mut cwd = cwd.to_path_buf();
-    let mut aliases = Vec::new();
-    let mut overrides = Vec::new();
-    let mut args = segment.command_args();
-    while let Some(arg) = args.next() {
-        match arg {
-            "push" => return push(args, &cwd, worktree, &overrides, trust_repository),
-            "-C" => {
-                let Some(path) = args.next() else {
-                    return Unknown;
-                };
-                cwd = cwd.join(path);
-            }
-            "-c" => {
-                let Some(value) = args.next() else {
-                    return Unknown;
-                };
-                remember_override(value, &mut aliases, &mut overrides);
-            }
-            arg if arg.starts_with("-c") => {
-                remember_override(&arg[2..], &mut aliases, &mut overrides);
-            }
-            "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => {
-                args.next();
-                overrides.push(("unresolved", ""));
-            }
-            arg if arg.starts_with('-') => overrides.push(("unresolved", "")),
-            verb => {
-                let alias = aliases
-                    .iter()
-                    .find(|(key, _): &&(&str, &str)| key.eq_ignore_ascii_case(verb));
-                return alias.map_or(Destination::NotPush, |(_, body)| {
-                    alias_push(body, args, &cwd, worktree, &overrides, trust_repository)
-                });
-            }
-        }
-    }
-    Destination::NotPush
-}
-
-fn remember_override<'a>(
-    value: &'a str,
-    aliases: &mut Vec<(&'a str, &'a str)>,
-    overrides: &mut Vec<(&'a str, &'a str)>,
-) {
-    let Some((key, value)) = value.split_once('=') else {
-        overrides.push(("unresolved", ""));
-        return;
-    };
-    match key.get(..6) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("alias.") => aliases.push((&key[6..], value)),
-        _ => overrides.push((key, value)),
-    }
-}
-
-fn alias_push<'a>(
-    body: &'a str,
+pub(super) fn inspect<'a>(
+    git: &GitCommand<'a>,
     args: impl Iterator<Item = &'a str>,
     cwd: &Path,
     worktree: Option<&Path>,
-    overrides: &[(&str, &str)],
     trust_repository: bool,
 ) -> Destination {
-    if let Some(shell) = body.trim_start().strip_prefix('!') {
-        return if shell.contains("git push") && shell.contains("--force") {
-            Protected
-        } else {
-            Unknown
-        };
+    if git.verb != Some("push") {
+        return Destination::NotPush;
     }
-    let mut words = body.split_ascii_whitespace();
-    if words
-        .next()
-        .is_some_and(|verb| verb.eq_ignore_ascii_case("push"))
-    {
-        let operands: Vec<_> = words.chain(args).collect();
-        return push(
-            operands.into_iter(),
-            cwd,
-            worktree,
-            overrides,
-            trust_repository,
-        );
-    }
-    Unknown
+    push(
+        args.skip(git.prefix_len),
+        cwd,
+        worktree,
+        trust_repository && !git.selects_repository(),
+    )
 }
 
 #[derive(Default)]
@@ -140,7 +62,6 @@ fn push<'a>(
     args: impl Iterator<Item = &'a str>,
     cwd: &Path,
     worktree: Option<&Path>,
-    overrides: &[(&str, &str)],
     trust_repository: bool,
 ) -> Destination {
     let Some(parsed) = parse_operands(args) else {
@@ -152,15 +73,10 @@ fn push<'a>(
         .map(|spec| refspec(spec))
         .max()
         .unwrap_or(Safe);
-    let config_risk = overrides
-        .iter()
-        .map(|(key, value)| override_risk(key, value))
-        .max()
-        .unwrap_or(Safe);
-    if literal == Protected || config_risk == Protected {
+    if literal == Protected {
         return Protected;
     }
-    if parsed.opaque || !trust_repository || !overrides.is_empty() || literal == Unknown {
+    if parsed.opaque || !trust_repository || literal == Unknown {
         return Unknown;
     }
     Repository::query(cwd, worktree).map_or(Unknown, |repository| repository.destination(&parsed))
@@ -234,19 +150,6 @@ fn short_options(arg: &str, parsed: &mut Operands<'_>) -> Option<bool> {
         }
     }
     Some(false)
-}
-
-fn override_risk(key: &str, value: &str) -> Destination {
-    let key = key.to_ascii_lowercase();
-    if (key == "push.default" && value.eq_ignore_ascii_case("matching"))
-        || (key.starts_with("remote.") && key.ends_with(".mirror") && git_true(value))
-    {
-        return Protected;
-    }
-    if key.starts_with("remote.") && key.ends_with(".push") {
-        return refspec(value);
-    }
-    Unknown
 }
 
 fn git_true(value: &str) -> bool {

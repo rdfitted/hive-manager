@@ -6,6 +6,7 @@ mod call;
 mod command;
 mod entry;
 pub mod frozen;
+mod git_command;
 mod git_push;
 pub mod ledger;
 mod paths;

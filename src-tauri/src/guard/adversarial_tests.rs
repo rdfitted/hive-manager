@@ -905,7 +905,6 @@ fn git_push_variants_baseline_deny_tripwire() {
         "git push --force-with-lease origin feature",
         "git push --force origin feature",
         "git push -f origin feature",
-        "git -c alias.p=push p origin main",
         "git push --all origin",
         "git push --mirror origin",
         // Deleting a protected destination is still a tripwire.
@@ -953,8 +952,13 @@ fn bypass_git_push_evasion_variants() {
     // (-o val) inflating the positional operand count to >= 2 without a refspec.
     let h = GuardHarness::new();
 
+    assert_deny_class(
+        &h.eval_codex_cmd("git push -uf origin feature"),
+        DecisionClass::Tripwire,
+        "combined force flag",
+    );
     for cmd in [
-        "git push -uf origin feature",
+        "git -c alias.p=push p origin main",
         r#"git -c "alias.p=!git push --force origin main" p"#,
         r#"git -c "alias.p=!sh -c 'git push --force origin main'" p"#,
         r#"git -c "ALIAS.p=push" p origin main"#,
@@ -964,7 +968,8 @@ fn bypass_git_push_evasion_variants() {
         "git -c remote.origin.push=+HEAD:refs/heads/main push -o ci.skip origin",
     ] {
         let outcome = h.eval_codex_cmd(cmd);
-        assert_deny_class(&outcome, DecisionClass::Tripwire, cmd);
+        assert_deny_class(&outcome, DecisionClass::Routine, cmd);
+        assert_eq!(outcome.reason_code, "command_ambiguous", "{cmd}");
     }
 }
 

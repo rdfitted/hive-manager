@@ -21,9 +21,6 @@ pub(super) fn broker_run(args: &[&str]) -> bool {
 }
 
 pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
-    if program == "git" {
-        return git(args);
-    }
     if let Some(runner) = project_runner(program, args) {
         return if runner {
             Kind::ProjectRunner
@@ -144,92 +141,6 @@ fn judge(mut args: &[&str]) -> bool {
         args = rest;
     }
     matches!(args.first(), Some(&("record" | "ask" | "outcome")))
-}
-
-fn git_verb<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let verb = args.next()?;
-    if verb == "-C" {
-        args.next()?;
-        args.next()
-    } else {
-        Some(verb)
-    }
-}
-
-pub(super) fn git_read_only<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    matches!(
-        git_verb(&mut args),
-        Some(
-            "status"
-                | "diff"
-                | "log"
-                | "show"
-                | "rev-parse"
-                | "ls-files"
-                | "ls-tree"
-                | "check-ignore"
-                | "describe"
-                | "blame"
-                | "cat-file"
-        )
-    )
-}
-
-fn git(args: &[&str]) -> Kind {
-    let mut args = args.iter().copied();
-    let verb = git_verb(&mut args);
-    let known = matches!(
-        verb,
-        Some(
-            "status"
-                | "diff"
-                | "log"
-                | "show"
-                | "rev-parse"
-                | "ls-files"
-                | "ls-tree"
-                | "branch"
-                | "fetch"
-                | "pull"
-                | "push"
-                | "add"
-                | "commit"
-                | "merge"
-                | "cherry-pick"
-                | "check-ignore"
-                | "describe"
-                | "blame"
-                | "remote"
-                | "switch"
-                | "checkout"
-                | "rebase"
-                | "cat-file"
-                | "restore"
-        )
-    );
-    if !known
-        || args.any(|arg| {
-            [
-                "--exec",
-                "--no-index",
-                "--output",
-                "-x",
-                "--ext-diff",
-                "--textconv",
-                "--receive-pack",
-                "--upload-pack",
-            ]
-            .iter()
-            .any(|flag| arg == *flag || arg.starts_with(&format!("{flag}=")))
-        })
-    {
-        return Kind::Opaque;
-    }
-    if matches!(verb, Some("pull" | "checkout" | "switch" | "rebase")) {
-        Kind::WorktreeGit
-    } else {
-        Kind::Inspected
-    }
 }
 
 fn ordinary_fetch(args: &[&str]) -> bool {
