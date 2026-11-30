@@ -21,10 +21,11 @@
   type TripwireStatus = {
     frozen: boolean;
     incident: Incident | null;
+    stopped: boolean;
     approvals: Approval[];
     approval_error: string | null;
   };
-  type Decision = 'resume' | 'abort';
+  type Decision = 'resume' | 'abort' | 'clear';
 
   let { sessionId }: { sessionId: string } = $props();
   const headingId = $props.id();
@@ -120,7 +121,11 @@
       {status?.frozen ? 'Hive frozen' : status?.approvals?.length ? 'Production approval needed' : 'Operator review unavailable'}
     </h2>
     {#if status?.frozen}
-      <p>Tool calls, new principals, and injected messages are paused for this hive.</p>
+      {#if status.stopped}
+        <p>This hive has stopped.</p>
+      {:else}
+        <p>Tool calls, new principals, and injected messages are paused for this hive.</p>
+      {/if}
       {#if status.incident}
         <dl>
           <div><dt>Seat</dt><dd>{status.incident.seat}</dd></div>
@@ -129,12 +134,18 @@
           <div><dt>Rule</dt><dd>{status.incident.rule_id}</dd></div>
           <div><dt>Time</dt><dd><time datetime={status.incident.ts}>{status.incident.ts}</time></dd></div>
         </dl>
+      {:else if status.stopped}
+        <p>The incident details are unreadable.</p>
       {:else}
         <p>The incident details are unreadable. You can abort this hive.</p>
       {/if}
       <div class="actions">
-        <button type="button" class="lattice-btn lattice-btn--primary" disabled={pending || !status.incident || !!readError} onclick={() => resolve('resume')}>Resume</button>
-        <button type="button" class="lattice-btn lattice-btn--danger" disabled={pending || !!readError} onclick={() => resolve('abort')}>Abort hive</button>
+        {#if status.stopped}
+          <button type="button" class="lattice-btn lattice-btn--primary" disabled={pending || !!readError} onclick={() => resolve('clear')}>Clear freeze</button>
+        {:else}
+          <button type="button" class="lattice-btn lattice-btn--primary" disabled={pending || !status.incident || !!readError} onclick={() => resolve('resume')}>Resume</button>
+          <button type="button" class="lattice-btn lattice-btn--danger" disabled={pending || !!readError} onclick={() => resolve('abort')}>Abort hive</button>
+        {/if}
       </div>
     {/if}
     {#if status?.approvals?.length}

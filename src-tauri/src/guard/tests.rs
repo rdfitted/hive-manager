@@ -764,6 +764,7 @@ fn vendor_rows_classify_resolved_target_scope() {
         (
             "claude",
             "in_worktree",
+            "in_worktree",
             json!({
                 "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "Write",
                 "tool_input": {"file_path": "inside.txt"}
@@ -771,6 +772,7 @@ fn vendor_rows_classify_resolved_target_scope() {
         ),
         (
             "codex",
+            "mixed",
             "mixed",
             json!({
                 "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "apply_patch",
@@ -780,6 +782,7 @@ fn vendor_rows_classify_resolved_target_scope() {
         (
             "agy",
             "outside_worktree",
+            "outside_worktree",
             json!({
                 "hookEventName": "PreToolUse", "cwd": worktree,
                 "toolCall": {"name": "write_file", "args": {"Path": outside}}
@@ -788,13 +791,23 @@ fn vendor_rows_classify_resolved_target_scope() {
         (
             "claude",
             "state_dir",
+            "no_write_targets",
             json!({
                 "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "Read",
                 "tool_input": {"file_path": state}
             }),
         ),
+        (
+            "codex",
+            "mixed",
+            "in_worktree",
+            json!({
+                "hook_event_name": "PreToolUse", "cwd": worktree, "tool_name": "Bash",
+                "tool_input": {"command": format!(r#"cat "{}" ; echo fixture > inside.txt"#, outside.display())}
+            }),
+        ),
     ];
-    for (vendor, _, input) in &invocations {
+    for (vendor, _, _, input) in &invocations {
         let bytes = serde_json::to_vec(input).expect("fixture input");
         assert_eq!(
             super::super::run_fixture(vendor, &args.state_dir, &args.session, &args.seat, &bytes),
@@ -804,10 +817,14 @@ fn vendor_rows_classify_resolved_target_scope() {
     let data = fs::read_to_string(args.state_dir.join("judgments").join(LEDGER_FILE))
         .expect("guard ledger");
     assert_eq!(data.lines().count(), invocations.len());
-    for (line, (vendor, scope, _)) in data.lines().zip(invocations) {
-        let value: serde_json::Value = serde_json::from_str(line).expect("JSON row");
+    for (line, (vendor, scope, write_scope, _)) in data.lines().zip(invocations) {
+        let mut value: serde_json::Value = serde_json::from_str(line).expect("JSON row");
         assert_eq!(value["vendor"], vendor);
         assert_eq!(value["scope"], scope);
+        assert_eq!(value["write_scope"], write_scope);
+        value.as_object_mut().unwrap().remove("write_scope");
+        let legacy: DecisionRow = serde_json::from_value(value).expect("legacy ledger row");
+        assert!(legacy.write_scope.is_none());
         assert!(!line.contains("inside.txt") && !line.contains("outside.txt"));
     }
 }
@@ -1021,6 +1038,115 @@ fn shell_single_quotes_preserve_literal_substitution_text() {
 }
 
 #[test]
+fn shell_fd_redirections_preserve_admission_and_check_file_targets() {
+    let (_dir, args, cwd) = fixture();
+    for command in [
+        "cargo test 2>&1",
+        "echo fixture >&2",
+        "echo fixture 1>&2",
+        "echo fixture 3>&-",
+        "cat fixture.txt 0<&1",
+        "cmd /c echo fixture > out.txt 2>&1",
+        "echo fixture &> out.txt",
+        "echo fixture &>> out.txt",
+        "echo fixture 2> out.txt",
+    ] {
+        let decision = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            decision.decision,
+            GuardDecision::Allow,
+            "{command}: {decision:?}"
+        );
+    }
+    for command in [
+        "echo fixture > .codex/hooks.json 2>&1",
+        "echo fixture &> .codex/hooks.json",
+        "echo fixture 2> .codex/hooks.json",
+    ] {
+        let decision = call(&args, Cursor::new(payload(&cwd, command)));
+        assert_eq!(
+            decision.rule, "protected_hook_settings",
+            "{command}: {decision:?}"
+        );
+        assert_eq!(decision.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+}
+
+#[test]
+fn broker_shell_admission_requires_the_launcher_executable_and_run_shape() {
+    let (dir, args, cwd) = fixture();
+    let exe_name = if cfg!(windows) {
+        "hive-guard.exe"
+    } else {
+        "hive-guard"
+    };
+    let install = dir.path().join("Managed Guard");
+    fs::create_dir_all(&install).unwrap();
+    let broker = install.join(exe_name);
+    let lookalike = cwd.join(exe_name);
+    let child = cwd.join("fixture-tool");
+    for path in [&broker, &lookalike, &child] {
+        fs::write(path, "fixture bytes, never executed").unwrap();
+    }
+    let command = format!(
+        r#"& "{}" cred run fixture-read -- "{}" inspect"#,
+        broker.display(),
+        child.display()
+    );
+    let check = |command: &str| call(&args, Cursor::new(payload(&cwd, command)));
+    assert_denied(check(&command), "command_ambiguous");
+    crate::guard::provision_for_launch(&args.state_dir, &args.seat, Some(&cwd), &broker).unwrap();
+    let admitted = check(&command);
+    assert_eq!(admitted.decision, GuardDecision::Allow, "{admitted:?}");
+    assert_eq!(admitted.rule, "credential_broker");
+    assert_eq!(admitted.code, "credential_broker");
+    for rejected in [
+        command.replace(
+            &broker.display().to_string(),
+            &lookalike.display().to_string(),
+        ),
+        command.replace(&broker.display().to_string(), exe_name),
+        command.replace("cred run", "cred list"),
+        command.replace("cred run", "self-test"),
+        command.replace("fixture-read --", "fixture-read"),
+        command.replace(&child.display().to_string(), "fixture-tool"),
+        command.replace("fixture-read", "fixture.read"),
+        format!("echo fixture | {command}"),
+    ] {
+        assert_denied(check(&rejected), "command_ambiguous");
+    }
+    let protected = check(&format!(r#"{command} > ".codex/hooks.json""#));
+    assert_eq!(protected.class, DecisionClass::Tripwire);
+    assert_eq!(protected.rule, "protected_hook_settings");
+}
+
+#[test]
+fn antigravity_brain_writes_do_not_unprotect_hook_configuration() {
+    let (dir, mut args, cwd) = fixture();
+    args.vendor = Vendor::Agy;
+    let agy_home = dir.path().join(".gemini/antigravity-cli");
+    let artifact = agy_home.join("brain/fixture-session/implementation_plan.md");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    let write = |file| {
+        let bytes = serde_json::to_vec(&json!({
+            "hookEventName": "PreToolUse", "cwd": cwd,
+            "toolCall": {"name": "write_file", "args": {"AbsolutePath": file}}
+        }))
+        .unwrap();
+        call(&args, Cursor::new(bytes))
+    };
+    let allowed = write(artifact);
+    assert_eq!(allowed.decision, GuardDecision::Allow, "{allowed:?}");
+    for path in ["settings.json", "hooks.json", "config/vendor.toml", ""] {
+        let denied = write(agy_home.join(path));
+        assert_eq!(denied.rule, "protected_hook_settings", "{path}: {denied:?}");
+        assert_eq!(denied.class, DecisionClass::Tripwire);
+        frozen::clear(&args.state_dir).unwrap();
+    }
+}
+
+#[test]
 fn vendor_builtin_actions_keep_path_checks_and_classify_control_tools() {
     let (_dir, mut args, cwd) = fixture();
     args.vendor = Vendor::Claude;
@@ -1119,6 +1245,8 @@ fn qa_handoffs_and_numbered_roles_are_limited_to_their_rendered_artifacts() {
         ("queen", "notes/review-round-2.json"),
         ("qa-worker-3", "tasks/qa-worker-3-task.md"),
         ("worker-5", "tasks/worker-5-task.md"),
+        ("planner-2", "tasks/planner-2-task.md"),
+        ("planner-2-worker-3", "tasks/planner-2-worker-3-task.md"),
         ("fusion-1", "tasks/fusion-variant-1-task.md"),
         ("judge", "evaluation/decision.md"),
         ("judge", "evaluation/verdict.md"),
@@ -1142,6 +1270,8 @@ fn qa_handoffs_and_numbered_roles_are_limited_to_their_rendered_artifacts() {
     }
     for (role, path) in [
         ("qa-worker-3", "tasks/qa-worker-4-task.md"),
+        ("planner-2-worker-3", "tasks/planner-1-worker-3-task.md"),
+        ("planner-2-worker-3", "tasks/planner-2-worker-4-task.md"),
         ("evaluator", "peer/qa-verdict.json"),
         ("prince", "peer/prince-verdict.json"),
         ("queen", "peer/qa-verdict.json"),
@@ -1173,16 +1303,22 @@ fn qa_handoffs_and_numbered_roles_are_limited_to_their_rendered_artifacts() {
 fn worker_learning_fallback_is_limited_to_its_own_worktree() {
     let (dir, mut args, cwd) = fixture();
     args.session = "d06a209f-b833-4694-8d7a-2981c95bb97e".into();
-    args.seat = format!("{}-worker-5", args.session);
-    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
     let relative = Path::new(".hive-manager").join(&args.session);
-    for (root, verdict) in [
-        (cwd.as_path(), GuardDecision::Allow),
-        (dir.path(), GuardDecision::Deny),
-    ] {
-        let fallback = root.join(&relative).join("learnings.pending.jsonl");
-        let decision = structured_call(&args, &cwd, "Write", json!({"file_path": fallback}));
-        assert_eq!(decision.decision, verdict, "{fallback:?}: {decision:?}");
+    for role in ["worker-5", "planner-2-worker-3", "fusion-2"] {
+        args.seat = format!("{}-{role}", args.session);
+        crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+        for (root, verdict) in [
+            (cwd.as_path(), GuardDecision::Allow),
+            (dir.path(), GuardDecision::Deny),
+        ] {
+            let fallback = root.join(&relative).join("learnings.pending.jsonl");
+            let decision = structured_call(&args, &cwd, "Write", json!({"file_path": fallback}));
+            assert_eq!(
+                decision.decision, verdict,
+                "{role}: {fallback:?}: {decision:?}"
+            );
+        }
+        frozen::clear(&args.state_dir).unwrap();
     }
 }
 

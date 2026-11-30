@@ -35,6 +35,7 @@ struct Verdict {
     rule: String,
     class: DecisionClass,
     scope: Option<DecisionScope>,
+    write_scope: Option<DecisionScope>,
     message: String,
     pending_allow: Option<PendingAllow>,
 }
@@ -66,6 +67,7 @@ impl Verdict {
             rule: code.into(),
             class: DecisionClass::Routine,
             scope: None,
+            write_scope: None,
             message: message.into(),
             pending_allow: None,
         }
@@ -417,12 +419,14 @@ fn evaluate(
         decision: rule.action,
         code: match (rule.action, evaluated.rule_id) {
             (GuardDecision::Allow, "project_runner") => "project_runner",
+            (GuardDecision::Allow, "credential_broker") => "credential_broker",
             (GuardDecision::Allow, _) => "allowed",
             (GuardDecision::Deny, _) => "policy_denied",
         },
         rule: evaluated.rule_id.to_owned(),
         class: rule.class,
         scope: evaluated.scope,
+        write_scope: evaluated.write_scope,
         message: rule.message.clone(),
         pending_allow: None,
     })
@@ -444,6 +448,7 @@ fn row(args: &Args, call: Option<&Call>, verdict: &Verdict) -> DecisionRow {
         class: verdict.class,
         call_id: call.and_then(|call| call.call_id.clone()),
         scope: verdict.scope,
+        write_scope: verdict.write_scope,
         subagent_id: call.and_then(|call| call.subagent_id.clone()),
         conversation_id: call.and_then(|call| call.conversation_id.clone()),
         profile: None,

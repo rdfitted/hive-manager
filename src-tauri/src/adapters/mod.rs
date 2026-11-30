@@ -130,7 +130,7 @@ fn prepare_guard<'a>(
     let executable = guard.to_str().ok_or("tool guard executable path is not UTF-8")?;
     let state = spec.state_dir.to_str().ok_or("session state path is not UTF-8")?;
     guard_self_test(&guard)?;
-    crate::guard::provision(spec.state_dir, spec.seat, spec.worktree)
+    crate::guard::provision_for_launch(spec.state_dir, spec.seat, spec.worktree, &guard)
         .map_err(|error| format!("could not provision tool guard state: {error}"))?;
     let hook = GuardHook {
         executable,
@@ -172,6 +172,7 @@ fn record_guard_spawn(
         // For a seat_spawn record, call_id is the spawn incarnation, not a tool call.
         call_id: Some(uuid::Uuid::new_v4().to_string()),
         scope: None,
+        write_scope: None,
         subagent_id: None,
         conversation_id: None,
         profile: None,

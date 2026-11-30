@@ -21,12 +21,14 @@ static OPERATOR_DECISION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 pub(crate) enum TripwireDecision {
     Resume,
     Abort,
+    Clear,
 }
 
 #[derive(Default, Serialize)]
 pub(crate) struct OperatorReview {
     #[serde(flatten)]
     tripwire: tripwire::Status,
+    stopped: bool,
     approvals: Vec<ApprovalReview>,
     approval_error: Option<String>,
 }
@@ -147,14 +149,15 @@ pub(crate) fn guard_external_stop(state: &AppState, session_id: &str) -> Result<
 
 fn review_status(state: &AppState, session_id: &str) -> Result<OperatorReview, String> {
     let session = session(state, session_id).map_err(|e| e.message)?;
-    if !tripwire::can_review(&session.state) {
-        return Ok(OperatorReview::default());
-    }
     let dir = tripwire::state_dir(&session.project_path, session_id);
     let mut review = OperatorReview {
         tripwire: tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?,
+        stopped: tripwire::is_stopped(&session.state),
         ..OperatorReview::default()
     };
+    if review.stopped {
+        return Ok(review);
+    }
     match list_approvals(&dir, &session) {
         Ok(approvals) => review.approvals = approvals,
         Err(error) => review.approval_error = Some(error),
@@ -192,7 +195,7 @@ fn decide_credential(
     if approved {
         tripwire::ensure_unfrozen(&dir).map_err(|error| error.to_string())?;
     }
-    if !tripwire::can_review(&session.state)
+    if tripwire::is_stopped(&session.state)
         || !list_approvals(&dir, &session)?
             .iter()
             .any(|row| row.invocation_id == invocation_id && row.review_binding == review_binding)
@@ -215,8 +218,7 @@ fn resolve(
     let session = session(state, session_id).map_err(|e| e.message)?;
     let dir = tripwire::state_dir(&session.project_path, session_id);
     let status = tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?;
-    if !tripwire::can_review(&session.state)
-        || !status.frozen
+    if !status.frozen
         || incident_id
             != status
                 .incident
@@ -226,16 +228,16 @@ fn resolve(
         return Err("The tripwire incident changed. Review the current incident.".into());
     }
 
-    match decision {
-        TripwireDecision::Resume if incident_id.is_none() => {
+    match (tripwire::is_stopped(&session.state), decision) {
+        (false, TripwireDecision::Resume) if incident_id.is_none() => {
             Err("Cannot resume with an unreadable tripwire record".into())
         }
-        TripwireDecision::Resume => {
-            frozen::clear(&dir).map_err(|e| format!("Could not resume: {e}"))
+        (false, TripwireDecision::Resume) | (true, TripwireDecision::Clear) => {
+            frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))
         }
-        // Share the controller stop path with the existing Stop command and HTTP
-        // stop action. Leave the marker in place to keep admission closed.
-        TripwireDecision::Abort => state.session_controller.read().stop_session(session_id),
+        // Keep the marker available for review after stopping the session.
+        (false, TripwireDecision::Abort) => state.session_controller.read().stop_session(session_id),
+        _ => Err("The session state changed. Review the current incident.".into()),
     }
 }
 
@@ -421,7 +423,7 @@ mod tests {
         assert_eq!(status["frozen"], true);
         assert_eq!(status["incident"]["seat"], WORKER);
 
-        for decision in ["resume", "abort"] {
+        for decision in ["resume", "abort", "clear"] {
             let request = Request::post(path.as_str())
                 .header("X-Hive-Agent-Token", &worker_token)
                 .header("content-type", "application/json")
@@ -447,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tripwire_abort_stops_the_session_without_reopening_admission() {
+    async fn tripwire_abort_keeps_the_incident_reviewable_until_the_operator_clears_it() {
         let (temp, state, router) = fixture();
         let dir = tripwire::state_dir(temp.path(), SESSION);
         freeze(&dir, "2026-11-29T19:14:00Z");
@@ -485,13 +487,9 @@ mod tests {
         }
 
         let status = review_status(&state, SESSION).unwrap();
-        resolve(
-            &state,
-            SESSION,
-            status.tripwire.incident.as_ref().map(|row| row.id.as_str()),
-            TripwireDecision::Abort,
-        )
-        .unwrap();
+        let incident = status.tripwire.incident.unwrap().id;
+        assert!(resolve(&state, SESSION, Some(&incident), TripwireDecision::Clear).is_err());
+        resolve(&state, SESSION, Some(&incident), TripwireDecision::Abort).unwrap();
         assert!(state
             .session_controller
             .read()
@@ -500,7 +498,34 @@ mod tests {
             .state
             .is_terminal());
         assert!(frozen::is_frozen(&dir).unwrap());
-        assert!(!review_status(&state, SESSION).unwrap().tripwire.frozen);
+        let review = review_status(&state, SESSION).unwrap();
+        assert!(review.stopped && review.tripwire.frozen);
+        assert_eq!(review.tripwire.incident.unwrap().id, incident);
+        assert!(resolve(&state, SESSION, Some("stale"), TripwireDecision::Clear).is_err());
+        assert!(resolve(&state, SESSION, Some(&incident), TripwireDecision::Resume).is_err());
+        assert!(frozen::is_frozen(&dir).unwrap());
+
+        resolve(&state, SESSION, Some(&incident), TripwireDecision::Clear).unwrap();
+        let cleared = review_status(&state, SESSION).unwrap();
+        assert!(cleared.stopped && !cleared.tripwire.frozen);
+        assert!(!frozen::is_frozen(&dir).unwrap());
+        assert!(state.pty_manager.read().instance_id(WORKER).is_none());
+    }
+
+    #[test]
+    fn tripwire_unreadable_marker_can_be_cleared_after_abort() {
+        let (temp, state, _) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(frozen::FLAG_FILE), b"unreadable incident").unwrap();
+
+        assert!(resolve(&state, SESSION, None, TripwireDecision::Resume).is_err());
+        resolve(&state, SESSION, None, TripwireDecision::Abort).unwrap();
+        let review = review_status(&state, SESSION).unwrap();
+        assert!(review.stopped && review.tripwire.frozen);
+        assert!(review.tripwire.incident.is_none());
+        resolve(&state, SESSION, None, TripwireDecision::Clear).unwrap();
+        assert!(!frozen::is_frozen(&dir).unwrap());
     }
 
     #[test]

@@ -92,6 +92,46 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     )
 }
 
+#[derive(Serialize, Deserialize)]
+struct BrokerExecutable {
+    requested: PathBuf,
+    resolved: PathBuf,
+}
+
+impl BrokerExecutable {
+    fn path(state_dir: &Path, seat: &str) -> PathBuf {
+        state_dir.join(SEAT_DIR).join(format!("{seat}.broker.json"))
+    }
+
+    fn matches(&self, candidate: &Path) -> bool {
+        candidate.is_absolute()
+            && paths::components(candidate) == paths::components(&self.requested)
+            && std::fs::canonicalize(candidate).is_ok_and(|canonical| {
+                paths::components(&canonical) == paths::components(&self.resolved)
+            })
+    }
+}
+
+pub(crate) fn provision_for_launch(
+    state_dir: &Path,
+    seat: &str,
+    worktree: Option<&Path>,
+    executable: &Path,
+) -> io::Result<()> {
+    if !executable.is_absolute() || !executable.is_file() {
+        return Err(invalid("invalid packaged guard executable"));
+    }
+    let broker = BrokerExecutable {
+        requested: executable.to_path_buf(),
+        resolved: executable.canonicalize()?,
+    };
+    provision(state_dir, seat, worktree)?;
+    persist(
+        &BrokerExecutable::path(state_dir, seat),
+        &serde_json::to_vec(&broker)?,
+    )
+}
+
 pub(crate) fn provision_solo_milestone(state_dir: &Path, seat: &str) -> io::Result<()> {
     validate_id(seat)?;
     create_milestone_directories(state_dir)?;

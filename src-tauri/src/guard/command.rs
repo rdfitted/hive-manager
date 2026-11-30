@@ -163,26 +163,28 @@ impl Segment {
                         None => {}
                     }
                 }
+                '&' if chars.next_if_eq(&'>').is_some() => {
+                    finish_word(&mut word, &mut words);
+                    options::push_redirection('>', &mut chars, &mut words);
+                }
                 ';' | '|' | '&' | '\n' => {
                     finish_word(&mut word, &mut words);
-                    if !words.is_empty() {
+                    let had_command = !words.is_empty();
+                    if had_command {
                         segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
                     }
                     let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if doubled {
                         chars.next();
                     }
-                    piped = ch == '|' && !doubled;
+                    match (ch, had_command, doubled) {
+                        ('|', _, false) => piped = true,
+                        ('&' | '\n', false, false) => {}
+                        _ => piped = false,
+                    }
                 }
                 '>' | '<' => {
-                    finish_word(&mut word, &mut words);
-                    let doubled = if chars.peek() == Some(&ch) {
-                        chars.next()
-                    } else {
-                        None
-                    };
-                    words
-                        .push(doubled.map_or_else(|| ch.to_string(), |next| format!("{ch}{next}")));
+                    options::redirect(ch, &mut chars, &mut word, &mut words);
                 }
                 ch if ch.is_whitespace() => finish_word(&mut word, &mut words),
                 _ => word.push(ch),
@@ -389,10 +391,20 @@ impl Segment {
         let Some(executable) = self.words.first() else {
             return Kind::Opaque;
         };
-        if self.program_index != Some(0) || executable.contains(['/', '\\', ':']) {
+        if self.program_index != Some(0) {
             return Kind::Opaque;
         }
         let args: Vec<_> = self.args().collect();
+        if self.program() == "hive-guard"
+            && !self.piped
+            && admission::broker_run(&args)
+            && identity.trusted_broker(std::path::Path::new(executable))
+        {
+            return Kind::CredentialBroker;
+        }
+        if self.has_program_path() {
+            return Kind::Opaque;
+        }
         let local_http = self.program() == "curl" && identity.local_request(&args);
         let kind = admission::classify(self.program(), &args, local_http);
         if self.piped && kind == Kind::ProjectRunner {

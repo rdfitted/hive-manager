@@ -1,6 +1,53 @@
 //! Argument roles for commands with policy-relevant options.
 
-use super::{option_value, ps_parameter};
+use super::{finish_word, option_value, ps_parameter};
+use std::iter::Peekable;
+use std::str::Chars;
+
+pub(super) fn redirect(
+    direction: char,
+    chars: &mut Peekable<Chars<'_>>,
+    word: &mut String,
+    words: &mut Vec<String>,
+) {
+    if word.bytes().all(|byte| byte.is_ascii_digit()) {
+        word.clear();
+    } else {
+        finish_word(word, words);
+    }
+    if chars.next_if_eq(&'&').is_none() || !consume_descriptor(chars) {
+        push_redirection(direction, chars, words);
+    }
+}
+
+pub(super) fn push_redirection(
+    direction: char,
+    chars: &mut Peekable<Chars<'_>>,
+    words: &mut Vec<String>,
+) {
+    let mut operator = direction.to_string();
+    operator.extend(chars.next_if_eq(&direction));
+    words.push(operator);
+}
+
+fn consume_descriptor(chars: &mut Peekable<Chars<'_>>) -> bool {
+    let mut candidate = chars.clone();
+    while candidate.next_if(|ch| matches!(ch, ' ' | '\t')).is_some() {}
+    if candidate.next_if_eq(&'-').is_none() {
+        if candidate.next_if(char::is_ascii_digit).is_none() {
+            return false;
+        }
+        while candidate.next_if(char::is_ascii_digit).is_some() {}
+    }
+    if candidate
+        .peek()
+        .is_some_and(|ch| !ch.is_whitespace() && !matches!(ch, ';' | '|' | '&' | '<' | '>'))
+    {
+        return false;
+    }
+    *chars = candidate;
+    true
+}
 
 pub(super) fn unsafe_git_push<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
     let mut push_aliases = Vec::new();

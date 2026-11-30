@@ -32,6 +32,7 @@ pub(super) struct Evaluated<'a> {
     pub rule: &'a Rule,
     pub rule_id: &'a str,
     pub scope: Option<DecisionScope>,
+    pub write_scope: Option<DecisionScope>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +179,7 @@ struct ObservedPaths {
     unresolved: bool,
     opaque: bool,
     project_runner: bool,
+    credential_broker: bool,
 }
 
 fn command_targets(
@@ -218,6 +220,7 @@ impl ObservedPaths {
         match kind {
             Kind::Inspected => {}
             Kind::Opaque => self.opaque = true,
+            Kind::CredentialBroker => self.credential_broker = true,
             Kind::ProjectRunner => {
                 self.project_runner = true;
                 self.opaque |= !seat.worktree.as_deref().is_some_and(|root| {
@@ -275,9 +278,11 @@ struct EvalContext<'a> {
 
 impl EvalContext<'_> {
     fn evaluated<'a>(&self, rule: &'a Rule) -> Evaluated<'a> {
-        let scope = self.scope();
+        let (scope, write_scope) = self.scopes();
         let rule_id = if rule.action == GuardDecision::Allow && self.observed.project_runner {
             "project_runner"
+        } else if rule.action == GuardDecision::Allow && self.observed.credential_broker {
+            "credential_broker"
         } else if rule.action == GuardDecision::Allow
             && scope == Some(DecisionScope::StateDir)
             && self.authorized_state_writes()
@@ -290,6 +295,7 @@ impl EvalContext<'_> {
             rule,
             rule_id,
             scope,
+            write_scope,
         }
     }
 
@@ -314,16 +320,14 @@ impl EvalContext<'_> {
                 .is_some_and(|root| self.identity.can_write_worktree_learning(target, root))
     }
 
-    fn scope(&self) -> Option<DecisionScope> {
-        let mut targets = self
-            .observed
-            .targets
-            .iter()
-            .map(|(target, _)| target.resolved());
-        let first = targets.next()??;
-        let state_dir = std::fs::canonicalize(self.identity.state_dir).ok()?;
+    fn scopes(&self) -> (Option<DecisionScope>, Option<DecisionScope>) {
+        let targets = self.observed.targets.iter();
+        if targets.as_slice().is_empty() {
+            return (None, Some(DecisionScope::NoWriteTargets));
+        }
+        let state_dir = std::fs::canonicalize(self.identity.state_dir).ok();
         let classify = |path: &Path| {
-            if within(path, &state_dir) {
+            if within(path, state_dir.as_deref()?) {
                 Some(DecisionScope::StateDir)
             } else {
                 let worktree = self.seat.worktree.as_deref()?;
@@ -334,14 +338,16 @@ impl EvalContext<'_> {
                 })
             }
         };
-        targets.try_fold(classify(first)?, |scope, target| {
-            let next = classify(target?)?;
-            Some(if scope == next {
-                scope
-            } else {
-                DecisionScope::Mixed
-            })
-        })
+        let scope = fold_scope(targets.clone().map(|(target, _)| target), classify);
+        let mut writes = targets
+            .filter_map(|(target, access)| (*access == Access::Write).then_some(target))
+            .peekable();
+        let write_scope = if writes.peek().is_none() {
+            Some(DecisionScope::NoWriteTargets)
+        } else {
+            fold_scope(writes, classify)
+        };
+        (scope, write_scope)
     }
 
     fn matches_path(&self, pattern: &PathPattern, access: Option<Access>) -> bool {
@@ -372,6 +378,21 @@ impl EvalContext<'_> {
         });
         target.either(|path| roots.iter().any(|root| within(path, root)))
     }
+}
+
+fn fold_scope<'a>(
+    mut targets: impl Iterator<Item = &'a Target>,
+    classify: impl Fn(&Path) -> Option<DecisionScope>,
+) -> Option<DecisionScope> {
+    let first = classify(targets.next()?.resolved()?)?;
+    targets.try_fold(first, |scope, target| {
+        let next = classify(target.resolved()?)?;
+        Some(if scope == next {
+            scope
+        } else {
+            DecisionScope::Mixed
+        })
+    })
 }
 
 impl Predicate {
@@ -463,7 +484,8 @@ fn hook_settings(path: &Path, seat: &SeatState) -> bool {
     contains(&parts, &[".git", "hooks"])
         || parts
             .iter()
-            .any(|part| matches!(part.as_str(), ".codex" | ".agents" | ".gemini"))
+            .any(|part| matches!(part.as_str(), ".codex" | ".agents"))
+        || gemini_settings(&parts)
         || parts.windows(2).any(|pair| {
             pair[0] == ".claude"
                 && (pair[1] == "hooks"
@@ -473,6 +495,20 @@ fn hook_settings(path: &Path, seat: &SeatState) -> bool {
             .into_iter()
             .flatten()
             .any(|root| within(path, root))
+}
+
+fn gemini_settings(parts: &[String]) -> bool {
+    parts.iter().enumerate().any(|(index, part)| {
+        if part != ".gemini" {
+            return false;
+        }
+        let relative = &parts[index + 1..];
+        relative.is_empty()
+            || matches!(relative, [directory] if directory == "antigravity-cli")
+            || relative
+                .iter()
+                .any(|part| matches!(part.as_str(), "settings.json" | "hooks.json" | "config"))
+    })
 }
 
 fn lower_components(path: &Path) -> Vec<String> {

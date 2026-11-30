@@ -37,6 +37,7 @@ pub enum DecisionScope {
     OutsideWorktree,
     StateDir,
     Mixed,
+    NoWriteTargets,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,6 +57,8 @@ pub struct DecisionRow {
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<DecisionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<DecisionScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +171,7 @@ pub fn record_disabled_spawn(
             class: DecisionClass::Routine,
             call_id: None,
             scope: None,
+            write_scope: None,
             subagent_id: None,
             conversation_id: None,
             profile: None,

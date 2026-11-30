@@ -344,6 +344,7 @@ impl<'a> Broker<'a> {
             class: DecisionClass::Routine,
             call_id: None,
             scope: None,
+            write_scope: None,
             subagent_id: None,
             conversation_id: None,
             profile: profile.map(str::to_owned),

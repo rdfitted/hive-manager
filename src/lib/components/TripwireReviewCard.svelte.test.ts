@@ -20,7 +20,7 @@ const incident = {
   input_summary: 'Protected settings write',
   rule_id: 'protected_hook_settings',
 };
-const clear = { frozen: false, incident: null, approvals: [], approval_error: null };
+const clear = { frozen: false, incident: null, stopped: false, approvals: [], approval_error: null };
 const frozen = { ...clear, frozen: true, incident };
 const approvals = [
   {
@@ -79,15 +79,35 @@ describe('TripwireReviewCard', () => {
     await screen.findByRole('heading', { name: 'Hive frozen' });
   });
 
-  it.each([
-    ['Resume', 'resume'],
-    ['Abort hive', 'abort'],
-  ])('binds %s to the displayed incident and then refreshes', async (label, decision) => {
+  it('binds Resume to the displayed incident and then refreshes', async () => {
     tauri.invoke.mockResolvedValueOnce(frozen).mockResolvedValueOnce(undefined).mockResolvedValueOnce(clear);
     const screen = render(TripwireReviewCard, { sessionId: 'fixture-hive' });
-    await fireEvent.click(await screen.findByRole('button', { name: label }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
     expect(tauri.invoke).toHaveBeenCalledWith('resolve_tripwire', {
-      sessionId: 'fixture-hive', incidentId: incident.id, decision,
+      sessionId: 'fixture-hive', incidentId: incident.id, decision: 'resume',
+    });
+    await waitFor(() => expect(screen.queryByRole('heading')).toBeNull());
+  });
+
+  it('keeps the incident visible after Abort and clears it only on operator request', async () => {
+    tauri.invoke.mockResolvedValueOnce(frozen).mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...frozen, stopped: true }).mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...clear, stopped: true });
+    const screen = render(TripwireReviewCard, { sessionId: 'fixture-hive' });
+    await fireEvent.click(await screen.findByRole('button', { name: 'Abort hive' }));
+    expect(tauri.invoke).toHaveBeenCalledWith('resolve_tripwire', {
+      sessionId: 'fixture-hive', incidentId: incident.id, decision: 'abort',
+    });
+
+    const clearFreeze = await screen.findByRole('button', { name: 'Clear freeze' });
+    expect(screen.getByRole('heading', { name: 'Hive frozen' })).toBeTruthy();
+    expect(screen.getByText(incident.rule_id)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Abort hive' })).toBeNull();
+    await waitFor(() => expect(clearFreeze.hasAttribute('disabled')).toBe(false));
+    await fireEvent.click(clearFreeze);
+    expect(tauri.invoke).toHaveBeenCalledWith('resolve_tripwire', {
+      sessionId: 'fixture-hive', incidentId: incident.id, decision: 'clear',
     });
     await waitFor(() => expect(screen.queryByRole('heading')).toBeNull());
   });

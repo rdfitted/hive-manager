@@ -4,7 +4,19 @@
 pub(in crate::guard) enum Kind {
     Inspected,
     ProjectRunner,
+    CredentialBroker,
     Opaque,
+}
+
+pub(super) fn broker_run(args: &[&str]) -> bool {
+    let ["cred", "run", label, "--", executable, ..] = args else {
+        return false;
+    };
+    matches!(label.len(), 1..=64)
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && std::path::Path::new(executable).is_absolute()
 }
 
 pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {

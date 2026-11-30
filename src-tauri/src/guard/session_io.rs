@@ -40,6 +40,14 @@ impl SeatContext<'_> {
         self.seat.strip_prefix(self.session)?.strip_prefix('-')
     }
 
+    pub fn trusted_broker(&self, executable: &Path) -> bool {
+        let record = super::BrokerExecutable::path(self.state_dir, self.seat);
+        super::read_bounded(&record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<super::BrokerExecutable>(&bytes).ok())
+            .is_some_and(|broker| broker.matches(executable))
+    }
+
     pub fn local_request(&self, args: &[&str]) -> bool {
         if local_json_post(args, self.session) {
             return true;
@@ -137,7 +145,7 @@ impl SeatContext<'_> {
 }
 
 fn learning_role(role: &str) -> bool {
-    numbered_role(role, "worker-") || numbered_role(role, "fusion-")
+    numbered_role(role, "worker-") || numbered_role(role, "fusion-") || swarm_worker(role)
 }
 
 #[derive(serde::Deserialize)]
@@ -152,9 +160,10 @@ struct DebateSeat {
 }
 
 fn owns_task_file(role: &str, file: &str) -> bool {
-    (["worker-", "qa-worker-"]
+    ((["worker-", "qa-worker-", "planner-"]
         .iter()
         .any(|prefix| numbered_role(role, prefix))
+        || swarm_worker(role))
         && file == format!("{role}-task.md"))
         || role
             .strip_prefix("fusion-")
@@ -163,6 +172,12 @@ fn owns_task_file(role: &str, file: &str) -> bool {
         || debate_role(role).is_some_and(|(index, round)| {
             file == format!("debate-debater-{index}-round-{round}-task.md")
         })
+}
+
+fn swarm_worker(role: &str) -> bool {
+    role.strip_prefix("planner-")
+        .and_then(|suffix| suffix.split_once("-worker-"))
+        .is_some_and(|(planner, worker)| number(planner).is_some() && number(worker).is_some())
 }
 
 fn debate_role(role: &str) -> Option<(u8, u8)> {

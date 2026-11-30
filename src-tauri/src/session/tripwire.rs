@@ -152,8 +152,8 @@ impl<'a> ManagedSeatLaunch<'a> {
     }
 }
 
-pub(crate) fn can_review(state: &SessionState) -> bool {
-    !matches!(state, SessionState::Completed | SessionState::Closed)
+pub(crate) fn is_stopped(state: &SessionState) -> bool {
+    matches!(state, SessionState::Completed | SessionState::Closed)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,7 +227,7 @@ pub(crate) async fn watch(state: Arc<AppState>) {
             sessions
                 .into_iter()
                 .filter_map(|session| {
-                    if !can_review(&session.state) {
+                    if is_stopped(&session.state) {
                         return None;
                     }
                     let dir = state_dir(&session.project_path, &session.id);
