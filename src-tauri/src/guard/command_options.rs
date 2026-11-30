@@ -1,6 +1,6 @@
 //! Argument roles for commands with policy-relevant options.
 
-use super::{finish_word, option_value, ps_parameter};
+use super::{finish_word, option_value, path_like, ps_parameter, Access, PathOperand, Segment};
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -47,91 +47,6 @@ fn consume_descriptor(chars: &mut Peekable<Chars<'_>>) -> bool {
     }
     *chars = candidate;
     true
-}
-
-pub(super) fn unsafe_git_push<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    let mut push_aliases = Vec::new();
-    while let Some(arg) = args.next() {
-        let config = match arg {
-            "-c" => args.next(),
-            "-C" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace" => {
-                args.next();
-                None
-            }
-            _ if arg.starts_with("-c") => arg.get(2..),
-            _ if arg.starts_with('-') => None,
-            _ if arg.eq_ignore_ascii_case("push") => return unsafe_push_arguments(args),
-            _ => {
-                return push_aliases
-                    .iter()
-                    .any(|alias: &&str| alias.eq_ignore_ascii_case(arg))
-            }
-        };
-        if let Some(alias) = config.and_then(push_alias) {
-            push_aliases.push(alias);
-        }
-    }
-    false
-}
-
-fn push_alias(config: &str) -> Option<&str> {
-    let (name, body) = config.split_once('=')?;
-    let prefix = name.get(..6)?;
-    if !prefix.eq_ignore_ascii_case("alias.") {
-        return None;
-    }
-    let body = body.trim_start();
-    let pushes = body.starts_with('!')
-        || body
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|word| word.eq_ignore_ascii_case("push"));
-    pushes.then_some(&name[6..])
-}
-
-fn unsafe_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    let mut operands = 0;
-    let mut flags = true;
-    while let Some(arg) = args.next() {
-        if flags && arg == "--" {
-            flags = false;
-        } else if flags && arg.starts_with('-') {
-            if unsafe_push_flag(arg) {
-                return true;
-            }
-            if matches!(
-                arg,
-                "-o" | "--push-option" | "--receive-pack" | "--exec" | "--repo"
-            ) {
-                args.next();
-            }
-        } else {
-            let destination = arg.rsplit(':').next().unwrap_or(arg).to_ascii_lowercase();
-            if arg.starts_with('+')
-                || matches!(
-                    destination.as_str(),
-                    "main" | "refs/heads/main" | "head" | "@" | ""
-                )
-            {
-                return true;
-            }
-            operands += 1;
-        }
-    }
-    operands < 2
-}
-
-fn unsafe_push_flag(arg: &str) -> bool {
-    if let Some(long) = arg.strip_prefix("--") {
-        return long.starts_with("force")
-            || matches!(long, "all" | "branches" | "mirror" | "prune" | "delete");
-    }
-    arg.strip_prefix('-').is_some_and(|short| {
-        short
-            .chars()
-            .take_while(|&flag| flag != 'o')
-            .any(|flag| flag == 'f' || flag == 'd')
-    })
 }
 
 pub(super) fn upload(program: &str, args: &[&str]) -> bool {
@@ -212,4 +127,169 @@ fn sensitive_argument(arg: &str) -> bool {
     ]
     .iter()
     .any(|marker| arg.contains(marker))
+}
+
+pub(super) fn path_operands<'a>(
+    segment: &'a Segment,
+    git: Option<&super::GitCommand<'_>>,
+    arguments: bool,
+) -> impl Iterator<Item = PathOperand<'a>> {
+    let first = segment.program_index().unwrap_or(0);
+    let access = segment.access(git);
+    let file_operands = segment.uses_file_operands();
+    let arguments = arguments && !segment.changes_directory();
+    let mut git_prefix = git.map_or(0, |git| git.prefix_len);
+    segment
+        .words
+        .iter()
+        .enumerate()
+        .scan(None, move |redirection, (index, word)| {
+            if let Some(access) = redirection_access(word) {
+                *redirection = Some(access);
+                return Some(None);
+            }
+            let redirected = redirection.take();
+            if redirected.is_none() {
+                if index <= first || !arguments {
+                    return Some(None);
+                }
+                if git_prefix != 0 {
+                    git_prefix -= 1;
+                    return Some(None);
+                }
+            }
+            let (flag, argument) = option_value(word);
+            if argument.is_some() && ps_parameter(flag, "value") {
+                return Some(None);
+            }
+            let word = argument.unwrap_or(word);
+            let word = word.trim_start_matches('@');
+            let word = if segment.program() == "go" && word.starts_with("./") {
+                word.strip_suffix("/...").unwrap_or(word)
+            } else {
+                word
+            };
+            let plain_operand =
+                file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
+            let candidate = (redirected.is_some() || path_like(word) || plain_operand)
+                && !word.is_empty()
+                && !word.contains("://")
+                && !word.starts_with("/dev/");
+            Some(candidate.then_some(PathOperand {
+                spelling: word,
+                access: redirected.unwrap_or(access),
+                required: redirected.is_some() || plain_operand,
+                redirected: redirected.is_some(),
+            }))
+        })
+        .flatten()
+}
+
+fn redirection_access(word: &str) -> Option<Access> {
+    match word {
+        ">" | ">>" => Some(Access::Write),
+        "<" | "<<" => Some(Access::Read),
+        _ => None,
+    }
+}
+
+pub(super) fn without_redirections<'a>(
+    args: impl Iterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    without_redirection_tokens(args.enumerate()).map(|(_, token)| token)
+}
+
+pub(super) fn without_redirection_tokens<'a>(
+    mut args: impl Iterator<Item = (usize, &'a str)>,
+) -> impl Iterator<Item = (usize, &'a str)> {
+    std::iter::from_fn(move || loop {
+        match args.next()? {
+            (_, ">" | ">>" | "<" | "<<") => {
+                args.next()?;
+            }
+            token => return Some(token),
+        }
+    })
+}
+
+pub(super) fn search_sources<'a>(
+    program: &str,
+    args: impl Iterator<Item = &'a str>,
+    piped: bool,
+) -> Option<Result<Vec<&'a str>, ()>> {
+    matches!(program, "rg" | "grep" | "select-string").then(|| bounded_search(program, args, piped))
+}
+
+fn bounded_search<'a>(
+    program: &str,
+    mut args: impl Iterator<Item = &'a str>,
+    piped: bool,
+) -> Result<Vec<&'a str>, ()> {
+    let powershell = program == "select-string";
+    if search_has_external_options(program) {
+        return Err(());
+    }
+    let mut pattern = false;
+    let mut options = true;
+    let mut files = Vec::new();
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
+        } else if options && arg.starts_with('-') {
+            match arg {
+                "-e" | "--regexp" if !powershell => {
+                    args.next().ok_or(())?;
+                    pattern = true;
+                }
+                _ if powershell && arg.eq_ignore_ascii_case("-Pattern") => {
+                    args.next().ok_or(())?;
+                    pattern = true;
+                }
+                _ if powershell && arg.eq_ignore_ascii_case("-LiteralPath") => {
+                    files.push(args.next().ok_or(())?);
+                }
+                _ if allowed_search_flag(program, arg) => {}
+                _ => return Err(()),
+            }
+        } else if !pattern {
+            pattern = true;
+        } else {
+            files.push(arg);
+        }
+    }
+    if pattern
+        && (!files.is_empty() || piped && !powershell)
+        && files.iter().all(|file| literal_search_file(file))
+    {
+        Ok(files)
+    } else {
+        Err(())
+    }
+}
+
+fn search_has_external_options(program: &str) -> bool {
+    match program {
+        "rg" => std::env::var_os("RIPGREP_CONFIG_PATH").is_some(),
+        "grep" => std::env::var_os("GREP_OPTIONS").is_some(),
+        _ => false,
+    }
+}
+
+fn allowed_search_flag(program: &str, arg: &str) -> bool {
+    if program == "select-string" {
+        return false;
+    }
+    match arg {
+        "--line-number" | "--ignore-case" | "--fixed-strings" => true,
+        "--no-config" => program == "rg",
+        "--extended-regexp" => program == "grep",
+        arg if !arg.starts_with("--") => arg[1..]
+            .bytes()
+            .all(|flag| b"nivFwxclq".contains(&flag) || program == "grep" && flag == b'E'),
+        _ => false,
+    }
+}
+
+fn literal_search_file(file: &str) -> bool {
+    !file.is_empty() && file != "-" && !file.contains(['*', '?', '[', ']', ','])
 }

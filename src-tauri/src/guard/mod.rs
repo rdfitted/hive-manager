@@ -6,6 +6,8 @@ mod call;
 mod command;
 mod entry;
 pub mod frozen;
+mod git_command;
+mod git_push;
 pub mod ledger;
 mod paths;
 mod policy;
@@ -58,6 +60,8 @@ pub fn launch_mode() -> GuardMode {
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct SeatState {
     worktree: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree_spelling: Option<PathBuf>,
     home: Option<PathBuf>,
     app_data: Option<PathBuf>,
     codex_home: Option<PathBuf>,
@@ -79,6 +83,10 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     validate_policy(&policy)?;
     let state = SeatState {
         worktree: worktree.map(std::fs::canonicalize).transpose()?,
+        worktree_spelling: worktree
+            .filter(|path| cfg!(unix) && path.is_absolute())
+            .map(paths::long_spelling)
+            .transpose()?,
         home: absolute_env("USERPROFILE").or_else(|| absolute_env("HOME")),
         app_data: absolute_env("APPDATA"),
         codex_home: absolute_env("CODEX_HOME"),
@@ -89,7 +97,11 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     persist(
         &seats.join(format!("{seat}.json")),
         &serde_json::to_vec(&state)?,
-    )
+    )?;
+    match std::fs::remove_file(agy_root_file(state_dir, seat)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,11 +176,15 @@ fn seat_state(state_dir: &Path, seat: &str) -> io::Result<SeatState> {
     serde_json::from_slice(&read_bounded(&file)?).map_err(io::Error::from)
 }
 
+fn agy_root_file(state_dir: &Path, seat: &str) -> PathBuf {
+    state_dir
+        .join(SEAT_DIR)
+        .join(format!("{seat}.agy-conversation"))
+}
+
 fn agy_child_id(state_dir: &Path, seat: &str, conversation: &str) -> io::Result<Option<String>> {
     validate_id(seat)?;
-    let path = state_dir
-        .join(SEAT_DIR)
-        .join(format!("{seat}.agy-conversation"));
+    let path = agy_root_file(state_dir, seat);
     let root = match read_bounded(&path) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

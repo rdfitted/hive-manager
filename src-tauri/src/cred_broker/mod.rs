@@ -301,20 +301,46 @@ impl<'a> Broker<'a> {
             }
             Err(error) => return self.refuse(Some(&invocation.profile), Some(tier), error),
         };
-        self.record(
+        self.start_authorized(invocation, &matched, &secret)?
+            .finish(patterns)
+    }
+
+    fn start_authorized(
+        &self,
+        invocation: &Invocation,
+        matched: &Matched,
+        secret: &str,
+    ) -> Result<child::Running> {
+        // Freeze, the decision row, and supervised spawn use the hook's lock.
+        // Return the running child so output collection waits outside the lock.
+        let lock = ledger::AdmissionLock::acquire_for_spawn(&self.context.state_dir)
+            .map_err(|_| Failure::LedgerUnavailable)?;
+        let failure = match frozen::is_frozen(&self.context.state_dir) {
+            Ok(false) => None,
+            Ok(true) => Some(Failure::Frozen),
+            Err(_) => Some(Failure::GuardUnavailable),
+        };
+        let (decision, code) = match failure {
+            Some(error) => (GuardDecision::Deny, error.code()),
+            None => (GuardDecision::Allow, "broker_command_allowed"),
+        };
+        lock.append(&self.row(
             Some(&invocation.profile),
-            Some(tier),
-            GuardDecision::Allow,
-            "broker_command_allowed",
-        )?;
-        child::run(
+            Some(matched.profile.tier),
+            decision,
+            code,
+        ))
+        .map_err(|_| Failure::LedgerUnavailable)?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        child::start(
             &matched.executable,
             &matched.cwd,
             &invocation.args,
             &self.context.child_environment,
             &matched.profile.child_env,
-            &secret,
-            patterns,
+            secret,
         )
     }
 
@@ -330,7 +356,21 @@ impl<'a> Broker<'a> {
         decision: GuardDecision,
         code: &str,
     ) -> Result<()> {
-        let row = DecisionRow {
+        ledger::append(
+            &self.context.state_dir,
+            &self.row(profile, tier, decision, code),
+        )
+        .map_err(|_| Failure::LedgerUnavailable)
+    }
+
+    fn row(
+        &self,
+        profile: Option<&str>,
+        tier: Option<Tier>,
+        decision: GuardDecision,
+        code: &str,
+    ) -> DecisionRow {
+        DecisionRow {
             surface: ledger::SURFACE.into(),
             ts: ledger::timestamp(),
             session: self.context.session.clone(),
@@ -349,8 +389,7 @@ impl<'a> Broker<'a> {
             conversation_id: None,
             profile: profile.map(str::to_owned),
             tier: tier.map(|tier| tier.name().to_owned()),
-        };
-        ledger::append(&self.context.state_dir, &row).map_err(|_| Failure::LedgerUnavailable)
+        }
     }
 }
 

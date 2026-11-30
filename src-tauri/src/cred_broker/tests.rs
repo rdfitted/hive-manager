@@ -266,6 +266,43 @@ fn fixture_guard() {
 }
 
 #[test]
+fn frozen_after_authorization_denies_native_spawn_and_records_only_denial() {
+    let fixture = Fixture::repo("write_nonprod");
+    let broker = fixture.broker();
+    let invocation = Invocation::parse(fixture.argv().into_iter()).unwrap();
+    let matched = broker.admit(&invocation).unwrap();
+    let secret = matched
+        .profile
+        .source
+        .resolve(&fixture.context.project_root, false)
+        .unwrap();
+    check_ready(&fixture.context).unwrap();
+    frozen::freeze(
+        &fixture.context.state_dir,
+        &frozen::FreezeRecord {
+            ts: ledger::timestamp(),
+            seat: fixture.context.seat.clone(),
+            vendor: fixture.context.vendor.clone(),
+            tool: "fixture".into(),
+            reason_code: "fixture_freeze".into(),
+            rule_id: "fixture_freeze".into(),
+            input_summary: "freeze fixture".into(),
+        },
+    )
+    .unwrap();
+
+    // Exercise the same final admission and native spawn path as execute().
+    let result = broker
+        .start_authorized(&invocation, &matched, &secret)
+        .and_then(|running| running.finish(stream::Patterns::new(&secret)));
+    assert!(matches!(result, Err(Failure::Frozen)));
+    let (_, rows) = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].decision, GuardDecision::Deny);
+    assert_eq!(rows[0].reason_code, "hive_frozen");
+}
+
+#[test]
 fn gate2_child_gets_secret_and_output_and_ledger_do_not() {
     let fixture = Fixture::repo("write_nonprod");
     fixture.attempt_raw_read();

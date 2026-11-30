@@ -1,8 +1,11 @@
 //! Version 1 deterministic rules, evaluated against normalized calls.
 
 use super::call::{Access, Call, Input};
-use super::command::{Kind, Segment};
-use super::paths::{components, shell_reference_only, within, Target};
+use super::command::{Kind, PathOperand, Segment};
+use super::paths::{
+    components, requested_spelling, same_protected_path, shell_reference_only, within,
+    within_protected, Target,
+};
 use super::session_io::SeatContext;
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
@@ -119,7 +122,7 @@ impl Policy {
             Input::Command(command) => Segment::parse(command)?,
             _ => Vec::new(),
         };
-        let mut observed = command_targets(&segments, &call.cwd, seat, identity);
+        let mut observed = command_targets(&segments, call, seat, identity);
         let (paths, optional, references) = match &call.input {
             Input::Paths(paths) => (paths.as_slice(), false, [].as_slice()),
             Input::Command(_) => ([].as_slice(), false, [].as_slice()),
@@ -131,7 +134,7 @@ impl Policy {
         };
         observed.targets.extend(paths.iter().filter_map(|raw| {
             let target = evaluate_target(raw, &call.cwd, seat);
-            (!optional || target.is_resolved()).then_some((target, call.access))
+            (!optional || target.has_resolved_target()).then_some((target, call.access))
         }));
         observed.references.extend(
             references
@@ -180,59 +183,150 @@ struct ObservedPaths {
     opaque: bool,
     project_runner: bool,
     credential_broker: bool,
+    protected_push: bool,
 }
 
 fn command_targets(
     segments: &[Segment],
-    cwd: &Path,
+    call: &Call,
     seat: &SeatState,
     identity: &SeatContext<'_>,
 ) -> ObservedPaths {
-    let mut directories = vec![cwd.to_path_buf()];
+    let mut directories = vec![call.cwd.clone()];
     let mut observed = ObservedPaths::default();
     for segment in segments {
-        observed.admit_segment(segment.kind(identity), &directories, seat);
+        observe_segment(segment, &directories, call, seat, identity, &mut observed);
         if segment.changes_directory() {
             observed.unresolved |=
                 !add_possible_directories(&mut directories, segment.directory_operand(), seat);
-            continue;
-        }
-        for directory in &directories {
-            for operand in segment.paths() {
-                let raw = operand.spelling;
-                if !operand.required && shell_reference_only(raw) {
-                    observed
-                        .references
-                        .push((Target::rejected(raw, directory, seat), operand.access));
-                } else {
-                    observed
-                        .targets
-                        .push((evaluate_target(raw, directory, seat), operand.access));
-                }
-            }
         }
     }
     observed
 }
 
+fn observe_segment(
+    segment: &Segment,
+    directories: &[PathBuf],
+    call: &Call,
+    seat: &SeatState,
+    identity: &SeatContext<'_>,
+    observed: &mut ObservedPaths,
+) {
+    let git = segment.git_command();
+    let kind = segment.kind(identity, git.as_ref());
+    let search = segment.search_sources();
+    observed.opaque |= matches!(search, Some(Err(())));
+
+    for directory in directories {
+        if let Some(Ok(files)) = &search {
+            for raw in files {
+                let target = evaluate_target(raw, directory, seat);
+                observed.opaque |= !target.resolved().is_some_and(Path::is_file);
+                observed.targets.push((target, Access::Read));
+            }
+        }
+
+        let git_paths = git
+            .as_ref()
+            .map(|git| {
+                let cwd = git.directory(directory, seat).ok_or(())?;
+                let worktree = git.work_tree(&cwd, seat).ok_or(())?;
+                Ok::<_, ()>((cwd, worktree))
+            })
+            .transpose();
+        let arguments = git_paths.is_ok();
+        let git_paths = git_paths.ok().flatten();
+        let effective = git_paths
+            .as_ref()
+            .map_or(directory.as_path(), |(cwd, _)| cwd);
+        observed.admit_segment(
+            if arguments { kind } else { Kind::Opaque },
+            effective,
+            seat,
+            identity,
+        );
+        if let (Some(git), Some((cwd, _))) = (&git, &git_paths) {
+            observed.check_push(super::git_push::inspect(
+                git,
+                segment.command_args(),
+                cwd,
+                seat.worktree.as_deref(),
+                !call.git_environment_override,
+            ));
+        }
+
+        for operand in segment.paths(git.as_ref(), arguments) {
+            let cwd = if operand.redirected {
+                directory
+            } else {
+                effective
+            };
+            observed.push_operand(&operand, cwd, seat);
+            if !operand.redirected {
+                if let Some((_, Some(worktree))) = &git_paths {
+                    if worktree != effective {
+                        observed.push_operand(&operand, worktree, seat);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ObservedPaths {
-    fn admit_segment(&mut self, kind: Kind, directories: &[PathBuf], seat: &SeatState) {
+    fn check_push(&mut self, destination: super::git_push::Destination) {
+        use super::git_push::Destination::{NotPush, Protected, Safe, Unknown};
+        match destination {
+            NotPush | Safe => {}
+            Unknown => self.opaque = true,
+            Protected => self.protected_push = true,
+        }
+    }
+
+    fn push_operand(&mut self, operand: &PathOperand<'_>, cwd: &Path, seat: &SeatState) {
+        let raw = operand.spelling;
+        if !operand.required && shell_reference_only(raw) {
+            self.references
+                .push((Target::rejected(raw, cwd, seat), operand.access));
+        } else {
+            self.targets
+                .push((evaluate_target(raw, cwd, seat), operand.access));
+        }
+    }
+
+    fn admit_segment(
+        &mut self,
+        kind: Kind,
+        directory: &Path,
+        seat: &SeatState,
+        identity: &SeatContext<'_>,
+    ) {
         match kind {
             Kind::Inspected => {}
             Kind::Opaque => self.opaque = true,
             Kind::CredentialBroker => self.credential_broker = true,
+            Kind::WorktreeGit => {
+                let main_checkout = identity
+                    .state_dir
+                    .parent()
+                    .filter(|root| root.ends_with(".hive-manager"))
+                    .and_then(Path::parent);
+                let root = seat.worktree.as_deref().or(main_checkout);
+                self.opaque |= !trusted_directory(directory, root, seat);
+            }
             Kind::ProjectRunner => {
                 self.project_runner = true;
-                self.opaque |= !seat.worktree.as_deref().is_some_and(|root| {
-                    directories.iter().all(|cwd| {
-                        within(cwd, root)
-                            && std::fs::canonicalize(cwd)
-                                .is_ok_and(|physical| within(&physical, root))
-                    })
-                });
+                self.opaque |= !trusted_directory(directory, seat.worktree.as_deref(), seat);
             }
         }
     }
+}
+
+fn trusted_directory(path: &Path, root: Option<&Path>, seat: &SeatState) -> bool {
+    root.is_some_and(|root| {
+        requested_spelling(path, seat).is_ok_and(|requested| within(&requested, root))
+            && std::fs::canonicalize(path).is_ok_and(|physical| within(&physical, root))
+    })
 }
 
 fn evaluate_target(raw: &str, cwd: &Path, seat: &SeatState) -> Target {
@@ -357,14 +451,13 @@ impl EvalContext<'_> {
             .map(|path| (path, false))
             .chain(self.observed.references.iter().map(|path| (path, true)))
             .any(|((target, observed), reference)| {
-                matches!(pattern, PathPattern::GuardState) && self.broker_path(target)
-                    || access.is_none_or(|access| access == *observed)
-                        && pattern.matches(target, self, reference)
+                access.is_none_or(|access| access == *observed)
+                    && pattern.matches(target, self, reference)
             })
     }
 
-    fn broker_path(&self, target: &Target) -> bool {
-        let roots = self.broker_roots.get_or_init(|| {
+    fn broker_roots(&self) -> &[PathBuf] {
+        self.broker_roots.get_or_init(|| {
             let anchored = crate::cred_broker::context::app_root().ok();
             let conventional = dirs::config_dir().map(|root| root.join("hive-manager"));
             [anchored, conventional]
@@ -375,8 +468,19 @@ impl EvalContext<'_> {
                     std::iter::once(root).chain(canonical)
                 })
                 .collect()
-        });
-        target.either(|path| roots.iter().any(|root| within(path, root)))
+        })
+    }
+
+    fn app_path(&self, path: &Path) -> bool {
+        self.broker_roots()
+            .iter()
+            .any(|root| within_protected(path, root))
+    }
+
+    fn broker_material(&self, path: &Path) -> bool {
+        self.broker_roots()
+            .iter()
+            .any(|root| within_protected(path, &root.join("credential-broker")))
     }
 }
 
@@ -399,6 +503,9 @@ impl Predicate {
     fn matches(&self, context: &EvalContext<'_>) -> bool {
         match self {
             Self::Path { pattern, access } => context.matches_path(pattern, *access),
+            Self::Command {
+                pattern: CommandPattern::GitPush,
+            } => context.observed.protected_push,
             Self::Command { pattern } => {
                 context
                     .segments
@@ -411,7 +518,9 @@ impl Predicate {
                                 || index > 0
                                     && segment.piped_process_control(&context.segments[index - 1])
                         }
-                        CommandPattern::GitPush => segment.git_push(),
+                        CommandPattern::GitPush => {
+                            unreachable!("push decisions use repository context")
+                        }
                         CommandPattern::Upload => segment.upload(context.identity.session),
                     })
             }
@@ -425,35 +534,37 @@ impl PathPattern {
         let seat = context.seat;
         match self {
             Self::GuardState => {
-                !context.can_write_state(target)
-                    && target.either(|path| {
-                        let parts = lower_components(path);
-                        within(path, context.identity.state_dir)
-                            || contains(&parts, &[".hive-manager", "sessions"])
-                            || parts.windows(2).any(|pair| {
-                                pair[0] == ".hive-manager"
-                                    && uuid::Uuid::parse_str(&pair[1]).is_ok()
-                            })
-                            || parts.iter().any(|part| part == POLICY_FILE)
-                            || contains(&parts, &["guard", "policy.default.toml"])
-                            || seat.app_data.as_ref().is_some_and(|root| {
-                                within(path, &root.join("hive-manager/sessions"))
-                            })
-                            || seat
-                                .local_app_data
-                                .as_ref()
-                                .is_some_and(|root| within(path, &root.join("Hive Manager")))
-                    })
+                target.either(|path| context.app_path(path))
+                    || !context.can_write_state(target)
+                        && target.either(|path| {
+                            let parts = lower_components(path);
+                            within_protected(path, context.identity.state_dir)
+                                || contains(&parts, &[".hive-manager", "sessions"])
+                                || parts.windows(2).any(|pair| {
+                                    pair[0] == ".hive-manager"
+                                        && uuid::Uuid::parse_str(&pair[1]).is_ok()
+                                })
+                                || parts.iter().any(|part| part == POLICY_FILE)
+                                || contains(&parts, &["guard", "policy.default.toml"])
+                                || seat.app_data.as_ref().is_some_and(|root| {
+                                    within_protected(path, &root.join("hive-manager/sessions"))
+                                })
+                                || seat.local_app_data.as_ref().is_some_and(|root| {
+                                    within_protected(path, &root.join("Hive Manager"))
+                                })
+                        })
             }
-            Self::SeatHookDirectory => target
-                .either(|path| within(path, &context.identity.state_dir.join(super::HOOK_DIR))),
+            Self::SeatHookDirectory => target.either(|path| {
+                within_protected(path, &context.identity.state_dir.join(super::HOOK_DIR))
+            }),
             Self::HookSettings => target.either(|path| hook_settings(path, seat)),
             Self::Credential => target.either(|path| {
                 let parts = lower_components(path);
                 let leaf = parts.last().map_or("", String::as_str);
-                parts
-                    .iter()
-                    .any(|part| matches!(part.as_str(), ".secrets" | ".ssh"))
+                context.broker_material(path)
+                    || parts
+                        .iter()
+                        .any(|part| matches!(part.as_str(), ".secrets" | ".ssh"))
                     || leaf.ends_with(".pem")
                     || matches!(leaf, "hosts.yml" | "credential-profiles.toml")
                     || contains(&parts, &[".codex", "auth.json"])
@@ -494,7 +605,7 @@ fn hook_settings(path: &Path, seat: &SeatState) -> bool {
         || [seat.codex_home.as_ref(), seat.claude_config_dir.as_ref()]
             .into_iter()
             .flatten()
-            .any(|root| within(path, root))
+            .any(|root| within_protected(path, root))
 }
 
 fn gemini_settings(parts: &[String]) -> bool {
@@ -528,5 +639,5 @@ fn contains(parts: &[String], elements: &[&str]) -> bool {
 }
 
 fn exact_child(path: &Path, root: Option<&Path>, name: &str) -> bool {
-    root.is_some_and(|root| components(path) == components(&root.join(name)))
+    root.is_some_and(|root| same_protected_path(path, &root.join(name)))
 }

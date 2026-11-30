@@ -5,7 +5,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) struct Target {
-    requested: PathBuf,
+    spelling: PathBuf,
+    requested: Option<PathBuf>,
     resolved: Option<PathBuf>,
 }
 
@@ -21,41 +22,53 @@ impl Target {
         } else {
             cwd.join(expanded)
         };
-        let requested = lexical(&candidate)?;
-        let resolved = resolve_existing_ancestor(&candidate).ok();
+        let spelling = lexical(&candidate)?;
+        let requested = requested_spelling(&spelling, seat).ok();
+        let resolved = physical_path(&candidate).ok();
         Ok(Self {
+            spelling,
             requested,
             resolved,
         })
     }
 
     pub fn either(&self, predicate: impl Fn(&Path) -> bool) -> bool {
-        predicate(&self.requested) || self.resolved.as_deref().is_some_and(predicate)
+        predicate(&self.spelling)
+            || self
+                .requested
+                .as_deref()
+                .filter(|path| *path != self.spelling)
+                .is_some_and(&predicate)
+            || self.resolved.as_deref().is_some_and(predicate)
     }
 
     pub fn inside(&self, root: Option<&Path>) -> bool {
-        root.is_some_and(|root| {
-            within(&self.requested, root)
-                && self
-                    .resolved
-                    .as_deref()
-                    .is_some_and(|path| within(path, root))
-        })
+        self.requested_inside(root)
+            && root.is_some_and(|root| self.resolved().is_some_and(|path| within(path, root)))
     }
 
     pub fn requested_inside(&self, root: Option<&Path>) -> bool {
-        root.is_some_and(|root| within(&self.requested, root))
+        root.is_some_and(|root| {
+            self.requested
+                .as_deref()
+                .is_some_and(|path| within(path, root))
+        })
     }
 
     pub fn requested(&self) -> &Path {
-        &self.requested
+        self.requested.as_deref().unwrap_or(&self.spelling)
     }
 
-    pub fn is_resolved(&self) -> bool {
+    pub fn has_resolved_target(&self) -> bool {
         self.resolved.is_some()
     }
 
+    pub fn is_resolved(&self) -> bool {
+        self.requested.is_some() && self.has_resolved_target()
+    }
+
     pub fn resolved(&self) -> Option<&Path> {
+        self.requested.as_ref()?;
         self.resolved.as_deref()
     }
 
@@ -65,8 +78,10 @@ impl Target {
         let spelling = denial_spelling(raw);
         let spelling = expand(&spelling, seat).unwrap_or_else(|_| PathBuf::from(spelling));
         let candidate = cwd.join(spelling);
+        let spelling = lexical(&candidate).unwrap_or(candidate);
         Self {
-            requested: lexical(&candidate).unwrap_or(candidate),
+            requested: requested_spelling(&spelling, seat).ok(),
+            spelling,
             resolved: None,
         }
     }
@@ -237,11 +252,56 @@ fn lexical(path: &Path) -> io::Result<PathBuf> {
     Ok(result)
 }
 
-fn resolve_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn requested_spelling(path: &Path, seat: &SeatState) -> io::Result<PathBuf> {
+    let path = long_spelling(path)?;
+    // The application selected this route when it provisioned the worktree.
+    // The physical target is still resolved independently for authorization.
+    if let (Some(spelling), Some(worktree)) = (&seat.worktree_spelling, &seat.worktree) {
+        if let Ok(relative) = path.strip_prefix(spelling) {
+            return Ok(worktree.join(relative));
+        }
+    }
+    Ok(path)
+}
+
+pub(super) fn long_spelling(path: &Path) -> io::Result<PathBuf> {
+    let path = lexical(path)?;
+    #[cfg(windows)]
+    let path = resolve_ancestor(&path, windows::long_path)?;
+    #[cfg(target_os = "macos")]
+    let path = macos_system_spelling(path);
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_system_spelling(path: PathBuf) -> PathBuf {
+    // Support the system routes used by macOS TEMP, including older seat state
+    // that predates the recorded worktree spelling.
+    for (system, physical) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        let Ok(suffix) = path.strip_prefix(system) else {
+            continue;
+        };
+        if std::fs::read_link(system)
+            .is_ok_and(|target| Path::new("/").join(target) == Path::new(physical))
+        {
+            return Path::new(physical).join(suffix);
+        }
+    }
+    path
+}
+
+fn physical_path(path: &Path) -> io::Result<PathBuf> {
+    resolve_ancestor(path, |path| std::fs::canonicalize(path))
+}
+
+fn resolve_ancestor(
+    path: &Path,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     let mut pending = Vec::new();
     let mut ancestor = path;
     loop {
-        match std::fs::canonicalize(ancestor) {
+        match resolve(ancestor) {
             Ok(mut resolved) => {
                 for part in pending.iter().rev() {
                     resolved.push(part);
@@ -266,11 +326,45 @@ fn resolve_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) fn within(path: &Path, root: &Path) -> bool {
-    let root = components(root);
-    if root.is_empty() {
-        return false;
+    compare_paths(path, root, |path, root| path.starts_with(root))
+}
+
+pub(super) fn within_protected(path: &Path, root: &Path) -> bool {
+    within(path, root) || matches_physical_root(root, |root| within(path, root))
+}
+
+pub(super) fn same_protected_path(path: &Path, expected: &Path) -> bool {
+    let equal = |expected: &Path| compare_paths(path, expected, |path, expected| path == expected);
+    equal(expected) || matches_physical_root(expected, equal)
+}
+
+#[cfg(unix)]
+fn matches_physical_root(root: &Path, matches: impl FnOnce(&Path) -> bool) -> bool {
+    physical_path(root).is_ok_and(|physical| matches(&physical))
+}
+
+#[cfg(not(unix))]
+fn matches_physical_root(_root: &Path, _matches: impl FnOnce(&Path) -> bool) -> bool {
+    false
+}
+
+fn compare_paths(path: &Path, root: &Path, compare: impl Fn(&[String], &[String]) -> bool) -> bool {
+    let path_key = components(path);
+    let root_key = components(root);
+    if compare(&path_key, &root_key) {
+        return true;
     }
-    components(path).starts_with(&root)
+    #[cfg(windows)]
+    {
+        // Drive letters and UNC servers do not participate in 8.3 expansion.
+        if path_key.get(..2) != root_key.get(..2) {
+            return false;
+        }
+        if let (Ok(path), Ok(root)) = (long_spelling(path), long_spelling(root)) {
+            return compare(&components(&path), &components(&root));
+        }
+    }
+    false
 }
 
 pub(super) fn components(path: &Path) -> Vec<String> {
@@ -323,6 +417,13 @@ pub(super) fn reserved_component(value: &str) -> bool {
     ) || matches!(
         stem.strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT")),
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "Ã‚Â¹" | "Ã‚Â²" | "Ã‚Â³")
     )
 }
+
+#[cfg(windows)]
+#[path = "windows_paths.rs"]
+mod windows;
+
+#[cfg(all(test, windows))]
+pub(super) use windows::short_path;

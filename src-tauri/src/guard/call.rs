@@ -48,6 +48,7 @@ pub(super) struct Call {
     pub input: Input,
     pub access: Access,
     pub cwd: PathBuf,
+    pub git_environment_override: bool,
     pub call_id: Option<String>,
     pub subagent_id: Option<String>,
     pub conversation_id: Option<String>,
@@ -112,6 +113,11 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
         input,
         access,
         cwd,
+        git_environment_override: ["env", "Env", "Environment"]
+            .iter()
+            .filter_map(|key| args.get(*key).and_then(Value::as_object))
+            .flat_map(Map::keys)
+            .any(|name| super::git_push::changes_repository_environment(name)),
         call_id: optional_label(match vendor {
             Vendor::Claude | Vendor::Codex => payload.get("tool_use_id"),
             Vendor::Agy => payload.pointer("/toolCall/id"),
@@ -170,6 +176,7 @@ fn normalize_action(
         "update_plan" | "todowrite" | "toolsearch" | "list_allowed_directories" => {
             (Access::Read, true)
         }
+        "invoke_subagent" if matches!(vendor, Vendor::Agy) && !mcp => agy_subagent(args)?,
         "agent" | "task" | "spawn_agent" | "invoke_subagent" | "wait_agent" | "taskcreate"
         | "taskget" | "tasklist" | "taskupdate" | "askuserquestion" => (Access::Write, true),
         name if name.starts_with("get_")
@@ -191,6 +198,15 @@ fn normalize_action(
         }
     }
     Ok((access, Input::Structured(input)))
+}
+
+fn agy_subagent(args: &Map<String, Value>) -> Result<(Access, bool), &'static str> {
+    if args.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("Workspace") && value.as_str() != Some("default")
+    }) {
+        return Err("subagent_workspace_unsupported");
+    }
+    Ok((Access::Write, true))
 }
 
 fn vendor_action(
