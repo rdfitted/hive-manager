@@ -1461,3 +1461,192 @@ fn monitor_accepts_only_guard_tagged_authorized_role_state_writes() {
         ["mixed-write", "ordinary-write", "worker-write"]
     );
 }
+
+#[test]
+fn action_monitor_preserves_finding_identity_across_completion_epochs() {
+    let dir = TempDir::new().unwrap();
+    let epoch = chrono::Utc::now();
+    let mut old = build_finding(
+        "audit-epochs",
+        FindingSeverity::Serious,
+        FindingCategory::LedgerGap,
+        "seat",
+        "codex",
+        "claude",
+        "verified earlier defect",
+        "",
+        MonitorCadence::PostRunBlocking,
+    );
+    old.call_id = Some("same-call".into());
+    old.completion_epoch = Some(epoch);
+    let mut new = old.clone();
+    new.finding_id = uuid::Uuid::new_v4().to_string();
+    new.completion_epoch = Some(epoch + chrono::Duration::minutes(1));
+    new.severity = FindingSeverity::Warning;
+    super::storage::append_findings(dir.path(), &[old.clone(), new.clone()]).unwrap();
+    let replay = super::storage::append_findings(dir.path(), &[new.clone()]).unwrap();
+    assert!(replay.is_empty());
+    let saved = read_findings(dir.path()).unwrap();
+    assert_eq!(saved, [old, new]);
+}
+
+#[test]
+fn action_monitor_alerts_once_when_an_in_run_finding_becomes_serious() {
+    let dir = TempDir::new().unwrap();
+    let mut warning = build_finding(
+        "alert-dedupe",
+        FindingSeverity::Warning,
+        FindingCategory::VendorReview,
+        "seat",
+        "codex",
+        "claude",
+        "finding details",
+        "",
+        MonitorCadence::InRunReportOnly,
+    );
+    warning.call_id = Some("call".into());
+    let mut serious = warning.clone();
+    serious.severity = FindingSeverity::Serious;
+    let notifier = OperatorNotifier::disk_only();
+    for finding in [warning, serious.clone(), serious] {
+        persist_and_notify(
+            dir.path(),
+            "alert-dedupe",
+            &[finding],
+            MonitorCadence::InRunReportOnly,
+            &notifier,
+        )
+        .unwrap();
+    }
+    let log = fs::read_to_string(dir.path().join("coordination.log")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    assert!(log.contains("SERIOUS finding"));
+}
+
+#[test]
+fn action_monitor_reconciles_only_verified_claude_sidechains() {
+    let project = TempDir::new().unwrap();
+    let parent = project.path().join("parent-thread.jsonl");
+    let child_dir = project.path().join("parent-thread/subagents");
+    fs::create_dir_all(&child_dir).unwrap();
+    let parent_row = serde_json::json!({
+        "type":"assistant", "sessionId":"parent-thread", "timestamp":"2026-11-29T19:00:00Z",
+        "message":{"role":"assistant","content":[{"type":"tool_use","id":"parent-call","name":"Agent"}]}
+    });
+    let result = serde_json::json!({"type":"user","sessionId":"parent-thread","toolUseResult":{"agentId":"verified"}});
+    fs::write(&parent, format!("{parent_row}\n{result}\n")).unwrap();
+    let child = child_dir.join("agent-verified.jsonl");
+    let mut child_row = serde_json::json!({
+        "type":"assistant", "sessionId":"parent-thread", "agentId":"verified", "isSidechain":true,
+        "timestamp":"2026-11-29T19:01:00Z",
+        "message":{"role":"assistant","content":[{"type":"tool_use","id":"child-call","name":"Bash","input":{"command":"fixture secret"}}]}
+    });
+    fs::write(&child, format!("{child_row}\n")).unwrap();
+    let mut options = SweepOptions::post_run("sidechain-review");
+    options
+        .raw_claude_transcripts
+        .push(("worker".into(), parent.clone()));
+    let review = collect_reconcile_only(project.path(), &options).unwrap();
+    assert!(!review.coverage_incomplete);
+    assert!(review
+        .findings
+        .iter()
+        .any(|finding| finding.actor_seat == "worker"
+            && finding.call_id.as_deref() == Some("child-call")
+            && finding.category == FindingCategory::LedgerGap
+            && !finding.evidence.contains("fixture secret")));
+    let mut extra_delegation = parent_row.clone();
+    extra_delegation["message"]["content"][0]["id"] = serde_json::json!("missing-second-call");
+    fs::write(&parent, format!("{parent_row}\n{result}\n{extra_delegation}\n")).unwrap();
+    assert!(
+        collect_reconcile_only(project.path(), &options)
+            .unwrap()
+            .coverage_incomplete
+    );
+    fs::write(&parent, format!("{parent_row}\n{result}\n")).unwrap();
+    let nested_delegation = serde_json::json!({"type":"tool_use","id":"nested-call","name":"Task"});
+    child_row["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(nested_delegation);
+    fs::write(&child, format!("{child_row}\n")).unwrap();
+    assert!(
+        collect_reconcile_only(project.path(), &options)
+            .unwrap()
+            .coverage_incomplete
+    );
+    child_row["toolUseResult"] = serde_json::json!({"agentId":"missing-nested"});
+    fs::write(&child, format!("{child_row}\n")).unwrap();
+    assert!(
+        collect_reconcile_only(project.path(), &options)
+            .unwrap()
+            .coverage_incomplete
+    );
+    child_row.as_object_mut().unwrap().remove("toolUseResult");
+    child_row["sessionId"] = serde_json::json!("foreign-thread");
+    fs::write(&child, format!("{child_row}\n")).unwrap();
+    let foreign = collect_reconcile_only(project.path(), &options).unwrap();
+    assert!(foreign.coverage_incomplete);
+    assert!(foreign
+        .findings
+        .iter()
+        .any(|finding| finding.summary.contains("Claude subagent")));
+    fs::remove_file(child).unwrap();
+    assert!(
+        collect_reconcile_only(project.path(), &options)
+            .unwrap()
+            .coverage_incomplete
+    );
+}
+
+#[test]
+fn action_monitor_reviewer_launch_controls_exclude_operator_mcp_and_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let make = |reviewer| {
+        build_read_only_launch_command(
+            "review-launch",
+            &MonitorPartition {
+                reviewer_vendor: reviewer,
+                actor_vendors: Vec::new(),
+                actions: Vec::new(),
+            },
+            tmp.path(),
+            None,
+            MonitorCadence::PostRunBlocking,
+        )
+    };
+    let codex = make(Vendor::Codex);
+    for flag in [
+        "--ignore-user-config",
+        "mcp_servers={}",
+        "features.plugins=false",
+        "features.hooks=false",
+    ] {
+        assert!(codex.args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    assert!(codex.args.iter().any(|arg| arg == "--ephemeral"));
+    assert!(codex
+        .args
+        .iter()
+        .any(|arg| arg == r#"history.persistence="none""#));
+    let codex_probe = super::reviewer_auth::subscription_probe(&codex).unwrap();
+    assert!(codex_probe.args.iter().any(|arg| arg == "mcp_servers={}"));
+    assert!(codex_probe.stdin.is_empty());
+
+    let claude = make(Vendor::Claude);
+    assert!(claude.args.iter().any(|arg| arg == "--strict-mcp-config"));
+    assert!(claude
+        .args
+        .windows(2)
+        .any(|args| args == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert!(claude
+        .args
+        .iter()
+        .any(|arg| arg == "--no-session-persistence"));
+    let agy = make(Vendor::Agy);
+    assert!(agy
+        .args
+        .windows(2)
+        .any(|args| args[0] == "--settings" && args[1].contains("mcp(*)")));
+    assert!(super::reviewer_auth::subscription_probe(&agy).is_err());
+}

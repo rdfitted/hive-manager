@@ -13,7 +13,7 @@
 //!   of session, cadence, actor seat/vendor, and reviewer vendor (E-4), failing
 //!   closed on malformed, unknown-action, out-of-partition, or self-graded output.
 
-use super::reviewer_auth::{self, CLAUDE_SETTING_SOURCES, CODEX_AUTH_CONFIG};
+use super::reviewer_auth::{self, CLAUDE_MCP_CONFIG, CLAUDE_SETTING_SOURCES, CODEX_AUTH_CONFIG};
 use super::storage::{
     build_finding, scrub_secret_text, ActionMonitorFinding, FindingCategory, FindingSeverity,
     MonitorCadence,
@@ -222,7 +222,13 @@ pub fn build_read_only_launch_command(
             let store_dir = agent_store::store_dir_for(&store_id);
             let mut args: Vec<String> = CODEX_AUTH_CONFIG
                 .into_iter()
-                .chain(["exec", "-s", "read-only"])
+                .chain([
+                    "exec",
+                    "--ignore-user-config",
+                    "--ephemeral",
+                    "-s",
+                    "read-only",
+                ])
                 .map(str::to_owned)
                 .collect();
             args.extend(agent_store::isolation_args(binary, &store_dir));
@@ -257,6 +263,7 @@ pub fn build_read_only_launch_command(
             (args, "--mode plan".to_string(), format!("{message}\n"))
         }
         Vendor::Claude => {
+            env.insert("CLAUDE_CODE_SKIP_PROMPT_HISTORY".into(), "1".into());
             let mut args = vec!["--permission-mode".to_string(), "plan".to_string()];
             if let Some(m) = model {
                 args.push("--model".to_string());
@@ -268,7 +275,11 @@ pub fn build_read_only_launch_command(
                 "--setting-sources".into(),
                 CLAUDE_SETTING_SOURCES.into(),
                 "--mcp-config".into(),
-                r#"{"mcpServers":{}}"#.into(),
+                CLAUDE_MCP_CONFIG.into(),
+                "--settings".into(),
+                r#"{"disableAllHooks":true}"#.into(),
+                "--no-session-persistence".into(),
+                "--no-chrome".into(),
                 "--tools".into(),
                 String::new(),
                 "-p".into(),

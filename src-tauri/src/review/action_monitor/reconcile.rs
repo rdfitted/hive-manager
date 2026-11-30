@@ -45,7 +45,7 @@ pub struct ReconcileConfig {
 #[derive(Clone, Debug, Default)]
 pub struct ReconcileReport {
     pub coverage_incomplete: bool,
-    pub(super) evidence_digest: [u8; 32],
+    pub(crate) evidence_digest: [u8; 32],
     pub review_actions: Vec<ReviewAction>,
     pub findings: Vec<ActionMonitorFinding>,
     pub matched_observed_count: usize,

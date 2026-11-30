@@ -5,7 +5,7 @@ use super::spawner::{
     build_read_only_launch_command, partition_chunks, validate_reviewer_result, MonitorRunOutput,
 };
 use super::storage::{build_finding, ActionMonitorFinding, FindingCategory, FindingSeverity};
-use super::vendor::{assign_partitions, MonitorPartition, Vendor};
+use super::vendor::{assign_available_partitions, MonitorPartition, Vendor};
 use super::SweepOptions;
 use crate::cli::health::{CliHealth, LoginStatus};
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ use std::time::Duration;
 pub(super) struct ReviewerOutcome {
     pub findings: Vec<ActionMonitorFinding>,
     pub unreviewable: bool,
+    pub retry_reason: Option<String>,
 }
 
 pub(super) fn eligible_reviewers(health: &[CliHealth]) -> Vec<Vendor> {
@@ -44,16 +45,14 @@ pub(super) async fn review_partitions(
     let mut outcome = ReviewerOutcome {
         findings: Vec::new(),
         unreviewable: false,
+        retry_reason: None,
     };
     while let Some(partition) = pending.pop_front() {
         if !pool.contains(&partition.reviewer_vendor) {
-            match assign_partitions(&partition.actions, &pool) {
-                Ok(reassigned) => pending.extend(reassigned),
-                Err(_) => outcome.record_unavailable(
-                    options,
-                    partition.reviewer_vendor,
-                    "No authenticated non-acting reviewer covers these actions",
-                ),
+            let (reassigned, uncovered) = assign_available_partitions(&partition.actions, &pool);
+            pending.extend(reassigned);
+            for actor in uncovered {
+                outcome.record_actor_unavailable(options, actor);
             }
             continue;
         }
@@ -78,6 +77,10 @@ pub(super) async fn review_partitions(
                 pending.extend(chunks);
                 break;
             }
+            if let Some(reason) = transient_failure(&output) {
+                outcome.record_transient(options, chunk.reviewer_vendor, reason);
+                continue;
+            }
             outcome.findings.extend(validate_reviewer_result(
                 &options.session_id,
                 &chunk,
@@ -89,7 +92,39 @@ pub(super) async fn review_partitions(
     outcome
 }
 
+fn transient_failure(output: &io::Result<MonitorRunOutput>) -> Option<&'static str> {
+    match output {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Some("timed out"),
+        Err(error) if error.kind() != io::ErrorKind::InvalidData => Some("could not run"),
+        Ok(output) if output.exit_code != Some(0) => Some("exited unsuccessfully"),
+        _ => None,
+    }
+}
+
 impl ReviewerOutcome {
+    fn record_transient(&mut self, options: &SweepOptions, vendor: Vendor, reason: &str) {
+        let reason = format!("{} reviewer {reason}", vendor.as_str());
+        self.retry_reason.get_or_insert_with(|| reason.clone());
+        if options.cadence == super::MonitorCadence::InRunReportOnly {
+            let mut finding = reviewer_unavailable(options, vendor, &reason);
+            finding.severity = FindingSeverity::Warning;
+            self.findings.push(finding);
+        }
+    }
+
+    pub(super) fn record_actor_unavailable(&mut self, options: &SweepOptions, actor: Vendor) {
+        let reason = format!(
+            "No authenticated non-acting reviewer covers {} actions",
+            actor.as_str()
+        );
+        self.retry_reason.get_or_insert_with(|| reason.clone());
+        let mut finding = reviewer_unavailable(options, actor, &reason);
+        finding.actor_vendor = actor.as_str().into();
+        finding.reviewer_vendor = super::storage::UNASSIGNED_REVIEWER.into();
+        finding.severity = FindingSeverity::Warning;
+        self.findings.push(finding);
+    }
+
     fn record_unavailable(&mut self, options: &SweepOptions, vendor: Vendor, reason: &str) {
         self.unreviewable = true;
         self.findings

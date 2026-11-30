@@ -492,12 +492,6 @@ fn read_bound_codex_rollout(
     Ok(actions)
 }
 
-/// Read and parse a raw Claude Code transcript JSONL file on disk.
-pub fn read_raw_claude_transcript(path: &Path, seat: &str) -> io::Result<Vec<ObservedAction>> {
-    let content = fs::read_to_string(path)?;
-    Ok(parse_claude_transcript_jsonl(&content, seat))
-}
-
 /// Read a raw Codex fixture. Production reads use a checked seat binding.
 #[cfg(test)]
 pub fn read_raw_codex_rollout(path: &Path, seat: &str) -> io::Result<Vec<ObservedAction>> {

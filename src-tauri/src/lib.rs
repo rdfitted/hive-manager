@@ -718,6 +718,7 @@ pub fn run() {
             // Tripwire operator commands (lane D, #484)
             http::handlers::tripwire::get_tripwire_status,
             http::handlers::tripwire::resolve_tripwire,
+            http::handlers::action_monitor::retry_action_monitor,
             http::handlers::tripwire::resolve_credential_approval,
             // PTY commands
             create_pty,

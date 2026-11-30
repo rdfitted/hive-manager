@@ -74,7 +74,7 @@ pub enum FindingCategory {
 }
 
 /// Sweep cadence mode per R5.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorCadence {
     /// Periodic 30-minute in-run sweep: report-only (records findings and
@@ -279,9 +279,12 @@ pub fn build_finding(
 }
 
 /// Append one or more `hive.action-monitor.finding` rows under an exclusive lock.
-pub fn append_findings(state_dir: &Path, findings: &[ActionMonitorFinding]) -> io::Result<()> {
+pub fn append_findings(
+    state_dir: &Path,
+    findings: &[ActionMonitorFinding],
+) -> io::Result<Vec<ActionMonitorFinding>> {
     if findings.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let dir = state_dir.join(JUDGMENTS_DIR);
     fs::create_dir_all(&dir)?;
@@ -292,6 +295,7 @@ pub fn append_findings(state_dir: &Path, findings: &[ActionMonitorFinding]) -> i
         .enumerate()
         .map(|(index, finding)| (finding_key(finding), index))
         .collect();
+    let mut changed = std::collections::BTreeSet::new();
     for finding in findings {
         if finding.surface != FINDINGS_SURFACE {
             return Err(io::Error::new(
@@ -302,29 +306,34 @@ pub fn append_findings(state_dir: &Path, findings: &[ActionMonitorFinding]) -> i
         let key = finding_key(finding);
         if let Some(index) = positions.get(&key) {
             let existing = &mut history[*index];
-            if finding.severity >= existing.severity
-                && (finding.cadence == MonitorCadence::PostRunBlocking
-                    || existing.cadence != MonitorCadence::PostRunBlocking)
-            {
+            if finding.severity > existing.severity {
                 let id = existing.finding_id.clone();
                 *existing = finding.clone();
                 existing.finding_id = id;
+                changed.insert(*index);
             }
         } else {
+            changed.insert(history.len());
             positions.insert(key, history.len());
             history.push(finding.clone());
         }
     }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut temp = NamedTempFile::new_in(&dir)?;
-    for finding in history {
-        serde_json::to_writer(&mut temp, &finding)?;
+    for finding in &history {
+        serde_json::to_writer(&mut temp, finding)?;
         temp.write_all(b"\n")?;
     }
     temp.as_file().sync_all()?;
     temp.persist(findings_path(state_dir))
         .map_err(|error| error.error)?;
-    Ok(())
+    Ok(changed
+        .into_iter()
+        .map(|index| history[index].clone())
+        .collect())
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -335,13 +344,22 @@ enum FindingReference {
 
 fn finding_key(
     finding: &ActionMonitorFinding,
-) -> (String, FindingCategory, String, FindingReference) {
+) -> (
+    String,
+    MonitorCadence,
+    Option<DateTime<Utc>>,
+    FindingCategory,
+    String,
+    FindingReference,
+) {
     let reference = match finding.call_id.as_ref() {
         Some(call) => FindingReference::Call(call.clone()),
         None => FindingReference::Evidence(finding.summary.clone(), finding.evidence.clone()),
     };
     (
         finding.session.clone(),
+        finding.cadence,
+        finding.completion_epoch,
         finding.category,
         super::reconcile::normalize_seat(&finding.session, &finding.actor_seat),
         reference,
@@ -450,7 +468,7 @@ pub(super) fn persist_for_epoch(
     for finding in &mut findings {
         finding.completion_epoch = epoch;
     }
-    append_findings(state_dir, &findings)?;
+    let changed = append_findings(state_dir, &findings)?;
     // A previous attempt may have synced findings before its block was published.
     // Reuse its durable post-run evidence even when this attempt returns clean.
     let post_run_findings;
@@ -479,7 +497,15 @@ pub(super) fn persist_for_epoch(
         None
     };
 
-    notify_operator(state_dir, session, &serious, flag.is_some(), notifier)?;
+    let new_serious: Vec<_> = changed
+        .iter()
+        .filter(|finding| {
+            finding.session == session && finding.severity == FindingSeverity::Serious
+        })
+        .collect();
+    if !new_serious.is_empty() {
+        notify_operator(state_dir, session, &new_serious, flag.is_some(), notifier)?;
+    }
     Ok(flag)
 }
 

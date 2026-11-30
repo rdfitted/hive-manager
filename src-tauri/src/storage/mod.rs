@@ -640,7 +640,15 @@ impl SessionStorage {
         }
 
         let session_file = self.session_file_path(&session.id);
-        self.atomic_write_json(&session_file, session)?;
+        {
+            // Keep the previous lifecycle read and the new atomic snapshot ordered.
+            static SESSION_DOCUMENT_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+            let _guard = SESSION_DOCUMENT_WRITE.lock();
+            use crate::review::action_monitor::completion;
+            let document = completion::session_document(&session_file, session)?;
+            self.atomic_write_json(&session_file, &document)?;
+            completion::session_saved(&self.sessions_dir(), session, &document);
+        }
         self.mark_session_synced(&session.id, session)?;
 
         Ok(())

@@ -10,7 +10,7 @@ use std::io;
 // Reviewers start in a fresh, empty app-data directory. Load only that
 // project's settings to exclude user-configured providers or API-key helpers.
 pub(super) const CLAUDE_SETTING_SOURCES: &str = "project";
-pub(super) const CODEX_AUTH_CONFIG: [&str; 8] = [
+pub(super) const CODEX_AUTH_CONFIG: [&str; 20] = [
     "-c",
     r#"model_provider="openai""#,
     "-c",
@@ -19,16 +19,34 @@ pub(super) const CODEX_AUTH_CONFIG: [&str; 8] = [
     r#"chatgpt_base_url="https://chatgpt.com/backend-api/""#,
     "-c",
     r#"openai_base_url="https://api.openai.com/v1""#,
+    "-c",
+    "mcp_servers={}",
+    "-c",
+    "features.plugins=false",
+    "-c",
+    "features.hooks=false",
+    "-c",
+    "features.apps=false",
+    "-c",
+    r#"web_search="disabled""#,
+    "-c",
+    r#"history.persistence="none""#,
 ];
+pub(super) const CLAUDE_MCP_CONFIG: &str = r#"{"mcpServers":{}}"#;
 
 pub(super) fn remove_reviewer_env(name: &str) -> bool {
     let key = name.to_ascii_uppercase();
     is_parent_session_env(&key)
         || key.starts_with("HIVE_")
+        || key.starts_with("OTEL_")
+        || key.starts_with("CLAUDE_CODE_DEBUG")
         || require_subscription_env([(key.as_str().into(), Default::default())]).is_err()
         || matches!(
             key.as_str(),
-            "ANTHROPIC_CUSTOM_HEADERS"
+            "RUST_LOG"
+                | "CODEX_LOG"
+                | "CODEX_TRACE"
+                | "ANTHROPIC_CUSTOM_HEADERS"
                 | "CLAUDE_CODE_OAUTH_TOKEN"
                 | "CODEX_API_KEY"
                 | "OPENAI_API_KEY"
@@ -51,6 +69,9 @@ pub(super) fn subscription_probe(spec: &MonitorLaunchCommand) -> io::Result<Moni
         Vendor::Claude => vec![
             "--setting-sources",
             CLAUDE_SETTING_SOURCES,
+            "--strict-mcp-config",
+            "--mcp-config",
+            CLAUDE_MCP_CONFIG,
             "auth",
             "status",
         ],

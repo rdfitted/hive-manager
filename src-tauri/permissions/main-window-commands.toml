@@ -5,6 +5,7 @@ commands.allow = [
     "resolve_approval",
     "get_tripwire_status",
     "resolve_tripwire",
+    "retry_action_monitor",
     "resolve_credential_approval",
     "create_pty",
     "write_to_pty",

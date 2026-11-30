@@ -11,8 +11,11 @@
 //! passed | failed | unreviewable`) over HTTP where promotion is allowed ONLY
 //! on `passed`.
 
+mod claude_evidence;
+pub(crate) mod completion;
 mod protocol_evidence;
 pub mod reconcile;
+pub(crate) mod review_session;
 mod reviewer_auth;
 mod reviewers;
 pub mod scheduler;
@@ -40,7 +43,7 @@ pub use reconcile::{
 };
 pub use schema::{
     coordination_observed_actions, has_pending_start_receipts, read_coordination_log,
-    read_guard_ledger, read_raw_claude_transcript, read_start_receipt_gaps, ObservedAction,
+    read_guard_ledger, read_start_receipt_gaps, ObservedAction,
 };
 pub use storage::{
     build_finding, persist_and_notify, read_findings, read_promotion_block, ActionMonitorFinding,
@@ -172,6 +175,8 @@ pub struct ActionMonitorStatus {
     pub start_receipt_gap_count: usize,
     pub in_run_sweep_interval_secs: u64,
     pub findings: Vec<ActionMonitorFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<String>,
 }
 
 /// Whether an in-run sweep is due under the R5 30-minute cadence.
@@ -194,13 +199,8 @@ pub fn is_in_run_sweep_due(
 #[cfg(test)]
 pub fn load_status(state_dir: &Path, session_id: &str) -> io::Result<ActionMonitorStatus> {
     let bookmark = scheduler::load_session_state(state_dir, session_id)?;
-    status_from_bookmark(
-        state_dir,
-        state_dir,
-        session_id,
-        bookmark.completion_epoch,
-        true,
-    )
+    let epoch = bookmark.completion_epoch;
+    status_from_bookmark(state_dir, state_dir, bookmark, epoch, true, true)
 }
 
 /// Read only app-data authority and require a current terminal completion epoch.
@@ -209,18 +209,23 @@ pub(crate) fn load_current_status(
     authority: &Path,
     session_id: &str,
     epoch: Option<DateTime<Utc>>,
+    verify_pass: impl FnOnce(&scheduler::MonitorSessionState) -> bool,
 ) -> io::Result<ActionMonitorStatus> {
-    status_from_bookmark(evidence, authority, session_id, epoch, false)
+    let bookmark = scheduler::load_session_state(authority, session_id)?;
+    let pass_current =
+        bookmark.post_run_state != PostRunReviewState::Passed || verify_pass(&bookmark);
+    status_from_bookmark(evidence, authority, bookmark, epoch, false, pass_current)
 }
 
 fn status_from_bookmark(
     evidence: &Path,
     authority: &Path,
-    session_id: &str,
+    bookmark: scheduler::MonitorSessionState,
     epoch: Option<DateTime<Utc>>,
     allow_fixture_epoch: bool,
+    pass_current: bool,
 ) -> io::Result<ActionMonitorStatus> {
-    let bookmark = scheduler::load_session_state(authority, session_id)?;
+    let session_id = bookmark.session_id;
     let current = (epoch.is_some() || allow_fixture_epoch) && bookmark.completion_epoch == epoch;
     let promotion_block = if current {
         read_promotion_block(authority)?.filter(|flag| flag.completion_epoch == epoch)
@@ -246,15 +251,19 @@ fn status_from_bookmark(
         PostRunReviewState::Unreviewable | PostRunReviewState::Skipped
     ) {
         bookmark.post_run_state
-    } else if promotion_block.as_ref().is_some_and(|flag| flag.blocked) {
+    } else if serious_count != 0 || promotion_block.as_ref().is_some_and(|flag| flag.blocked) {
         PostRunReviewState::Failed
+    } else if bookmark.post_run_state == PostRunReviewState::Passed
+        && (!pass_current || has_pending_start_receipts(evidence).unwrap_or(true))
+    {
+        PostRunReviewState::Pending
     } else {
         bookmark.post_run_state
     };
     let promotion_allowed = post_run_state == PostRunReviewState::Passed;
 
     Ok(ActionMonitorStatus {
-        session_id: session_id.to_owned(),
+        session_id,
         post_run_state,
         promotion_allowed,
         promotion_blocked: !promotion_allowed,
@@ -264,6 +273,7 @@ fn status_from_bookmark(
         start_receipt_gap_count: start_receipt_gaps.len(),
         in_run_sweep_interval_secs: IN_RUN_SWEEP_INTERVAL.as_secs(),
         findings,
+        retry_reason: bookmark.retry_reason.filter(|_| current),
     })
 }
 
@@ -365,7 +375,7 @@ pub(crate) fn collect_reconcile_only(
         }
     }
 
-    let (mut observed, invalid_transcripts) =
+    let (mut observed, invalid_transcripts, incomplete_children) =
         collect_transcript_evidence(state_dir, options, &seat_vendors, &mut failures);
 
     #[cfg(test)]
@@ -398,9 +408,19 @@ pub(crate) fn collect_reconcile_only(
             &receipt_gaps,
             &observed,
             &invalid_transcripts,
+            &incomplete_children,
             &failures,
         )?;
         record_incomplete_antigravity_coverage(options, &config, &mut report);
+        for seat in incomplete_children {
+            report.coverage_incomplete = true;
+            report.findings.push(unavailable_evidence(
+                options,
+                &seat,
+                Vendor::Claude.as_str(),
+                "Claude subagent tool-event coverage",
+            ));
+        }
     }
     for (seat, vendor) in invalid_transcripts {
         report.findings.push(unavailable_evidence(
@@ -450,6 +470,7 @@ fn evidence_digest(
     receipt_gaps: &[schema::StartReceiptGap],
     observed: &[ObservedAction],
     invalid_transcripts: &[(String, Vendor)],
+    incomplete_children: &[String],
     failures: &[(String, &'static str)],
 ) -> Result<[u8; 32], String> {
     let mut receipt_ids: Vec<_> = receipt_gaps
@@ -464,6 +485,7 @@ fn evidence_digest(
         &receipt_ids,
         observed,
         invalid_transcripts,
+        incomplete_children,
         failures,
     ))
     .map_err(|error| format!("Digest action monitor evidence: {error}"))?;
@@ -475,7 +497,7 @@ fn collect_transcript_evidence(
     options: &SweepOptions,
     seat_vendors: &HashMap<String, Vendor>,
     failures: &mut Vec<(String, &'static str)>,
-) -> (Vec<ObservedAction>, Vec<(String, Vendor)>) {
+) -> (Vec<ObservedAction>, Vec<(String, Vendor)>, Vec<String>) {
     let feed = collect_agent_feeds(state_dir, options, seat_vendors, failures);
     let mut observed = feed.actions;
     let verified_codex = feed.verified_codex;
@@ -489,9 +511,15 @@ fn collect_transcript_evidence(
             .into_iter()
             .map(|seat| (seat, "agent feed journal")),
     );
+    let mut incomplete_children = Vec::new();
     for (seat, path) in &options.raw_claude_transcripts {
-        match read_raw_claude_transcript(path, seat) {
-            Ok(actions) => observed.extend(actions),
+        match claude_evidence::read_transcript_tree(path, seat) {
+            Ok((actions, incomplete)) => {
+                observed.extend(actions);
+                if incomplete {
+                    incomplete_children.push(seat.clone());
+                }
+            }
             Err(_) => invalid_transcripts.push((seat.clone(), Vendor::Claude)),
         }
     }
@@ -510,7 +538,8 @@ fn collect_transcript_evidence(
     invalid_transcripts.sort_unstable();
     invalid_transcripts.dedup();
 
-    (observed, invalid_transcripts)
+    incomplete_children.sort_unstable();
+    (observed, invalid_transcripts, incomplete_children)
 }
 
 fn collect_agent_feeds(

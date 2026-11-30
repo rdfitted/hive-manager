@@ -177,6 +177,32 @@ pub fn assign_partitions(
     Ok(partitions)
 }
 
+/// Partition every coverable action even when another actor has no reviewer.
+pub(super) fn assign_available_partitions(
+    actions: &[ReviewAction],
+    pool: &[Vendor],
+) -> (Vec<MonitorPartition>, BTreeSet<Vendor>) {
+    let mut uncovered = BTreeSet::new();
+    let covered: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            if pick_non_acting_reviewer(action.actor_vendor, pool).is_ok() {
+                true
+            } else {
+                uncovered.insert(action.actor_vendor);
+                false
+            }
+        })
+        .cloned()
+        .collect();
+    let partitions = if covered.is_empty() {
+        Vec::new()
+    } else {
+        assign_partitions(&covered, pool).expect("every covered actor has a reviewer")
+    };
+    (partitions, uncovered)
+}
+
 fn unique_reviewers(available: &[Vendor]) -> Vec<Vendor> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();

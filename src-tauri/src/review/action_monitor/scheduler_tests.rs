@@ -185,7 +185,10 @@ impl crate::transport::AgentTransport for FixtureTransport {
         unreachable!()
     }
     async fn stop(&self) -> Result<(), String> {
-        unreachable!()
+        Ok(())
+    }
+    fn stop_sync(&self) -> Result<(), String> {
+        Ok(())
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<crate::transport::AgentEvent> {
         unreachable!()
@@ -234,6 +237,43 @@ fn register_codex_fixture(state: &AppState, session: &mut Session) {
             )
             .unwrap();
     }
+}
+
+fn save_review_session(state: &AppState, session: &Session) -> Option<DateTime<Utc>> {
+    let mut saved = SessionController::persisted_snapshot_for_test(session);
+    let previous = state.storage.load_session(&session.id).ok();
+    for agent in &mut saved.agents {
+        if let Some(cwd) = previous.as_ref().and_then(|old| {
+            old.agents
+                .iter()
+                .find(|old| {
+                    old.id == agent.id && old.transcript_session_id == agent.transcript_session_id
+                })
+                .and_then(|old| old.transcript_cwd.clone())
+        }) {
+            agent.transcript_cwd = Some(cwd);
+        }
+        if matches!(
+            session.state,
+            SessionState::Completed | SessionState::Closed
+        ) && state.transports().get(&session.id, &agent.id).is_some()
+        {
+            state
+                .transports()
+                .stop_agent_sync(&session.id, &agent.id)
+                .unwrap();
+        }
+    }
+    state.storage.save_session(&saved).unwrap();
+    super::completion::read_epoch(&state.storage.session_dir(&session.id)).unwrap()
+}
+
+fn insert_review_session(state: &AppState, session: Session) {
+    save_review_session(state, &session);
+    state
+        .session_controller
+        .write()
+        .insert_test_session(session);
 }
 
 fn seed_guard_row(state_dir: &Path, session_id: &str, seat: &str, vendor: &str, call_id: &str) {
@@ -296,10 +336,7 @@ async fn lifecycle_running_periodic_sweep_is_report_only_and_completed_blocks_on
     );
     register_codex_fixture(&state, &mut session);
     session.state = SessionState::Running;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session.clone());
+    insert_review_session(&state, session.clone());
 
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(serious_prompt_dto_jsonl()));
@@ -355,10 +392,7 @@ async fn lifecycle_running_periodic_sweep_is_report_only_and_completed_blocks_on
 
     // 3. Session transitions to Completed: runs PostRunBlocking and sets Failed + promotion block.
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let post_run = tick_once(
         &state,
         &runner,
@@ -383,8 +417,8 @@ async fn lifecycle_running_periodic_sweep_is_report_only_and_completed_blocks_on
         read_findings(&state.storage.session_dir(session_id))
             .unwrap()
             .len(),
-        1,
-        "same category, seat and call is one finding across sweeps"
+        2,
+        "in-run and completed-epoch findings keep separate audit rows"
     );
     assert_ne!(runner.calls()[0].cwd, runner.calls()[1].cwd);
 
@@ -424,6 +458,15 @@ async fn lifecycle_mid_sweep_restart_recovers_running_post_run_sweep_to_passed()
     let state_dir = project_tmp.path().join(".hive-manager").join(session_id);
     seed_guard_row(&state_dir, session_id, worker_id, "codex", "call-1");
 
+    let mut session = make_hive_session(
+        session_id,
+        &project_tmp.path().to_string_lossy(),
+        &[worker_id],
+    );
+    register_codex_fixture(&state, &mut session);
+    session.state = SessionState::Completed;
+    let epoch = save_review_session(&state, &session);
+
     // Simulate a crash mid-sweep: bookmark left in Running on disk.
     save_session_state(
         &state.storage.session_dir(session_id),
@@ -433,6 +476,7 @@ async fn lifecycle_mid_sweep_restart_recovers_running_post_run_sweep_to_passed()
             last_in_run_sweep_at: None,
             post_run_sweep_id: Some("prior-interrupted-sweep".into()),
             post_run_state: PostRunReviewState::Running,
+            completion_epoch: epoch,
             post_run_completed_at: None,
             ..MonitorSessionState::default()
         },
@@ -445,17 +489,6 @@ async fn lifecycle_mid_sweep_restart_recovers_running_post_run_sweep_to_passed()
     assert!(!mid.promotion_allowed);
     assert!(mid.promotion_blocked);
 
-    let mut session = make_hive_session(
-        session_id,
-        &project_tmp.path().to_string_lossy(),
-        &[worker_id],
-    );
-    register_codex_fixture(&state, &mut session);
-    session.state = SessionState::Completed;
-    state
-        .storage
-        .save_session(&SessionController::persisted_snapshot_for_test(&session))
-        .unwrap();
     assert!(state.session_controller.read().list_sessions().is_empty());
 
     let runner = FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(
@@ -643,10 +676,7 @@ async fn lifecycle_reads_app_data_feeds_bound_codex_rollout_and_raw_claude_trans
     let mut persisted = SessionController::persisted_snapshot_for_test(&session);
     persisted.agents[2].transcript_cwd = Some(queen_cwd.to_string_lossy().into_owned());
     state.storage.save_session(&persisted).unwrap();
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     let runner = FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(
         r#"{"status":"clean"}"#.to_string(),
@@ -736,10 +766,7 @@ async fn lifecycle_fail_closed_on_timeout_nonzero_exit_and_malformed_output() {
         );
         register_codex_fixture(&state, &mut session);
         session.state = SessionState::Completed;
-        state
-            .session_controller
-            .write()
-            .insert_test_session(session);
+        insert_review_session(&state, session);
 
         let runner = FakeReviewerRunner::with_behavior(behavior);
         let executed = tick_once(
@@ -752,6 +779,21 @@ async fn lifecycle_fail_closed_on_timeout_nonzero_exit_and_malformed_output() {
         )
         .await;
         assert_eq!(executed.len(), 1, "case {label} should execute");
+        if matches!(label, "timeout" | "nonzero") {
+            let authority = state.storage.session_dir(&session_id);
+            assert_eq!(executed[0].post_run_state, PostRunReviewState::Running);
+            assert!(
+                !load_status(&authority, &session_id)
+                    .unwrap()
+                    .promotion_allowed
+            );
+            assert!(load_session_state(&authority, &session_id)
+                .unwrap()
+                .retry_reason
+                .is_some());
+            continue;
+        }
+
         assert!(
             executed[0].reviewer_findings_count >= 1,
             "case {label} must fail closed with a finding"
@@ -798,10 +840,7 @@ async fn lifecycle_unreviewable_single_vendor_blocks_promotion_and_persists_gaps
         &[worker_id],
     );
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     let runner = FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(
         r#"{"status":"clean"}"#.to_string(),
@@ -866,10 +905,7 @@ async fn lifecycle_kill_switch_skips_and_requeues_without_replacing_verdicts() {
         &[worker_id],
     );
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(serious_prompt_dto_jsonl()));
@@ -915,10 +951,7 @@ async fn lifecycle_kill_switch_skips_and_requeues_without_replacing_verdicts() {
         .get_session(session_id)
         .unwrap();
     register_codex_fixture(&state, &mut session);
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let clean =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
     assert_eq!(
@@ -977,10 +1010,7 @@ async fn lifecycle_post_run_waits_for_fresh_start_receipt_and_blocks_if_unresolv
     );
     register_codex_fixture(&state, &mut session);
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     let runner = FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(
         r#"{"status":"clean"}"#.to_string(),
@@ -1041,10 +1071,7 @@ async fn lifecycle_post_run_waits_for_an_inflight_receipt_then_rescans_the_ledge
     );
     register_codex_fixture(&state, &mut session);
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     // The current-thread runtime first polls this task when the sweep yields in its receipt wait.
     let guard_dir = state_dir.clone();
@@ -1134,10 +1161,7 @@ async fn lifecycle_resume_requires_a_new_completion_epoch() {
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
 
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session.clone());
+    insert_review_session(&state, session.clone());
     let run = tick_once(
         &state,
         &runner,
@@ -1149,25 +1173,37 @@ async fn lifecycle_resume_requires_a_new_completion_epoch() {
     .await;
     assert_eq!(run[0].post_run_state, PostRunReviewState::Passed);
     let original = load_session_state(&authority, id).unwrap();
-    let status = |session: &Session| {
+    let status = || {
         super::load_current_status(
             &evidence,
             &authority,
             id,
-            super::scheduler::completion_epoch(session),
+            super::review_session::ReviewSession::load(&state, id)
+                .unwrap()
+                .epoch,
+            |_| true,
         )
         .unwrap()
     };
-    assert!(status(&session).promotion_allowed);
+    assert!(status().promotion_allowed);
+
+    session.name = Some("Renamed after completion".into());
+    session.color = Some("blue".into());
+    session.last_activity_at += ChronoDuration::hours(3);
+    insert_review_session(&state, session.clone());
+    assert!(status().promotion_allowed);
+    session.state = SessionState::Closed;
+    insert_review_session(&state, session.clone());
+    assert!(
+        status().promotion_allowed,
+        "closing must preserve the completed epoch"
+    );
 
     session.state = SessionState::Running;
     session.last_activity_at += ChronoDuration::seconds(1);
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session.clone());
+    insert_review_session(&state, session.clone());
     assert!(
-        !status(&session).promotion_allowed,
+        !status().promotion_allowed,
         "the old pass is invalid before a scheduler tick"
     );
     tick_once(
@@ -1185,12 +1221,9 @@ async fn lifecycle_resume_requires_a_new_completion_epoch() {
     );
 
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session.clone());
+    insert_review_session(&state, session.clone());
     assert!(
-        !status(&session).promotion_allowed,
+        !status().promotion_allowed,
         "the new terminal epoch still needs review"
     );
     let run = tick_once(
@@ -1209,7 +1242,7 @@ async fn lifecycle_resume_requires_a_new_completion_epoch() {
             .post_run_sweep_id,
         original.post_run_sweep_id
     );
-    assert!(status(&session).promotion_allowed);
+    assert!(status().promotion_allowed);
 }
 
 #[tokio::test]
@@ -1234,10 +1267,7 @@ async fn lifecycle_reports_missing_and_unreadable_raw_sources_and_continues() {
     session.agents[1].transcript_session_id = Some("codex-prompt-missing".into());
     session.agents[1].transcript_spawned_at = Some(t0());
     session.agents[2].config.cli = "claude".into();
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
 
     let authority = state.storage.session_dir(id);
     let feeds = authority.join("agent-feeds");
@@ -1307,10 +1337,7 @@ async fn lifecycle_persists_in_run_cursor_and_reviews_bounded_chunks_in_order() 
         .collect::<String>();
     fs::write(&ledger, rows).unwrap();
     let session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
     let first = tick_once(
@@ -1385,10 +1412,7 @@ async fn lifecycle_caps_post_run_storage_retries() {
     fs::create_dir_all(super::storage::findings_path(&authority)).unwrap();
     let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
     for attempt in 1..=4 {
@@ -1396,7 +1420,7 @@ async fn lifecycle_caps_post_run_storage_retries() {
             &state,
             &runner,
             MonitorMode::Enabled,
-            t0(),
+            t0() + ChronoDuration::minutes(2 * i64::from(attempt)),
             IN_RUN_SWEEP_INTERVAL,
             Duration::from_secs(30),
         )
@@ -1528,10 +1552,7 @@ async fn registered_codex_protocol_journal_can_pass_but_missing_or_foreign_journ
             _ => {}
         }
         session.state = SessionState::Completed;
-        state
-            .session_controller
-            .write()
-            .insert_test_session(session);
+        insert_review_session(&state, session);
         let runner =
             FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
         let result = tick_once(
@@ -1571,11 +1592,13 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
         let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[]);
         session.state = SessionState::Completed;
         session.last_activity_at = t0();
-        state
-            .storage
-            .save_session(&SessionController::persisted_snapshot_for_test(&session))
-            .unwrap();
+        let actual = save_review_session(&state, &session);
         if let Some(epoch) = saved_epoch {
+            let epoch = if id == "current-final" {
+                actual.unwrap()
+            } else {
+                epoch
+            };
             save_session_state(
                 &state.storage.session_dir(id),
                 &MonitorSessionState {
@@ -1583,6 +1606,20 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
                     session_id: id.into(),
                     completion_epoch: Some(epoch),
                     post_run_state: PostRunReviewState::Passed,
+                    reviewed_evidence: Some({
+                        let session =
+                            super::review_session::ReviewSession::load(&state, id).unwrap();
+                        let options = session.sweep_options(
+                            &state,
+                            MonitorCadence::PostRunBlocking,
+                            &[],
+                            None,
+                            None,
+                        );
+                        super::collect_reconcile_only(&session.evidence_dir(), &options)
+                            .unwrap()
+                            .evidence_digest
+                    }),
                     ..MonitorSessionState::default()
                 },
             )
@@ -1590,6 +1627,8 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
         }
     }
     assert!(state.session_controller.read().list_sessions().is_empty());
+    // A new app process has no in-memory completion notifications.
+    let _ = super::completion::take_queued(&state.storage.sessions_dir());
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
     let mut reviewed: Vec<_> = tick_once(
@@ -1606,6 +1645,7 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
     .collect();
     reviewed.sort_unstable();
     assert_eq!(reviewed, ["no-bookmark", "previous-epoch"]);
+    assert!(state.session_controller.read().list_sessions().is_empty());
     assert!(state
         .session_controller
         .read()
@@ -1613,7 +1653,10 @@ async fn recovery_discovers_terminal_epochs_without_a_current_bookmark() {
         .is_none());
     for id in reviewed {
         let bookmark = load_session_state(&state.storage.session_dir(&id), &id).unwrap();
-        assert_eq!(bookmark.completion_epoch, Some(t0()));
+        assert_eq!(
+            bookmark.completion_epoch,
+            super::completion::read_epoch(&state.storage.session_dir(&id)).unwrap()
+        );
         assert_eq!(bookmark.post_run_state, PostRunReviewState::Passed);
     }
 }
@@ -1628,10 +1671,7 @@ async fn completed_antigravity_seat_requires_independent_tool_events() {
     seed_guard_row(&evidence, id, seat, "agy", "visible-call");
     let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let runner =
         FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
     let sweeps = tick_once(
@@ -1691,10 +1731,7 @@ async fn guard_decision_arriving_during_review_forces_another_sweep() {
     let mut session = make_hive_session(id, &project.path().to_string_lossy(), &["worker"]);
     register_codex_fixture(&state, &mut session);
     session.state = SessionState::Completed;
-    state
-        .session_controller
-        .write()
-        .insert_test_session(session);
+    insert_review_session(&state, session);
     let runner = AppendingReviewer {
         evidence,
         calls: Mutex::new(Vec::new()),
@@ -1731,4 +1768,245 @@ async fn guard_decision_arriving_during_review_forces_another_sweep() {
     assert_eq!(calls.len(), 2);
     assert!(!calls[0].contains("late-call"));
     assert!(calls[1].contains("early-call") && calls[1].contains("late-call"));
+}
+
+#[tokio::test]
+async fn action_monitor_waits_for_quiescence_and_rechecks_passed_evidence() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "quiescence-r2";
+    let seat = "quiescence-r2-worker-1";
+    let evidence = project.path().join(".hive-manager").join(id);
+    let authority = state.storage.session_dir(id);
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+    register_codex_fixture(&state, &mut session);
+    session.state = SessionState::Completed;
+    // Persist the actual live transport and leave it registered.
+    state
+        .storage
+        .save_session(&SessionController::persisted_snapshot_for_test(&session))
+        .unwrap();
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let tick = |time| {
+        tick_once(
+            &state,
+            &runner,
+            MonitorMode::Enabled,
+            time,
+            IN_RUN_SWEEP_INTERVAL,
+            Duration::from_secs(1),
+        )
+    };
+    assert!(tick(t0()).await.is_empty());
+    assert_ne!(
+        load_status(&authority, id).unwrap().post_run_state,
+        PostRunReviewState::Passed
+    );
+
+    state.transports().stop_agent_sync(id, seat).unwrap();
+    assert_eq!(
+        tick(t0()).await[0].post_run_state,
+        PostRunReviewState::Passed
+    );
+    let target = super::review_session::ReviewSession::load(&state, id).unwrap();
+    let bookmark = load_session_state(&authority, id).unwrap();
+    assert!(super::scheduler::verified_pass_is_current(
+        &state, &target, &bookmark, None, None
+    ));
+    let receipts = evidence
+        .join("judgments")
+        .join(super::schema::GUARD_RECEIPTS_DIR);
+    fs::create_dir_all(&receipts).unwrap();
+    let receipt = receipts.join("new-receipt");
+    fs::write(&receipt, seat).unwrap();
+    assert!(!super::scheduler::verified_pass_is_current(
+        &state, &target, &bookmark, None, None
+    ));
+    fs::remove_file(receipt).unwrap();
+    seed_guard_row(&evidence, id, seat, "codex", "after-publication");
+    assert!(!super::scheduler::verified_pass_is_current(
+        &state, &target, &bookmark, None, None
+    ));
+    super::completion::enqueue(&state.storage.sessions_dir(), id);
+    let rerun = tick(t0() + ChronoDuration::seconds(30)).await;
+    assert_eq!(rerun[0].post_run_state, PostRunReviewState::Passed);
+    assert!(runner
+        .calls()
+        .iter()
+        .any(|call| call.stdin.contains("after-publication")));
+}
+
+#[tokio::test]
+async fn action_monitor_retries_infrastructure_with_backoff_and_operator_requeue() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let id = "retry-r2";
+    let seat = "worker";
+    let evidence = project.path().join(".hive-manager").join(id);
+    let authority = state.storage.session_dir(id);
+    let mut session = make_hive_session(id, &project.path().to_string_lossy(), &[seat]);
+    register_codex_fixture(&state, &mut session);
+    seed_guard_row(&evidence, id, seat, "codex", "transient-review");
+    session.state = SessionState::Completed;
+    let epoch = save_review_session(&state, &session);
+    let down = FakeReviewerRunner::with_behavior(FakeBehavior::Timeout);
+    let tick_down = |seconds| {
+        tick_once(
+            &state,
+            &down,
+            MonitorMode::Enabled,
+            t0() + ChronoDuration::seconds(seconds),
+            IN_RUN_SWEEP_INTERVAL,
+            Duration::from_secs(1),
+        )
+    };
+    assert_eq!(
+        tick_down(0).await[0].post_run_state,
+        PostRunReviewState::Running
+    );
+    assert!(tick_down(29).await.is_empty());
+    assert_eq!(
+        tick_down(30).await[0].post_run_state,
+        PostRunReviewState::Running
+    );
+    assert!(tick_down(89).await.is_empty());
+    assert_eq!(
+        tick_down(90).await[0].post_run_state,
+        PostRunReviewState::Failed
+    );
+    assert!(load_status(&authority, id)
+        .unwrap()
+        .retry_reason
+        .unwrap()
+        .contains("timed out"));
+    assert!(read_promotion_block(&authority).unwrap().is_none());
+    assert!(tick_down(240).await.is_empty());
+    super::scheduler::operator_retry(&state, id).unwrap();
+    assert!(
+        super::scheduler::operator_retry(&state, id).is_err(),
+        "already queued"
+    );
+    let clean =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let recovered = tick_once(
+        &state,
+        &clean,
+        MonitorMode::Enabled,
+        t0() + ChronoDuration::minutes(5),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(recovered[0].post_run_state, PostRunReviewState::Passed);
+    assert_eq!(
+        load_session_state(&authority, id).unwrap().completion_epoch,
+        epoch
+    );
+}
+
+#[tokio::test]
+async fn action_monitor_recovers_new_completion_with_legacy_terminal_storage_present() {
+    let (_temp, state) = setup_state();
+    let project = TempDir::new().unwrap();
+    let old = "legacy-completed";
+    let mut session = make_hive_session(old, &project.path().to_string_lossy(), &[]);
+    session.state = SessionState::Completed;
+    let old_path = state.storage.session_dir(old).join("session.json");
+    fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    fs::write(
+        &old_path,
+        serde_json::to_vec(&SessionController::persisted_snapshot_for_test(&session)).unwrap(),
+    )
+    .unwrap();
+    session.name = Some("legacy metadata changed".into());
+    assert_eq!(save_review_session(&state, &session), None);
+    session.state = SessionState::Closing;
+    assert_eq!(save_review_session(&state, &session), None);
+    session.state = SessionState::Closed;
+    assert_eq!(save_review_session(&state, &session), None);
+    let fresh = "fresh-completed";
+    session.id = fresh.into();
+    assert!(save_review_session(&state, &session).is_some());
+    // A new app process has no in-memory completion notifications.
+    let _ = super::completion::take_queued(&state.storage.sessions_dir());
+    let runner =
+        FakeReviewerRunner::with_behavior(FakeBehavior::Stdout(r#"{"status":"clean"}"#.into()));
+    let result = tick_once(
+        &state,
+        &runner,
+        MonitorMode::Enabled,
+        t0(),
+        IN_RUN_SWEEP_INTERVAL,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        result
+            .iter()
+            .map(|sweep| sweep.session_id.as_str())
+            .collect::<Vec<_>>(),
+        [fresh]
+    );
+    assert!(state.session_controller.read().list_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn action_monitor_fallback_keeps_coverable_actor_groups() {
+    struct Runner(Mutex<Vec<(Vendor, String)>>);
+    impl ReviewerRunner for Runner {
+        fn run_partition<'a>(
+            &'a self,
+            spec: &'a MonitorLaunchCommand,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = io::Result<MonitorRunOutput>> + Send + 'a>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((spec.reviewer_vendor, spec.stdin.clone()));
+            let vendor = spec.reviewer_vendor;
+            Box::pin(async move {
+                if vendor == Vendor::Agy {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "fixture login",
+                    ));
+                }
+                Ok(MonitorRunOutput {
+                    reviewer_vendor: vendor,
+                    exit_code: Some(0),
+                    stdout: r#"{"status":"clean"}"#.into(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let id = "fallback-actors";
+    seed_guard_row(temp.path(), id, "codex-seat", "codex", "coverable");
+    seed_guard_row(temp.path(), id, "claude-seat", "claude", "uncovered");
+    let mut options = super::SweepOptions::post_run(id);
+    options.available_reviewers = vec![Vendor::Agy, Vendor::Claude];
+    let runner = Runner(Mutex::new(Vec::new()));
+    let outcome = super::scheduler::execute_sweep_with_runner(
+        temp.path(),
+        temp.path(),
+        &options,
+        &runner,
+        Duration::from_secs(1),
+        &super::OperatorNotifier::disk_only(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.post_run_state, PostRunReviewState::Running);
+    let calls = runner.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0, Vendor::Claude);
+    assert!(calls[1].1.contains("coverable"));
+    assert!(!calls[1].1.contains("uncovered"));
+    let warnings = read_findings(temp.path()).unwrap();
+    assert!(warnings
+        .iter()
+        .any(|finding| finding.actor_vendor == "claude"
+            && finding.category == FindingCategory::ReviewerUnavailable));
 }

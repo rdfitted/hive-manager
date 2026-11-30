@@ -4,43 +4,69 @@
 
 use super::validate_session_id;
 use crate::http::{error::ApiError, state::AppState};
-use crate::review::action_monitor::scheduler::{completion_epoch, persisted_completion_epoch};
-use crate::review::action_monitor::{self, ActionMonitorStatus};
+use crate::review::action_monitor::{
+    self, review_session::ReviewSession, scheduler, ActionMonitorStatus,
+};
 use crate::storage::StorageError;
 use crate::transport::feed::safe_component;
 use axum::{
     extract::{Path, State},
     Json,
 };
-use chrono::{DateTime, Utc};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-fn session_evidence(
-    state: &AppState,
-    session_id: &str,
-) -> Result<(PathBuf, Option<DateTime<Utc>>), ApiError> {
-    if let Some(session) = state.session_controller.read().get_session(session_id) {
-        let epoch = completion_epoch(&session);
-        return Ok((
-            session.project_path.join(".hive-manager").join(session_id),
-            epoch,
-        ));
-    }
-    let saved = state
-        .storage
-        .load_session(session_id)
-        .map_err(|error| match error {
-            StorageError::SessionNotFound(_) => ApiError::not_found("Session not found"),
-            error => ApiError::internal(error.to_string()),
-        })?;
-    let epoch = persisted_completion_epoch(&saved);
-    Ok((
-        PathBuf::from(saved.project_path)
-            .join(".hive-manager")
-            .join(session_id),
-        epoch,
-    ))
+fn read_status(state: &AppState, id: &str) -> Result<ActionMonitorStatus, ApiError> {
+    let authority = state.storage.session_dir(id);
+    let session = match ReviewSession::load(state, id) {
+        Ok(session) => session,
+        Err(StorageError::SessionNotFound(_)) => {
+            let live = state
+                .session_controller
+                .read()
+                .get_session(id)
+                .ok_or_else(|| ApiError::not_found("Session not found"))?;
+            let evidence = live.project_path.join(".hive-manager").join(id);
+            return action_monitor::load_current_status(&evidence, &authority, id, None, |_| false)
+                .map_err(|error| {
+                    ApiError::internal(format!("Failed to load action monitor status: {error}"))
+                });
+        }
+        Err(error) => return Err(ApiError::internal(error.to_string())),
+    };
+    action_monitor::load_current_status(
+        &session.evidence_dir(),
+        &authority,
+        id,
+        session.epoch,
+        |bookmark| {
+            let current = scheduler::verified_pass_is_current(
+                state,
+                &session,
+                bookmark,
+                scheduler::default_transcript_root(".claude/projects").as_deref(),
+                scheduler::default_transcript_root(".codex/sessions").as_deref(),
+            );
+            if !current && session.epoch.is_some() {
+                action_monitor::completion::enqueue(&state.storage.sessions_dir(), id);
+            }
+            current
+        },
+    )
+    .map_err(|error| ApiError::internal(format!("Failed to load action monitor status: {error}")))
+}
+
+#[tauri::command]
+pub(crate) async fn retry_action_monitor(
+    app_state: tauri::State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    let state = Arc::clone(&app_state);
+    tokio::task::spawn_blocking(move || {
+        safe_component(&session_id)?;
+        scheduler::operator_retry(&state, &session_id)
+    })
+    .await
+    .map_err(|_| "Action monitor retry failed".to_owned())?
 }
 
 /// GET /api/sessions/{id}/action-monitor
@@ -56,15 +82,9 @@ pub async fn get_action_monitor(
     // (rejects Windows drive-relative prefixes like "C:escape", E-7).
     safe_component(&session_id).map_err(ApiError::bad_request)?;
     validate_session_id(&session_id)?;
-    let status = tokio::task::spawn_blocking(move || {
-        let (evidence, epoch) = session_evidence(&state, &session_id)?;
-        let authority = state.storage.session_dir(&session_id);
-        action_monitor::load_current_status(&evidence, &authority, &session_id, epoch).map_err(
-            |err| ApiError::internal(format!("Failed to load action monitor status: {err}")),
-        )
-    })
-    .await
-    .map_err(|_| ApiError::internal("Action monitor read task failed"))??;
+    let status = tokio::task::spawn_blocking(move || read_status(&state, &session_id))
+        .await
+        .map_err(|_| ApiError::internal("Action monitor read task failed"))??;
     Ok(Json(status))
 }
 
@@ -76,7 +96,7 @@ mod tests {
         append_findings, build_finding, set_promotion_block, FindingCategory, FINDINGS_SURFACE,
     };
     use crate::review::action_monitor::{FindingSeverity, MonitorCadence, PostRunReviewState};
-    use crate::session::SessionState;
+    use crate::session::{SessionController, SessionState};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -94,10 +114,14 @@ mod tests {
         let mut session = crate::http::tests::make_test_session_with_agents(
             session_id,
             &project_temp.path().to_string_lossy(),
-            &[worker_id],
+            &[],
         );
         session.state = SessionState::Completed;
-        let epoch = completion_epoch(&session);
+        state
+            .storage
+            .save_session(&SessionController::persisted_snapshot_for_test(&session))
+            .unwrap();
+        let epoch = ReviewSession::load(&state, &session.id).unwrap().epoch;
         state
             .session_controller
             .write()
@@ -133,6 +157,19 @@ mod tests {
                 session_id: session_id.into(),
                 completion_epoch: epoch,
                 post_run_state: PostRunReviewState::Passed,
+                reviewed_evidence: Some({
+                    let session = ReviewSession::load(&state, session_id).unwrap();
+                    let options = session.sweep_options(
+                        &state,
+                        MonitorCadence::PostRunBlocking,
+                        &[],
+                        None,
+                        None,
+                    );
+                    action_monitor::collect_reconcile_only(&session.evidence_dir(), &options)
+                        .unwrap()
+                        .evidence_digest
+                }),
                 ..MonitorSessionState::default()
             },
         )
@@ -176,6 +213,29 @@ mod tests {
         assert!(!passed_body.promotion_blocked);
         assert_eq!(passed_body.findings_count, 2);
         assert_eq!(passed_body.serious_count, 0);
+
+        let receipt_dir = state_dir.join("judgments/tool-guard-started");
+        std::fs::create_dir_all(&receipt_dir).unwrap();
+        let receipt = receipt_dir.join("fresh-after-pass");
+        std::fs::write(&receipt, worker_id).unwrap();
+        let status =
+            read_status(&state, session_id).unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(status.post_run_state, PostRunReviewState::Pending);
+        assert!(
+            !status.promotion_allowed,
+            "even a fresh receipt invalidates a pass"
+        );
+        std::fs::remove_file(receipt).unwrap();
+        std::fs::write(state_dir.join("coordination.log"), format!(
+            "[2026-11-29T19:06:00Z] {worker_id} -> QUEEN: TOOL_ACTION | tool=Write | call_id=after-pass\n",
+        )).unwrap();
+        let status =
+            read_status(&state, session_id).unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(status.post_run_state, PostRunReviewState::Pending);
+        assert!(
+            !status.promotion_allowed,
+            "a newly observed action invalidates a pass"
+        );
 
         // Seed a serious finding -> Failed, promotion_blocked=true, promotion_block set.
         let mut finding = build_finding(
@@ -237,7 +297,11 @@ mod tests {
             &[],
         );
         session.state = SessionState::Completed;
-        let epoch = completion_epoch(&session);
+        state
+            .storage
+            .save_session(&SessionController::persisted_snapshot_for_test(&session))
+            .unwrap();
+        let epoch = ReviewSession::load(&state, &session.id).unwrap().epoch;
         state
             .session_controller
             .write()
