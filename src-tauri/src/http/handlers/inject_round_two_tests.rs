@@ -217,6 +217,17 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = post_with_operator(app.clone(), &resume, json!({"incident_id":"stale"}), token).await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post_with_operator(
+        app.clone(), "/api/sessions/a..b/tripwire/resume", json!({"incident_id":incident}), token,
+    ).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post_with_operator(
+        app.clone(),
+        "/api/sessions/00000000-0000-4000-8000-000000000000/tripwire/resume",
+        json!({"incident_id":incident}),
+        token,
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(crate::guard::frozen::is_frozen(&dir).unwrap());
     let queen_writes_before = state.pty_manager.read().write_records_for_test(&queen).unwrap().len();
 

@@ -2,7 +2,6 @@
 
 use super::tripwire::{resolve, TripwireDecision};
 use crate::http::{error::ApiError, state::AppState};
-use crate::session::tripwire;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -33,7 +32,11 @@ pub(crate) async fn resume_tripwire(
             "Resuming a frozen hive requires the operator token (X-Hive-Operator-Token)",
         ));
     }
+    super::validate_session_id(&session_id)?;
     tokio::task::spawn_blocking(move || {
+        if state.session_controller.read().get_session(&session_id).is_none() {
+            return Err(ApiError::not_found("Session not found"));
+        }
         let woken = resume_and_wake(&state, &session_id, Some(&request.incident_id), "operator API")
             .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
         // The resume and the wake-up are separate outcomes: the incident is
@@ -59,15 +62,8 @@ pub(crate) fn resume_and_wake(
     incident_id: Option<&str>,
     by: &str,
 ) -> Result<Result<(), String>, String> {
-    let incident = state
-        .session_controller
-        .read()
-        .get_session(session_id)
-        .and_then(|session| tripwire::load(&tripwire::state_dir(&session.project_path, session_id)).ok())
-        .and_then(|status| status.incident)
-        .and_then(|incident| serde_json::to_value(incident).ok())
+    let incident = resolve(state, session_id, incident_id, TripwireDecision::Resume)?
         .unwrap_or(Value::Null);
-    resolve(state, session_id, incident_id, TripwireDecision::Resume)?;
     Ok(wake_queen(state, session_id, &incident, by))
 }
 

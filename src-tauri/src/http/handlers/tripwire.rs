@@ -95,7 +95,7 @@ pub(crate) async fn resolve_tripwire(
             &state, &session_id, incident_id.as_deref(), "Resume button",
         )
         .map(|_woken| ()),
-        decision => resolve(&state, &session_id, incident_id.as_deref(), decision),
+        decision => resolve(&state, &session_id, incident_id.as_deref(), decision).map(|_| ()),
     })
     .await
     .map_err(|_| "Tripwire update failed".to_owned())?
@@ -214,12 +214,14 @@ fn decide_credential(
         .map_err(|e| e.to_string())
 }
 
+/// Returns the incident that was resolved, read under the same lock that checked
+/// it, so a caller reporting it never describes a different freeze (#499).
 pub(crate) fn resolve(
     state: &AppState,
     session_id: &str,
     incident_id: Option<&str>,
     decision: TripwireDecision,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     // The hook publishes with create-if-absent. Serialize operator actions so a
     // stale second Resume cannot remove a newly published incident.
     let _guard = OPERATOR_DECISION.lock();
@@ -236,7 +238,11 @@ pub(crate) fn resolve(
         return Err("The tripwire incident changed. Review the current incident.".into());
     }
 
-    match (tripwire::is_stopped(&session.state), decision) {
+    let incident = status
+        .incident
+        .as_ref()
+        .and_then(|incident| serde_json::to_value(incident).ok());
+    let result = match (tripwire::is_stopped(&session.state), decision) {
         (false, TripwireDecision::Resume) if incident_id.is_none() => {
             Err("Cannot resume with an unreadable tripwire record".into())
         }
@@ -246,7 +252,8 @@ pub(crate) fn resolve(
         // Keep the marker available for review after stopping the session.
         (false, TripwireDecision::Abort) => state.session_controller.read().stop_session(session_id),
         _ => Err("The session state changed. Review the current incident.".into()),
-    }
+    };
+    result.map(|()| incident)
 }
 
 #[cfg(test)]
