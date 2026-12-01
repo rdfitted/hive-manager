@@ -129,9 +129,7 @@ impl SeatContext<'_> {
             // path-only rule can't tell `mkdir` from `rm -rf` of a folder holding
             // the app's verdicts. `provision` creates the folders instead.
             [folder, sub, file] if folder == "evidence" && sub == "maintain-check" => {
-                // Windows file names are case-insensitive: X-APP.JSON is X-app.json.
-                let file = file.to_ascii_lowercase();
-                file.ends_with(".json") && !file.ends_with("-app.json")
+                maintain_evidence_name(file)
             }
             [folder, file] if folder == "state" && file == "maintain-check.jsonl" => true,
             [file] if role == "master-planner" => file == "plan.md",
@@ -603,4 +601,19 @@ pub(super) fn rendered_heartbeat_command(command: &str) -> Option<&str> {
         return None;
     }
     Some(header)
+}
+
+/// A seat's own maintain-check verdict file: a plain `[a-z0-9_.-]+.json` name.
+/// `<agent>-app.json` is the app's verdict and is never a seat's. The strict
+/// grammar also refuses NTFS stream names (`x-app.json:y.json`), trailing dots
+/// and spaces, and case variants (Windows names are case-insensitive).
+fn maintain_evidence_name(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".json") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.ends_with("-app")
+        && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
