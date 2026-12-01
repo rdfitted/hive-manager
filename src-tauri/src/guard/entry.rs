@@ -149,6 +149,9 @@ fn run_cli_with_completion<T>(
     if command == "cred" {
         return complete(crate::cred_broker::run_cli(args.iter().cloned()));
     }
+    if command == "gate" {
+        return complete(crate::gate::run_cli(args));
+    }
     if command != "hook" {
         return complete(2);
     }

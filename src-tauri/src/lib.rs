@@ -17,6 +17,7 @@ pub mod cli;
 mod coordination;
 mod cred_broker;
 mod delivery;
+pub mod gate;
 pub mod transport;
 pub mod domain;
 pub mod events;
@@ -26,15 +27,18 @@ mod instance;
 #[cfg(test)]
 mod instance_fixture_tests;
 mod judgment;
+pub mod machine;
 pub mod orchestrator;
 mod preview;
 mod process;
 mod pty;
+pub mod repo_identity;
 mod review;
 pub mod runtime;
 mod session;
 mod storage;
 mod tauri_shim;
+pub mod telemetry;
 mod templates;
 mod watcher;
 mod wiki;
@@ -142,6 +146,8 @@ pub fn run() {
     ))));
     // #484 lane D: production seats use the packaged guard resolver; lib tests opt in explicitly.
     pty_manager.read().attach_managed_guard();
+    // #487 lane A: one windowless in-process memory sampler; it runs even with HTTP disabled.
+    machine::start(&pty_manager, &event_bus);
     let injection_manager = Arc::new(RwLock::new(InjectionManager::new(
         Arc::clone(&pty_manager),
         SessionStorage::new().expect("Failed to initialize injection manager storage"),

@@ -737,6 +737,136 @@ mod windows {
             Ok(())
         }
     }
+    impl ProcessTree {
+        /// Peak committed bytes charged to this job, including its descendants.
+        pub fn peak_job_commit_bytes(&self) -> Option<u64> {
+            let mut limits = ExtendedLimits::default();
+            let queried = unsafe {
+                QueryInformationJobObject(
+                    self.0 as *mut c_void,
+                    9, // JobObjectExtendedLimitInformation
+                    &mut limits as *mut _ as *mut c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (queried != 0).then_some(limits.peak_job_memory as u64)
+        }
+    }
+
+    const JOB_PROCESS_LIMIT: usize = 4096;
+
+    #[repr(C)]
+    struct JobProcessIds {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; JOB_PROCESS_LIMIT],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        remaining: [usize; 6],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    pub(crate) struct WorkingSetObserver(std::os::windows::io::OwnedHandle);
+
+    impl WorkingSetObserver {
+        pub(crate) fn working_set_bytes(&self) -> Option<u64> {
+            job_working_set(self.0.as_raw_handle())
+        }
+    }
+
+    impl ProcessTree {
+        /// Sum the current working-set bytes of the processes in this job.
+        pub(crate) fn working_set_bytes(&self) -> Option<u64> {
+            job_working_set(self.0 as *mut c_void)
+        }
+
+        /// Duplicate a short-lived query handle so enumeration can run outside client locks.
+        pub(crate) fn working_set_observer(&self) -> Option<WorkingSetObserver> {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+            const JOB_OBJECT_QUERY: u32 = 0x0004;
+            let mut raw = std::ptr::null_mut();
+            let duplicated = unsafe {
+                let process = GetCurrentProcess();
+                DuplicateHandle(
+                    process,
+                    self.0 as *mut c_void,
+                    process,
+                    &mut raw,
+                    JOB_OBJECT_QUERY,
+                    0,
+                    0,
+                )
+            };
+            if duplicated == 0 {
+                return None;
+            }
+            Some(WorkingSetObserver(unsafe { OwnedHandle::from_raw_handle(raw) }))
+        }
+    }
+
+    fn job_working_set(job: *mut c_void) -> Option<u64> {
+        let mut list = JobProcessIds {
+            assigned: 0,
+            listed: 0,
+            ids: [0; JOB_PROCESS_LIMIT],
+        };
+        let queried = unsafe {
+            QueryInformationJobObject(
+                job,
+                3, // JobObjectBasicProcessIdList
+                &mut list as *mut _ as *mut c_void,
+                std::mem::size_of::<JobProcessIds>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried == 0 || list.listed == 0 || list.assigned != list.listed {
+            return None;
+        }
+        list.ids.get(..list.listed as usize)?.iter().try_fold(0_u64, |total, &pid| {
+            total.checked_add(process_working_set(job, u32::try_from(pid).ok()?)?)
+        })
+    }
+
+    fn process_working_set(job: *mut c_void, pid: u32) -> Option<u64> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+        const QUERY_INFORMATION_AND_VM_READ: u32 = 0x0400 | 0x0010;
+        let raw = unsafe { OpenProcess(QUERY_INFORMATION_AND_VM_READ, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let _process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // Revalidate membership after opening the PID, which may have been reused.
+        let mut member = 0;
+        if unsafe { IsProcessInJob(raw, job, &mut member) } == 0 || member == 0 {
+            return None;
+        }
+        let size = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let mut counters = ProcessMemoryCounters {
+            size,
+            ..Default::default()
+        };
+        let queried = unsafe { K32GetProcessMemoryInfo(raw, &mut counters, size) };
+        (queried != 0).then_some(counters.working_set as u64)
+    }
+
     impl Drop for ProcessTree {
         fn drop(&mut self) {
             unsafe {
@@ -1170,6 +1300,35 @@ mod windows {
 pub(crate) use windows::CapturedTree;
 #[cfg(windows)]
 pub use windows::ProcessTree;
+
+#[cfg(unix)]
+pub(crate) struct WorkingSetObserver;
+
+#[cfg(unix)]
+impl WorkingSetObserver {
+    pub(crate) fn working_set_bytes(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    pub(crate) fn working_set_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn working_set_observer(&self) -> Option<WorkingSetObserver> {
+        None
+    }
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    /// Unix process groups do not expose a comparable peak job commit metric.
+    pub fn peak_job_commit_bytes(&self) -> Option<u64> {
+        None
+    }
+}
 
 #[cfg(unix)]
 pub struct ProcessTree {

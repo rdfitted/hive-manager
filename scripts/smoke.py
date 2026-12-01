@@ -65,7 +65,7 @@ def log(message):
 
 # --- processes -------------------------------------------------------------
 
-def _hidden():
+def _hidden(env_overrides=None):
     """Windows children get no console window and no inherited streams."""
     options: dict = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if os.name == 'nt':
@@ -76,7 +76,10 @@ def _hidden():
     else:
         options.update(start_new_session=True)
     # No child ever sees the API token.
-    options.update(env={name: value for name, value in os.environ.items() if name not in TOKEN_ENV})
+    env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
+    options.update(env={name: value for name, value in env.items() if name.upper() not in TOKEN_ENV})
     return options
 
 
@@ -94,14 +97,14 @@ def _kill_tree(process):
         pass
 
 
-def run_tool(args, cwd, deadline):
+def run_tool(args, cwd, deadline, *, env_overrides=None):
     executable = shutil.which(args[0])
     if not executable:
         raise CouldNotRun(f'{args[0]} not found on PATH')
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise CouldNotRun('time budget exhausted')
-    process = subprocess.Popen([executable, *args[1:]], cwd=cwd, **_hidden())
+    process = subprocess.Popen([executable, *args[1:]], cwd=cwd, **_hidden(env_overrides))
     try:
         output, _ = process.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
@@ -116,6 +119,54 @@ def run_tool(args, cwd, deadline):
 
 def tail(text, lines=15):
     return '\n'.join(text.strip().splitlines()[-lines:])
+
+
+def frontend_gate(root, deadline):
+    guard = shutil.which('hive-guard')
+    if not guard:
+        return None
+    guard = str(Path(guard).resolve())
+    code, output = run_tool([guard, 'gate', '--help'], root, deadline)
+    if code == 2 and not output.strip():
+        return None
+    if code or 'hive-guard gate run <heavy|medium|free>' not in output:
+        raise CouldNotRun('could not verify hive-guard gate support')
+    return guard
+
+
+def native_npm_command():
+    npm = shutil.which('npm')
+    if not npm:
+        raise CouldNotRun('npm not found on PATH')
+    shim = Path(npm)
+    resolved = shim.resolve()
+    npm_cli = (resolved if resolved.name == 'npm-cli.js'
+               else shim.parent / 'node_modules/npm/bin/npm-cli.js')
+    node_name = 'node.exe' if os.name == 'nt' else 'node'
+    node = shim.parent / node_name
+    if not node.is_file():
+        executable = shutil.which(node_name)
+        if not executable:
+            raise CouldNotRun(f'{node_name} not found for the gated npm build')
+        node = Path(executable)
+    if not npm_cli.is_file():
+        raise CouldNotRun('npm-cli.js not found for the gated npm build')
+    return [str(node.resolve()), str(npm_cli.resolve()), 'run', 'build']
+
+
+def run_frontend_build(root, deadline):
+    guard = frontend_gate(root, deadline)
+    command = ['npm', 'run', 'build']
+    if guard:
+        try:
+            native = native_npm_command()
+        except (CouldNotRun, OSError) as error:
+            log(f'{error}; running npm run build without a medium gate.')
+        else:
+            command = [guard, 'gate', 'run', 'medium', '--', *native]
+    # Append the explicit limit last so Node uses it even if a previous limit was set.
+    node_options = (os.environ.get('NODE_OPTIONS', '') + ' --max-old-space-size=6144').lstrip()
+    return run_tool(command, root, deadline, env_overrides={'NODE_OPTIONS': node_options})
 
 
 # --- http (GET only) ---------------------------------------------------------
@@ -391,7 +442,7 @@ def staging_checks(root, deadline, state, workdir):
             raise CouldNotRun('dependencies are not installed; run npm ci first')
         index = root / 'build/index.html'
         index.unlink(missing_ok=True)  # ignored build output; a stale copy must not count
-        code, output = run_tool(['npm', 'run', 'build'], root, deadline)
+        code, output = run_frontend_build(root, deadline)
         if code:
             raise Failed(tail(output))
         if not index.is_file():

@@ -119,6 +119,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/stop", post(sessions::stop_session))
         .route("/api/sessions/{id}/action-monitor", get(action_monitor::get_action_monitor))
         .route("/api/sessions/{id}/tripwire", get(crate::http::handlers::tripwire::get_tripwire))
+        // Machine profile and live status (#487 lane A).
+        .route("/api/machine/profile", get(crate::http::handlers::machine::profile))
+        .route("/api/machine/status", get(crate::http::handlers::machine::status))
+        // Gate and seat telemetry, read-only (#487 lane C).
+        .route("/api/telemetry/gates", get(crate::http::handlers::telemetry::gates))
+        .route("/api/telemetry/instances", get(crate::http::handlers::telemetry::instances))
         .route("/api/sessions/{id}/credential-broker/run", post(crate::cred_broker::http::run))
         .route("/api/sessions/{id}/close", post(sessions::close_session))
         .route("/api/sessions/{id}/continue", post(sessions::continue_after_planning))
