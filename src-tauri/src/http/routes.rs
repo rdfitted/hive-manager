@@ -143,6 +143,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/admission/pause", post(crate::http::handlers::conductor_view::pause))
         .route("/api/admission/resume", post(crate::http::handlers::conductor_view::resume))
         .route("/api/admission/{id}/cancel", post(crate::http::handlers::conductor_view::cancel))
+        .route(
+            "/api/sessions/{id}/tripwire/resume",
+            post(crate::http::handlers::tripwire_operator::resume_tripwire),
+        )
         .route("/api/sessions/{id}/credential-broker/run", post(crate::cred_broker::http::run))
         .route("/api/sessions/{id}/close", post(sessions::close_session))
         .route("/api/sessions/{id}/continue", post(sessions::continue_after_planning))

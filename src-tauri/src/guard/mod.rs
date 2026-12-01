@@ -75,6 +75,9 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
     validate_id(seat)?;
     let seats = state_dir.join(SEAT_DIR);
     std::fs::create_dir_all(&seats)?;
+    // Seats write maintain-check outputs here but may not create the folders.
+    std::fs::create_dir_all(state_dir.join("evidence").join("maintain-check"))?;
+    std::fs::create_dir_all(state_dir.join("state"))?;
     if seat.ends_with("-queen") {
         create_milestone_directories(state_dir)?;
     }

@@ -36,6 +36,9 @@ impl<'a> CoordinationMessageEvent<'a> {
 pub struct InjectionReceipt {
     /// Runtime generation admitted for this write, never a later same-ID seat.
     pub instance_id: uuid::Uuid,
+    /// A proven operator write admitted into a frozen hive (#499). A submit
+    /// retry for this receipt takes the same operator path.
+    pub operator_while_frozen: bool,
     /// Protocol sends write no terminal bytes. Only correlated turn start confirms.
     pub protocol_delivery: Option<crate::delivery::Delivery>,
     pub protocol_submission_requested: bool,
@@ -287,21 +290,33 @@ impl InjectionManager {
         message: &str,
         submit: bool,
     ) -> Result<InjectionReceipt, InjectionError> {
+        self.write_to_agent_as(agent_id, message, submit, false)
+    }
+
+    fn write_to_agent_as(
+        &self,
+        agent_id: &str,
+        message: &str,
+        submit: bool,
+        operator_while_frozen: bool,
+    ) -> Result<InjectionReceipt, InjectionError> {
         let pty_manager = self.pty_manager.read();
-        pty_manager.ensure_input_unfrozen(agent_id)?;
+        let check_unfrozen = || if operator_while_frozen { Ok(()) } else { pty_manager.ensure_input_unfrozen(agent_id) };
+        check_unfrozen()?;
         let instance_id = pty_manager.instance_id(agent_id)
             .ok_or_else(|| InjectionError::AgentNotFound(agent_id.to_owned()))?;
         let write_started_at = Utc::now();
         let protocol = pty_manager.with_current_instance(agent_id, instance_id, |_| pty_manager.protocol_agent(agent_id))
             .ok_or_else(|| InjectionError::AgentNotFound(agent_id.to_owned()))?;
         if let Some(entry)=protocol {
-            pty_manager.ensure_input_unfrozen(agent_id)?;
+            check_unfrozen()?;
             let text=message.trim_end_matches(&['\r','\n'][..]);
             let started=std::time::Instant::now();
             let delivery=entry.transport.send_input(text,submit).map_err(InjectionError::PtyError)?;
             let submitted_at=Utc::now();
             return Ok(InjectionReceipt {
                 instance_id,
+                operator_while_frozen,
                 protocol_delivery:Some(delivery), protocol_submission_requested:submit, nonce:None,confirmation_since:None,confirmation_expires:None,
                 write_started_at,submitted_at,observation_started_at:submitted_at,payload_bytes_written:text.len(),
                 submit_keystroke_issued:false,submit_bytes_written:0,pty_output_before:None,pty_output_after_write:None,
@@ -321,17 +336,23 @@ impl InjectionManager {
         // is what survived bracketed-paste sanitization, and the submit count is the
         // discrete Enter write itself — not echoes of the request flags.
         let (payload_bytes_written, submit_bytes_written) = if submit {
-            let submit_result = pty_manager
-                .submit_instance(agent_id, instance_id, clean_message.as_bytes())
-                .map_err(InjectionError::from)?;
+            let submit_result = if operator_while_frozen {
+                pty_manager.submit_instance_as_operator(agent_id, instance_id, clean_message.as_bytes())
+            } else {
+                pty_manager.submit_instance(agent_id, instance_id, clean_message.as_bytes())
+            }
+            .map_err(InjectionError::from)?;
             (
                 submit_result.payload_bytes_written,
                 submit_result.submit_bytes_written,
             )
         } else {
-            pty_manager
-                .write_instance(agent_id, instance_id, clean_message.as_bytes())
-                .map_err(InjectionError::from)?;
+            if operator_while_frozen {
+                pty_manager.write_instance_as_operator(agent_id, instance_id, clean_message.as_bytes())
+            } else {
+                pty_manager.write_instance(agent_id, instance_id, clean_message.as_bytes())
+            }
+            .map_err(InjectionError::from)?;
             (clean_message.len(), 0)
         };
         let submit_keystroke_issued = submit_bytes_written > 0;
@@ -351,6 +372,7 @@ impl InjectionManager {
 
         Ok(InjectionReceipt {
             instance_id,
+            operator_while_frozen,
             protocol_delivery: None,
             protocol_submission_requested: false,
             confirmation_expires: None,
@@ -381,14 +403,50 @@ impl InjectionManager {
         message: &str,
         submit: bool,
     ) -> Result<InjectionReceipt, InjectionError> {
-        // Log to coordination.log
+        self.operator_inject_as(session_id, target_agent_id, message, submit, false)
+    }
+
+    /// Operator injection whose sender is proven: the frontend action, or an HTTP
+    /// request carrying the operator token (#499). It is admitted while the hive is
+    /// frozen. Agent injections never are, and tool calls stay frozen either way.
+    pub fn operator_inject_verified(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        message: &str,
+        submit: bool,
+    ) -> Result<InjectionReceipt, InjectionError> {
+        self.operator_inject_as(session_id, target_agent_id, message, submit, true)
+    }
+
+    fn operator_inject_as(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        message: &str,
+        submit: bool,
+        verified: bool,
+    ) -> Result<InjectionReceipt, InjectionError> {
+        let frozen = match self.pty_manager.read().ensure_session_input_unfrozen(session_id) {
+            Ok(()) => false,
+            Err(error) => match InjectionError::from(error) {
+                InjectionError::HiveFrozen if verified => true,
+                error => return Err(error),
+            },
+        };
+        // The target must belong to this session: the bypass is scoped to it.
+        if frozen && crate::session::tripwire::managed_session_id(target_agent_id) != Some(session_id) {
+            return Err(InjectionError::HiveFrozen);
+        }
+        let label = if frozen { "[OPERATOR, hive frozen]" } else { "[OPERATOR]" };
         let coord_message = CoordinationMessage::system(
             &format_agent_display(target_agent_id),
-            &format!("[OPERATOR] {}", message),
+            &format!("{label} {message}"),
         );
-
-        self.pty_manager.read().ensure_session_input_unfrozen(session_id)?;
-        let receipt = self.write_to_agent(target_agent_id, message, submit)?;
+        if frozen {
+            tracing::warn!(session_id, target_agent_id, "Operator injection admitted while the hive is frozen");
+        }
+        let receipt = self.write_to_agent_as(target_agent_id, message, submit, frozen)?;
         self.record_delivered_message(session_id, &coord_message);
 
         Ok(receipt)

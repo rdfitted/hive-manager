@@ -66,7 +66,8 @@ fn review_session(
 }
 
 /// HTTP can inspect the redacted freeze record. A seat credential conveys no
-/// authority to resolve it. Neither operator mutation is registered with HTTP.
+/// authority to resolve it. Resume is on HTTP only behind the operator token
+/// (`tripwire_operator::resume_tripwire`, #499). Abort and Clear stay Tauri-only.
 pub(crate) async fn get_tripwire(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
@@ -100,8 +101,15 @@ pub(crate) async fn resolve_tripwire(
     decision: TripwireDecision,
 ) -> Result<(), String> {
     let state = Arc::clone(&app_state);
-    tokio::task::spawn_blocking(move || {
-        resolve(&state, &session_id, incident_id.as_deref(), decision)
+    tokio::task::spawn_blocking(move || match decision {
+        // #499: a Resume also wakes the Queen.
+        // A failed wake-up is logged; the operator is at the app and can message
+        // the Queen. Resume itself succeeded, so it is not reported as an error.
+        TripwireDecision::Resume => super::tripwire_operator::resume_and_wake(
+            &state, &session_id, incident_id.as_deref(), "Resume button",
+        )
+        .map(|_woken| ()),
+        decision => resolve(&state, &session_id, incident_id.as_deref(), decision).map(|_| ()),
     })
     .await
     .map_err(|_| "Tripwire update failed".to_owned())?
@@ -229,12 +237,14 @@ fn decide_credential(
         .map_err(|e| e.to_string())
 }
 
-fn resolve(
+/// Returns the incident that was resolved, read under the same lock that checked
+/// it, so a caller reporting it never describes a different freeze (#499).
+pub(crate) fn resolve(
     state: &AppState,
     session_id: &str,
     incident_id: Option<&str>,
     decision: TripwireDecision,
-) -> Result<(), String> {
+) -> Result<Option<serde_json::Value>, String> {
     // The hook publishes with create-if-absent. Serialize operator actions so a
     // stale second Resume cannot remove a newly published incident.
     let _guard = OPERATOR_DECISION.lock();
@@ -251,7 +261,11 @@ fn resolve(
         return Err("The tripwire incident changed. Review the current incident.".into());
     }
 
-    match (review_stopped(session.as_ref()), decision) {
+    let incident = status
+        .incident
+        .as_ref()
+        .and_then(|incident| serde_json::to_value(incident).ok());
+    let result = match (review_stopped(session.as_ref()), decision) {
         (false, TripwireDecision::Resume) if incident_id.is_none() => {
             Err("Cannot resume with an unreadable tripwire record".into())
         }
@@ -261,7 +275,8 @@ fn resolve(
         // Keep the marker available for review after stopping the session.
         (false, TripwireDecision::Abort) => state.session_controller.read().stop_session(session_id),
         _ => Err("The session state changed. Review the current incident.".into()),
-    }
+    };
+    result.map(|()| incident)
 }
 
 #[cfg(test)]

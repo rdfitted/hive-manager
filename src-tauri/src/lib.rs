@@ -30,6 +30,7 @@ mod instance;
 mod instance_fixture_tests;
 mod judgment;
 pub mod machine;
+mod operator_auth;
 pub mod orchestrator;
 mod preview;
 mod process;
