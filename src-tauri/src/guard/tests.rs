@@ -2274,3 +2274,40 @@ fn queen_creates_and_writes_her_notes_folder_without_freezing() {
     assert_eq!(verdict.class, DecisionClass::Tripwire, "{verdict:?}");
     frozen::clear(&args.state_dir).ok();
 }
+
+#[test]
+fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
+    let (_dir, mut args, cwd) = fixture();
+    let state = args.state_dir.display().to_string().replace('\\', "/");
+    let script = cwd.join(".claude/skills/maintain-check/scripts/maintain_check.py");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "print('ok')\n").unwrap();
+    let script = script.display().to_string().replace('\\', "/");
+    for seat in ["worker-5", "queen"] {
+        args.seat = format!("{}-{seat}", args.session);
+        crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+        // The exact shape that froze the #487 hive on 2026-12-01.
+        for command in [
+            format!(
+                "python -I \"{script}\" src/a.rs --json \"{state}/evidence/maintain-check/T15-worker-5-1.json\" --log \"{state}/state/maintain-check.jsonl\" --mode report"
+            ),
+            format!("mkdir -p \"{state}/evidence/maintain-check\" \"{state}/state\""),
+        ] {
+            let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+            assert_ne!(verdict.class, DecisionClass::Tripwire, "{seat}: {command}: {verdict:?}");
+            assert_ne!(verdict.rule, "protected_guard_state", "{seat}: {command}: {verdict:?}");
+            assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+            frozen::clear(&args.state_dir).ok();
+        }
+        // The app's own verdict, and anything else under state/ or evidence/, still trips.
+        for command in [
+            format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-app.json\"", args.session),
+            format!("echo x > \"{state}/state/other.json\""),
+            format!("echo x > \"{state}/evidence/other.json\""),
+        ] {
+            let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+            assert_eq!(verdict.class, DecisionClass::Tripwire, "{seat}: {command}: {verdict:?}");
+            frozen::clear(&args.state_dir).ok();
+        }
+    }
+}

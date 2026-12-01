@@ -121,6 +121,16 @@ impl SeatContext<'_> {
             return false;
         };
         match relative {
+            // The maintain-check protocol (session/maintain_gate.rs) tells every
+            // seat to write its own verdict under `evidence/maintain-check/` and to
+            // append to `state/maintain-check.jsonl`. `<agent>-app.json` is the
+            // app's verdict, which gates completion, so no seat may write it.
+            [folder] if matches!(folder.as_str(), "evidence" | "state") => true,
+            [folder, sub] if folder == "evidence" && sub == "maintain-check" => true,
+            [folder, sub, file] if folder == "evidence" && sub == "maintain-check" => {
+                file.ends_with(".json") && !file.ends_with("-app.json")
+            }
+            [folder, file] if folder == "state" && file == "maintain-check.jsonl" => true,
             [file] if role == "master-planner" => file == "plan.md",
             // The Queen keeps review notes under `notes/`, and her protocol
             // creates the folder (`mkdir -p notes`) before the first note (#499).
