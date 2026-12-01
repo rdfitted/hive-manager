@@ -1,5 +1,6 @@
 pub mod action_monitor;
 pub(crate) mod tripwire;
+pub(crate) mod tripwire_operator;
 pub mod actions;
 pub mod agents;
 pub mod agent_events;
