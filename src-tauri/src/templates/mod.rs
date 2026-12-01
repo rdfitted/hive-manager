@@ -153,15 +153,16 @@ pub(crate) fn render_direct_api_commands(rendered: &str) -> String {
             end += 1;
         }
         let logical: String = lines[index..=end].concat();
-        let local = logical.contains("localhost:18800") || logical.contains("127.0.0.1:18800");
+        let local = ["localhost:18800", "127.0.0.1:18800", "[::1]:18800"]
+            .iter()
+            .any(|host| logical.contains(host));
         if local {
             let after = start + len;
             let rest = &line[after..];
+            let rest = rest.strip_prefix("-q ").unwrap_or(rest);
             output.push_str(&line[..after]);
             // `-q` must be curl's first argument; add `--noproxy '*'` once.
-            if !rest.starts_with("-q ") {
-                output.push_str("-q ");
-            }
+            output.push_str("-q ");
             if !logical.contains("--noproxy") {
                 output.push_str("--noproxy '*' ");
             }
@@ -3138,6 +3139,21 @@ mod tests {
         assert_eq!(rendered, "curl -q -s --noproxy '*' \"http://localhost:18800/api/sessions/s/workers\"\n");
         let direct = "curl -q --noproxy '*' \"http://localhost:18800/api/sessions/s/workers\"\n";
         assert_eq!(crate::templates::render_direct_api_commands(direct), direct);
+        // `-q` already first but no `--noproxy`: `-q` stays first.
+        let quiet = "curl -q -X POST \"http://localhost:18800/api/sessions/s/workers\"\n";
+        assert_eq!(
+            crate::templates::render_direct_api_commands(quiet),
+            "curl -q --noproxy '*' -X POST \"http://localhost:18800/api/sessions/s/workers\"\n"
+        );
+        let quiet_multiline = "curl -q -X POST \\\n  \"http://localhost:18800/api/sessions/s/workers\"\n";
+        assert!(
+            crate::templates::render_direct_api_commands(quiet_multiline).starts_with("curl -q --noproxy '*' -X POST \\\n")
+        );
+        let ipv6 = "curl \"http://[::1]:18800/api/sessions/s/workers\"\n";
+        assert_eq!(
+            crate::templates::render_direct_api_commands(ipv6),
+            "curl -q --noproxy '*' \"http://[::1]:18800/api/sessions/s/workers\"\n"
+        );
         let external = "curl https://example.invalid\n";
         assert_eq!(crate::templates::render_direct_api_commands(external), external);
     }
