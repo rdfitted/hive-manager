@@ -128,3 +128,41 @@ class FrontendGateTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SmokeKillTreeTests(unittest.TestCase):
+    """A gated build's child runs in its own process group; a timeout kills it too."""
+
+    def test_timeout_kills_descendant_process_groups_not_our_own(self):
+        listing = '\n'.join([
+            ' 100 1 100',      # hive-guard (the smoke's child), its own session/group
+            ' 200 100 200',    # node: the gate runner's child, process_group(0)
+            ' 201 200 200',    # vite under node, same group
+            ' 300 200 300',    # esbuild, a further group
+            ' 999 1 999',      # unrelated process
+            ' 50 1 77',        # the smoke itself, in group 77
+        ])
+        process = MagicMock(pid=100)
+        result = MagicMock(stdout=listing)
+        with (patch.object(smoke.os, 'name', 'posix'),
+              patch.object(smoke.signal, 'SIGKILL', 9, create=True),
+              patch.object(smoke.os, 'getpgrp', return_value=77, create=True),
+              patch.object(smoke.os, 'killpg', create=True) as killpg,
+              patch.object(smoke.subprocess, 'run', return_value=result)):
+            smoke._kill_tree(process)
+        killed = [call.args[0] for call in killpg.call_args_list]
+        self.assertEqual(killed[0], 100)
+        self.assertEqual(sorted(killed[1:]), [200, 300])
+        self.assertNotIn(999, killed)
+        self.assertNotIn(77, killed)
+        process.kill.assert_called_once()
+
+    def test_unreadable_process_table_still_kills_the_root_group(self):
+        process = MagicMock(pid=100)
+        with (patch.object(smoke.os, 'name', 'posix'),
+              patch.object(smoke.signal, 'SIGKILL', 9, create=True),
+              patch.object(smoke.os, 'getpgrp', return_value=77, create=True),
+              patch.object(smoke.os, 'killpg', create=True) as killpg,
+              patch.object(smoke.subprocess, 'run', side_effect=OSError('no ps'))):
+            smoke._kill_tree(process)
+        self.assertEqual([call.args[0] for call in killpg.call_args_list], [100])
