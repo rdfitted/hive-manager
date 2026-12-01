@@ -2274,3 +2274,63 @@ fn queen_creates_and_writes_her_notes_folder_without_freezing() {
     assert_eq!(verdict.class, DecisionClass::Tripwire, "{verdict:?}");
     frozen::clear(&args.state_dir).ok();
 }
+
+#[test]
+fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
+    let (_dir, mut args, cwd) = fixture();
+    let state = args.state_dir.display().to_string().replace('\\', "/");
+    let script = cwd.join(".claude/skills/maintain-check/scripts/maintain_check.py");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "print('ok')\n").unwrap();
+    let elsewhere = cwd.join("tmp/.claude/skills/maintain-check/scripts/maintain_check.py");
+    fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    fs::write(&elsewhere, "print('not the checker')\n").unwrap();
+    let absolute = script.display().to_string().replace('\\', "/");
+    let elsewhere = elsewhere.display().to_string().replace('\\', "/");
+    let wt = cwd.display().to_string().replace('\\', "/");
+    for seat in ["worker-5", "queen"] {
+        args.seat = format!("{}-{seat}", args.session);
+        crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+        // The protocol's command (worktree-relative checker) with the session
+        // outputs that froze the #487 hive on 2026-12-01.
+        let command = format!(
+            "python -I .claude/skills/maintain-check/scripts/maintain_check.py src/a.rs --root \"{wt}\" --json \"{state}/evidence/maintain-check/T15-worker-5-1.json\" --log \"{state}/state/maintain-check.jsonl\" --mode report"
+        );
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_eq!(verdict.decision, GuardDecision::Allow, "{seat}: {command}: {verdict:?}");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+        // provision created the folders, so the checker never needs to.
+        assert!(args.state_dir.join("evidence/maintain-check").is_dir());
+        assert!(args.state_dir.join("state").is_dir());
+        // Only the exact worktree-relative checker is admitted under `python -I`.
+        for command in [
+            format!("python -I \"{absolute}\""),
+            format!("python -I \"{elsewhere}\""),
+            "python -I tmp/.claude/skills/maintain-check/scripts/maintain_check.py".to_string(),
+            "python -I .claude/skills/../evil.py".to_string(),
+            format!("python -I \"{wt}/evil.py\""),
+        ] {
+            let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+            assert_ne!(verdict.decision, GuardDecision::Allow, "{seat}: {command}: {verdict:?}");
+            frozen::clear(&args.state_dir).ok();
+        }
+        // The app's own verdict (in any spelling), other state, and whole-folder
+        // mutations still trip.
+        for command in [
+            format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-app.json\"", args.session),
+            format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-APP.JSON\"", args.session),
+            format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-app.json:x.json\"", args.session),
+            format!("echo x > \"{state}/evidence/maintain-check/T1 .json\""),
+            format!("echo x > \"{state}/state/other.json\""),
+            format!("echo x > \"{state}/evidence/other.json\""),
+            format!("rm -rf \"{state}/evidence\""),
+            format!("rm -rf \"{state}/evidence/maintain-check\""),
+            format!("mv \"{state}/state\" \"{state}/old\""),
+            format!("mkdir -p \"{state}/evidence/maintain-check\""),
+        ] {
+            let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+            assert_eq!(verdict.class, DecisionClass::Tripwire, "{seat}: {command}: {verdict:?}");
+            frozen::clear(&args.state_dir).ok();
+        }
+    }
+}

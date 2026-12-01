@@ -124,6 +124,14 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
 }
 
 fn python(args: &[&str]) -> bool {
+    // The maintain-check protocol (session/maintain_gate.rs) runs the worktree's
+    // own checker as `python -I .claude/skills/maintain-check/scripts/maintain_check.py`
+    // from the worktree root. Like the other admitted scripts, only that exact
+    // worktree-relative path is a project runner: an absolute path could name a
+    // same-named script anywhere on disk.
+    if let ["-I", script, ..] = args {
+        return maintain_checker(script);
+    }
     let Some((script, options)) = args.split_first() else {
         return false;
     };
@@ -134,6 +142,16 @@ fn python(args: &[&str]) -> bool {
         "scripts/check.py" => true,
         _ => args.starts_with(&["-m", "pytest"]),
     }
+}
+
+fn maintain_checker(script: &str) -> bool {
+    let path = script.replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    matches!(
+        path,
+        ".claude/skills/maintain-check/scripts/maintain_check.py"
+            | ".agents/skills/maintain-check/scripts/maintain_check.py"
+    )
 }
 
 fn judge(mut args: &[&str]) -> bool {
