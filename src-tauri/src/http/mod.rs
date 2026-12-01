@@ -60,8 +60,11 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error
         .map_err(|error| tracing::error!(%error, "Credential broker endpoint unavailable"))
         .ok();
     // #487 lane C: bounded-interval seat memory sampler (read-only, windowless).
-    let seat_telemetry = tokio::spawn(crate::telemetry::watch_seats(state));
+    let seat_telemetry = tokio::spawn(crate::telemetry::watch_seats(state.clone()));
+    // #487 lane E: the admission watcher starts only enqueued payloads, and only with headroom.
+    let admission = tokio::spawn(crate::conductor_view::watch(state));
     let result = axum::serve(listener, app).await;
+    admission.abort();
     seat_telemetry.abort();
     result
 }
