@@ -147,7 +147,7 @@ fn replace_hook_file(path: &Path, contents: &[u8], existing: bool) -> io::Result
 
 fn agy_hook_command(hook: &super::GuardHook<'_>) -> Result<String, String> {
     if cfg!(windows) {
-        if hook.words().any(|word| word.contains(['"', '%', '!']) || word.chars().any(char::is_control)) {
+        if hook.words().any(|word| word.contains(['"', '%', '!', '^']) || word.chars().any(char::is_control)) {
             return Err("agy tool guard path cannot be quoted safely by cmd.exe".into());
         }
         // agy runs hook commands through cmd.exe. Whether that cmd strips one
@@ -155,7 +155,8 @@ fn agy_hook_command(hook: &super::GuardHook<'_>) -> Result<String, String> {
         // agy 1.5.20 keeps them, so an outer wrap broke every path with a
         // space). A command that starts with `call` reads the same either way:
         // cmd only strips quotes when the text begins with one. `%` and `!`
-        // are refused above, so call's second expansion pass changes nothing.
+        // are refused above, so call's second expansion pass changes nothing, and
+        // so is `^`, which call doubles even inside quotes.
         let words: Vec<_> = hook.words().map(|word| format!("\"{word}\"")).collect();
         Ok(format!("call {}", words.join(" ")))
     } else {
@@ -394,6 +395,9 @@ mod tests {
         };
         let command = super::agy_hook_command(&hook).unwrap();
         assert!(command.starts_with("call \""), "{command}");
+        // `call` doubles carets even inside quotes, so a path with one is refused.
+        let caret = super::super::GuardHook { executable: r"C:/caret^dir/hive-guard.exe", ..hook };
+        assert!(super::agy_hook_command(&caret).is_err());
         let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
             .join("System32").join("cmd.exe");
         // Both ways cmd.exe can receive a hook command line.
