@@ -2,7 +2,7 @@
 
 use super::call::Access;
 use super::git_command::GitCommand;
-use super::session_io::SeatContext;
+use super::session_io::{body_variable, json_object, LocalRequest, SeatContext};
 
 #[path = "command_admission.rs"]
 mod admission;
@@ -17,6 +17,11 @@ pub(super) struct Segment {
     program: String,
     opaque_wrapper: bool,
     live_expansion: bool,
+    /// A `$name` or `${...}` outside single quotes: the outer shell substitutes
+    /// it before any wrapped interpreter sees the text.
+    variable_expansion: bool,
+    local_http_helper: bool,
+    powershell_source: bool,
 }
 
 pub(super) struct PathOperand<'a> {
@@ -41,16 +46,65 @@ impl Segment {
             program,
             opaque_wrapper: false,
             live_expansion: false,
+            variable_expansion: false,
+            local_http_helper: false,
+            powershell_source: false,
         }
     }
 
     pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
+        Self::parse_for(command, false)
+    }
+
+    /// `powershell` is true only when the harness says the command runs in
+    /// PowerShell (Claude's PowerShell tool). PowerShell-only syntax, such as a
+    /// `$name = '{...}'` assignment, is never trusted under any other shell: a
+    /// POSIX shell expands `$name` and runs the result as a program.
+    pub fn parse_for(command: &str, powershell: bool) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
         let mut expanded = Vec::new();
-        for segment in Self::tokenize(command)? {
+        for mut segment in Self::tokenize(command)? {
+            segment.powershell_source = powershell;
             segment.expand(0, &mut expanded)?;
         }
+        Self::mark_powershell_http_helpers(&mut expanded);
         Ok(expanded)
+    }
+
+    fn mark_powershell_http_helpers(segments: &mut [Self]) {
+        for index in 0..segments.len() {
+            let (before, rest) = segments.split_at_mut(index);
+            let (current, after) = rest.split_first_mut().expect("index is in bounds");
+            if !current.is_powershell_http() || !current.powershell_source {
+                continue;
+            }
+            let Some(request) = current.local_http_request() else {
+                continue;
+            };
+            if let (Some(variable), Some(previous)) = (
+                request.body.filter(|value| body_variable(value)),
+                before.last_mut(),
+            ) {
+                if !previous.piped
+                    && previous.powershell_source
+                    && matches!(previous.words.as_slice(), [name, equals, value]
+                        if name.eq_ignore_ascii_case(variable) && equals == "=" && json_object(value))
+                {
+                    previous.local_http_helper = true;
+                }
+            }
+            if let Some(next) = after.first_mut() {
+                if next.piped
+                    && next.powershell_source
+                    && next.program() == "convertto-json"
+                    && next.args().map(str::to_ascii_lowercase).eq(["-compress".to_string()])
+                    && !next.has_program_path()
+                    && next.program_index() == Some(0)
+                {
+                    next.local_http_helper = true;
+                }
+            }
+        }
     }
 
     fn expand(mut self, depth: usize, expanded: &mut Vec<Self>) -> Result<(), &'static str> {
@@ -78,13 +132,23 @@ impl Segment {
                     first.live_expansion |= self.live_expansion;
                     first.opaque_wrapper |= self.unsafe_wrapper();
                 }
-                for child in children {
+                for mut child in children {
+                    // An outer `$name` taints everything the wrapper runs.
+                    child.variable_expansion |= self.variable_expansion;
+                    // Only a script the outer shell passed through unchanged is
+                    // PowerShell source. In double quotes, Bash (and PowerShell)
+                    // substitute `$name` first, so the guard would be checking
+                    // different text than the one pwsh runs.
+                    child.powershell_source = matches!(self.program(), "pwsh" | "powershell")
+                        && !self.variable_expansion;
                     child.expand(depth + 1, expanded)?;
                 }
             }
             Some(Wrapped::Words(words)) => {
                 let mut child = Self::new(words, self.piped);
                 child.live_expansion = self.live_expansion;
+                child.variable_expansion = self.variable_expansion;
+                child.powershell_source = self.powershell_source;
                 child.opaque_wrapper = self.unsafe_wrapper();
                 child.expand(depth + 1, expanded)?;
             }
@@ -143,8 +207,10 @@ impl Segment {
         let mut quote = None;
         let mut piped = false;
         let mut live_expansion = false;
+        let mut variable_expansion = false;
         while let Some(ch) = chars.next() {
             live_expansion |= sees_expansion(ch, chars.peek().copied(), quote);
+            variable_expansion |= sees_variable(ch, chars.peek().copied(), quote);
             if let Some((delimiter, keep)) = quote {
                 if append_quoted_character(&mut chars, &mut word, delimiter, keep, ch) {
                     quote = None;
@@ -175,7 +241,12 @@ impl Segment {
                     finish_word(&mut word, &mut words);
                     let had_command = !words.is_empty();
                     if had_command {
-                        segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
+                        segments.push(Self::from_tokens(
+                            &mut words,
+                            piped,
+                            &mut live_expansion,
+                            &mut variable_expansion,
+                        ));
                     }
                     let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if doubled {
@@ -196,7 +267,12 @@ impl Segment {
         }
         finish_word(&mut word, &mut words);
         if !words.is_empty() {
-            segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
+            segments.push(Self::from_tokens(
+                &mut words,
+                piped,
+                &mut live_expansion,
+                &mut variable_expansion,
+            ));
         }
         if quote.is_some() || segments.is_empty() || segments.len() > 96 {
             return Err("command_ambiguous");
@@ -204,9 +280,15 @@ impl Segment {
         Ok(segments)
     }
 
-    fn from_tokens(words: &mut Vec<String>, piped: bool, live_expansion: &mut bool) -> Self {
+    fn from_tokens(
+        words: &mut Vec<String>,
+        piped: bool,
+        live_expansion: &mut bool,
+        variable_expansion: &mut bool,
+    ) -> Self {
         let mut segment = Self::new(std::mem::take(words), piped);
         segment.live_expansion = std::mem::take(live_expansion);
+        segment.variable_expansion = std::mem::take(variable_expansion);
         segment
     }
 
@@ -226,7 +308,8 @@ impl Segment {
         self.opaque_wrapper
             || self.program_index().is_some_and(|index| {
                 let name = &self.words[index];
-                name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}'])
+                !self.local_http_helper
+                    && (name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}']))
             })
             || self.live_expansion
             || self.stops_processes()
@@ -341,18 +424,38 @@ impl Segment {
             })
     }
 
-    pub fn upload(&self, session: &str) -> bool {
+    fn is_powershell_http(&self) -> bool {
+        matches!(
+            self.program(),
+            "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
+        )
+    }
+
+    fn local_http_request(&self) -> Option<LocalRequest<'_>> {
+        if self.program_index() != Some(0) || self.has_program_path() || self.ambiguous() {
+            return None;
+        }
+        if self.program() == "curl" {
+            LocalRequest::curl(&self.args().collect::<Vec<_>>())
+        } else if self.is_powershell_http() && self.powershell_source {
+            // Under another shell these names can be any program or alias.
+            LocalRequest::powershell(&self.args().collect::<Vec<_>>())
+        } else {
+            None
+        }
+    }
+
+    pub fn upload(&self) -> bool {
         let program = self.program();
         match program {
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
-                let args: Vec<_> = self.args().collect();
-                let local = self.program_index() == Some(0)
-                    && matches!(
-                        self.words.first().map(String::as_str),
-                        Some("curl" | "curl.exe")
-                    )
-                    && super::session_io::local_json_post(&args, session);
-                !local && options::upload(program, &args)
+                let args = self.args().collect::<Vec<_>>();
+                // A request whose every URL is Hive Manager's own loopback API
+                // stays on this machine. If it fails the strict local-request
+                // shape it is denied as routine, never frozen as an upload.
+                self.local_http_request().is_none()
+                    && !super::session_io::only_local_hive_destinations(program, &args)
+                    && options::upload(program, &args)
             }
             _ => false,
         }
@@ -379,8 +482,17 @@ impl Segment {
         if let Some(git) = git {
             return git.kind(self.command_args());
         }
-        let local_http = self.program() == "curl" && identity.local_request(&args);
-        let kind = admission::classify(self.program(), &args, local_http);
+        if self.local_http_helper
+            || self.local_http_request().is_some_and(|request| {
+                // PowerShell passes a bare star to curl.exe. An unknown shell may
+                // expand it to multiple argv entries before curl ever sees it.
+                (!request.bare_noproxy || self.powershell_source)
+                    && identity.local_request(&request)
+            })
+        {
+            return Kind::Inspected;
+        }
+        let kind = admission::classify(self.program(), &args);
         if self.piped && kind == Kind::ProjectRunner {
             Kind::Opaque
         } else {
@@ -467,21 +579,20 @@ impl Segment {
     }
 }
 
+fn sees_variable(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {
+    !matches!(quote, Some(('\'', _)))
+        && ch == '$'
+        && next.is_some_and(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '{'))
+}
+
 fn sees_expansion(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {
     !matches!(quote, Some(('\'', _))) && (ch == '\u{0060}' || ch == '$' && next == Some('('))
 }
 
 fn requires_literal_curl_argument(words: &[String]) -> bool {
-    if !matches!(words.first().map(String::as_str), Some("curl" | "curl.exe")) {
-        return false;
-    }
-    let mut previous = words.iter().rev().map(String::as_str);
-    // Preserve the shell's literal spelling for the local curl exception.
-    match previous.next() {
-        Some("--noproxy") => true,
-        Some("POST" | "PUT" | "DELETE") => previous.next() == Some("-X"),
-        _ => false,
-    }
+    words.first().is_some_and(|word| {
+        word.eq_ignore_ascii_case("curl") || word.eq_ignore_ascii_case("curl.exe")
+    }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
 fn append_quoted_character(

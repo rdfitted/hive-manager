@@ -120,17 +120,9 @@
     {/each}
   </ol>
 
-  {#if effectivePreferences && effectivePreferences.notes.length > 0}
-    <ul class="preference-notes" aria-label="Model preference notes">
-      {#each effectivePreferences.notes as note}
-        <li>
-          {#if note.role}<span class="msg-role">{note.role}</span>{/if}
-          <span>{note.message}</span>
-        </li>
-      {/each}
-    </ul>
-  {/if}
-
+  <!-- Notes are informational (resolution details, effort annotations). They
+       stay in the API response for diagnostics but are not shown on the launch
+       screen: only warnings, which need the operator to act, are rendered. -->
   {#if effectivePreferences && effectivePreferences.warnings.length > 0}
     <ul class="preference-warnings lattice-forced-colors-boundary" aria-label="Model preference warnings">
       {#each effectivePreferences.warnings as warning}
@@ -278,7 +270,6 @@
     color: var(--accent);
   }
 
-  .preference-notes,
   .preference-warnings {
     display: flex;
     flex-direction: column;
@@ -287,10 +278,6 @@
     padding: 0;
     list-style: none;
     font-size: 10.5px;
-  }
-
-  .preference-notes {
-    color: var(--text-muted);
   }
 
   .preference-warnings {

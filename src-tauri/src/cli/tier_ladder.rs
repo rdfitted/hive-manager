@@ -246,6 +246,15 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
     ),
     preset!(
         "claude",
+        "opus-max",
+        "Opus (Max effort)",
+        "opus",
+        2,
+        "--settings",
+        "{\"effortLevel\":\"max\"}"
+    ),
+    preset!(
+        "claude",
         "opus-low",
         "Opus (Low effort)",
         "opus",
@@ -1710,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_covers_all_77_unique_presets_and_every_entry_expands() {
+    fn catalogue_covers_all_78_unique_presets_and_every_entry_expands() {
         let mut ids = std::collections::HashSet::new();
         let mut provider_counts = std::collections::BTreeMap::new();
 
@@ -1728,12 +1737,12 @@ mod tests {
             assert_eq!(expansion.resolved.flags, preset.flags.to_vec());
         }
 
-        assert_eq!(preset_catalogue().len(), 114);
+        assert_eq!(preset_catalogue().len(), 115);
         assert_eq!(
             provider_counts,
             std::collections::BTreeMap::from([
                 ("antigravity", 20),
-                ("claude", 21),
+                ("claude", 22),
                 ("codex", 68),
                 ("cursor", 5),
             ])

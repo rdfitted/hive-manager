@@ -1501,17 +1501,13 @@ mod tests {
         assert_eq!(snap.source.content_sha256.as_ref().map(String::len), Some(64));
         assert!(snap.snapshot_at.is_none());
 
-        // master_planner: opus/max is not in catalogue -> effort_unavailable, drops to orchestrator-neon
+        // master_planner: opus/max is in the catalogue (opus-max preset), so the
+        // first candidate resolves instead of dropping to the agy fallback.
         let mp = &snap.roles["master_planner"];
-        assert_eq!(mp.candidates[0].status, CandidateStatus::Skipped);
-        assert_eq!(mp.candidates[0].reason, Some(CandidateSkipReason::EffortUnavailable));
-        let mp_resolved = mp.resolved.as_ref().expect("master_planner fallback must resolve");
-        assert_eq!(mp_resolved.cli, "antigravity");
-        assert_eq!(mp_resolved.model, "gemini-pro-orchestrator-neon");
-        assert_eq!(
-            mp_resolved.orchestrator.as_ref().and_then(|o| o.executor.as_deref()),
-            Some("unconfirmed (Hydrogen assumed)")
-        );
+        let mp_resolved = mp.resolved.as_ref().expect("master_planner must resolve");
+        assert_eq!(mp_resolved.cli, "claude");
+        assert_eq!(mp_resolved.model, "opus");
+        assert_eq!(mp_resolved.preset_id.as_deref(), Some("opus-max"));
 
         // principal_design resolves to neon-high
         let pd = snap.roles["principal_design"].resolved.as_ref().unwrap();

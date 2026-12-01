@@ -5255,7 +5255,7 @@ Read {task_file}. Begin work only when Status is ACTIVE.{polling_instructions}
         decision_file: &str,
         cli: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let variant_list = variants
             .iter()
             .map(|v| format!("- {}: {}", v.name, v.worktree_path))
@@ -5660,16 +5660,24 @@ Last updated: {timestamp}
         }
     }
 
+    /// The curl prefix for every generated Hive API command. `-q` (curl's first
+    /// argument) skips the user's .curlrc and `--noproxy '*'` bypasses proxies,
+    /// so the request provably stays on loopback. The tool guard only admits
+    /// local Hive API calls in this shape.
+    pub(crate) fn api_curl_direct(cli: &str) -> String {
+        format!("{} -q --noproxy '*'", Self::api_curl(cli))
+    }
+
     /// Render API examples in generated tool documents before they are written.
     /// The caller supplies the document consumer, independently of spawn defaults.
     fn api_commands_for_cli(cli: &str, content: &str) -> String {
-        let curl = Self::api_curl(cli);
-        if curl == "curl" {
-            return content.to_string();
-        }
+        let curl = Self::api_curl_direct(cli);
         content.split_inclusive('\n').map(|line| {
-            if line.contains("localhost:18800") || line.contains("api_base_url") {
-                line.replace("curl ", &format!("{curl} "))
+            if (line.contains("localhost:18800") || line.contains("api_base_url"))
+                && line.contains("curl ")
+                && !line.contains("--noproxy")
+            {
+                line.replacen("curl ", &format!("{curl} "), 1)
             } else {
                 line.to_string()
             }
@@ -5840,7 +5848,7 @@ When reopening a target, first post `LANE_REOPENED | target=<target-id>` in the 
         session_root: &Path,
         cli: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let session_root_prompt = Self::prompt_path(session_root);
         let schema_step = format!(
             "For review round N, give the Reconciler the external finding IDs, paths, cited lines and reviewed push SHA. Instruct the Reconciler to send the Markdown and JSON content to your authenticated Queen conversation using `POST /api/sessions/{session_id}/conversations/{session_id}-queen/append`. As the Queen, use native file writes to save `{session_root_prompt}/notes/review-round-N.md` plus sibling `review-round-N.json` with `schema_version: hive.review-adjudications/v1`, PR number, round, and one `finding_id`, `thread_id_or_url`, `path`, `line`, `reviewed_sha`, and `disposition` (ACCEPT/PARTIAL/DECLINE) per finding. Keep rationale and severity out of JSON. Validate that every finding is represented before assigning Resolver work."
@@ -5879,7 +5887,7 @@ When reopening a target, first post `LANE_REOPENED | target=<target-id>` in the 
         has_judge_tool: bool,
         cli: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let milestone_ready_path =
             Self::prompt_path(&session_root.join("peer").join("milestone-ready.json"));
         let qa_verdict_path = Self::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
@@ -5976,7 +5984,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         qa_workers: &[QaWorkerConfig],
         worker_count: u8,
     ) -> (String, String, String, String) {
-        let api_curl = Self::api_curl(&default_config.cli);
+        let api_curl = Self::api_curl_direct(&default_config.cli);
         let mut configured_workers = if qa_workers.is_empty() {
             vec![
                 QaWorkerConfig {
@@ -6661,7 +6669,7 @@ Do not run the debate. Stop after writing the plan.
         task_description: &str,
         has_evaluator: bool,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let session_root = Self::session_prompt_root(project_path, session_id, cli);
         let session_root_prompt = Self::prompt_path(&session_root);
         let variant_count = variants.len();
@@ -6819,7 +6827,7 @@ Read tool docs in `{session_root_prompt}/tools/` for:
         completion_scope: &str,
         cli: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let milestone_ready_path =
             Self::prompt_path(&session_root.join("peer").join("milestone-ready.json"));
         let qa_verdict_path = Self::prompt_path(&session_root.join("peer").join("qa-verdict.json"));
@@ -7393,10 +7401,10 @@ Priority brackets express scheduling urgency; tier controls effort/model routing
         cli: &str,
         evaluator_cli: Option<&str>,
     ) -> String {
-        let worker_one_curl = Self::api_curl(workers.first().map(|worker| worker.cli.as_str()).unwrap_or(cli));
-        let worker_two_curl = Self::api_curl(workers.get(1).map(|worker| worker.cli.as_str()).unwrap_or(cli));
-        let api_curl = Self::api_curl(cli);
-        let evaluator_curl = Self::api_curl(evaluator_cli.filter(|cli| !cli.trim().is_empty()).unwrap_or(cli));
+        let worker_one_curl = Self::api_curl_direct(workers.first().map(|worker| worker.cli.as_str()).unwrap_or(cli));
+        let worker_two_curl = Self::api_curl_direct(workers.get(1).map(|worker| worker.cli.as_str()).unwrap_or(cli));
+        let api_curl = Self::api_curl_direct(cli);
+        let evaluator_curl = Self::api_curl_direct(evaluator_cli.filter(|cli| !cli.trim().is_empty()).unwrap_or(cli));
         let session_root = Self::session_prompt_root(project_path, session_id, cli);
         let session_root_prompt = Self::prompt_path(&session_root);
         // Build worker table and task list based on configured workers
@@ -7459,7 +7467,7 @@ Priority brackets express scheduling urgency; tier controls effort/model routing
             let mut qa_table = String::new();
             let mut qa_tasks = String::new();
             for (i, qw) in qa_list.iter().enumerate() {
-                let api_curl = Self::api_curl(&qw.cli);
+                let api_curl = Self::api_curl_direct(&qw.cli);
                 let idx = i + 1;
                 let label = qw
                     .label
@@ -8098,7 +8106,7 @@ This tests that:
         seat_guarded: bool,
     ) -> String {
         let path_for_cli = |path: &Path| Self::prompt_path_for_cli(path, &queen_config.cli);
-        let api_curl = Self::api_curl(&queen_config.cli);
+        let api_curl = Self::api_curl_direct(&queen_config.cli);
         let role = ContractRole::Queen;
         let policy = &execution_policy.queen_delegation;
         let card = CliRegistry::infer_capabilities(&queen_config.cli);
@@ -8952,7 +8960,7 @@ treated as stuck and requeued.
         queen_id: &str,
         session_id: &str,
     ) -> String {
-        let api_curl = Self::api_curl(cli);
+        let api_curl = Self::api_curl_direct(cli);
         let session_root = Self::session_prompt_root(project_path, session_id, cli);
         let session_root_prompt = Self::prompt_path(&session_root);
         // Worker task paths below are local to each worker worktree; observer paths are absolute.
@@ -9106,7 +9114,7 @@ Awaiting task assignment from the Queen."#,
         user_prompt: Option<&str>,
         has_evaluator: bool,
     ) -> String {
-        let api_curl = Self::api_curl(queen_cli);
+        let api_curl = Self::api_curl_direct(queen_cli);
         let planner_count = planners.len();
         let session_root = Self::session_prompt_root(project_path, session_id, queen_cli);
         let session_root_prompt = Self::prompt_path(&session_root);
@@ -26348,6 +26356,165 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
         }
     }
 
+    fn documented_session_api_commands(text: &str, session: &str) -> Vec<String> {
+        const PROGRAMS: &[&str] = &[
+            "curl ",
+            "curl.exe ",
+            "Invoke-RestMethod ",
+            "Invoke-WebRequest ",
+            "irm ",
+            "iwr ",
+        ];
+        let mut lines = text.lines().map(str::trim);
+        let mut commands = Vec::new();
+        while let Some(line) = lines.next() {
+            // Relative endpoint references and prohibited "curl ..." prose are
+            // documentation, without an executable HTTP command.
+            if line.starts_with('#') || !line.contains("://") || !line.contains("/api/sessions/") {
+                continue;
+            }
+            let heredoc = line.starts_with("cat <<'JSON' | ");
+            let starts_with_program =
+                |line: &str| PROGRAMS.iter().any(|name| line.starts_with(name));
+            let mut command = if heredoc || line.starts_with('$') || starts_with_program(line) {
+                line.to_owned()
+            } else if let Some(inline) = line
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .find(|part| starts_with_program(part) && part.contains("/api/sessions/"))
+            {
+                inline.to_owned()
+            } else if let Some(bullet) = line
+                .strip_prefix("- ")
+                .filter(|part| starts_with_program(part))
+            {
+                bullet.to_owned()
+            } else {
+                continue;
+            };
+            while command.ends_with('\\') {
+                command.push('\n');
+                command.push_str(lines.next().expect("continued API command"));
+            }
+            if heredoc {
+                loop {
+                    let line = lines.next().expect("API here-document terminator");
+                    command.push('\n');
+                    command.push_str(line);
+                    if line == "JSON" {
+                        break;
+                    }
+                }
+            } else if command.contains("-d '") && !command.ends_with('\'') {
+                // Some generated tools show a JSON object across several lines.
+                while !command.ends_with('\'') {
+                    command.push('\n');
+                    command.push_str(lines.next().expect("API JSON body terminator"));
+                }
+            }
+            commands.push(
+                command
+                    .replace("{{session_id}}", session)
+                    .replace("{worker_id}", &format!("{session}-worker-2"))
+                    .replace("<last_check_ts>", "2026-01-01T00:00:00Z")
+                    .replace("<exact-agent-id>", &format!("{session}-worker-2"))
+                    .replace("\"worker_count\": N", "\"worker_count\": 2"),
+            );
+        }
+        commands
+    }
+
+    #[test]
+    fn rendered_session_api_commands_are_admitted_without_freezing() {
+        use crate::guard::{frozen, provision, run_fixture, GuardDecision};
+
+        const SESSION: &str = "p-session";
+        for cli in ["claude", "codex", "cursor"] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().to_path_buf();
+            let state = project.join(".hive-manager").join(SESSION);
+            let workspace = project.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            // Include the conditional judge documentation when writing the session tools.
+            let scripts = project.join("tools/judgment");
+            std::fs::create_dir_all(&scripts).unwrap();
+            std::fs::write(scripts.join("judge.py"), "").unwrap();
+            SessionController::write_swarm_tool_files(&project, SESSION, 2, cli, cli).unwrap();
+
+            let check = |source: &str, role: &str, text: &str| {
+                let commands = documented_session_api_commands(text, SESSION);
+                for command in &commands {
+                    // The worker tool documents both launching a worker and
+                    // the Queen's recovery command for a stuck claim.
+                    let role = if source == "spawn-worker.md" && command.contains("/release") {
+                        "queen"
+                    } else {
+                        role
+                    };
+                    let seat = format!("{SESSION}-{role}");
+                    provision(&state, &seat, Some(&workspace)).unwrap();
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "hook_event_name": "PreToolUse",
+                        "cwd": workspace,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                    }))
+                    .unwrap();
+                    let decision = run_fixture("codex", &state, SESSION, &seat, &payload);
+                    assert_eq!(
+                        decision,
+                        GuardDecision::Allow,
+                        "{source}/{cli}/{role}: {command}"
+                    );
+                    assert!(
+                        !frozen::is_frozen(&state).unwrap(),
+                        "{source}/{cli}/{role}: {command}"
+                    );
+                }
+                commands.len()
+            };
+
+            let mut prompt_commands = 0;
+            for (name, text) in p_prompt_matrix(cli) {
+                let role = match name {
+                    "queen" | "swarm-queen" | "templated-queen" | "fusion-queen"
+                    | "post-workers-on" | "post-workers-off" | "milestone-handoff" => "queen",
+                    "worker" | "worker-tier" | "worker-artifact" => "worker-1",
+                    "planner" => "planner-1",
+                    "master-planner" | "swarm-master-planner" => "master-planner",
+                    _ => continue,
+                };
+                assert!(!text.contains("failed to render"), "{name}/{cli}");
+                let count = check(name, role, &text);
+                if ["queen", "worker", "planner"].contains(&name) {
+                    assert!(count > 0, "{name}/{cli} lost API command coverage");
+                }
+                prompt_commands += count;
+            }
+            assert!(prompt_commands >= 20, "{cli}: {prompt_commands}");
+
+            let mut tool_commands = 0;
+            for entry in std::fs::read_dir(state.join("tools")).unwrap() {
+                let path = entry.unwrap().path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".md") {
+                    continue;
+                }
+                let role = match name {
+                    "spawn-qa-worker.md" => "evaluator",
+                    "spawn-worker.md" | "list-workers.md" => "planner-1",
+                    "submit-learning.md" | "list-learnings.md" => "worker-1",
+                    _ => "queen",
+                };
+                tool_commands += check(name, role, &std::fs::read_to_string(&path).unwrap());
+            }
+            assert!(tool_commands >= 15, "{cli}: {tool_commands}");
+        }
+    }
+
     #[test]
     fn p_curl_selection_uses_the_executor_in_mixed_cli_sessions() {
         let project = Path::new("D:/Project Root");
@@ -26366,7 +26533,7 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
         }
         let qa = [QaWorkerConfig { specialization: "api".to_string(), cli: "codex".to_string(), model: None, label: None, flags: None }];
         let evaluator = SessionController::build_evaluator_prompt("p-session", &cursor, &qa, 0, "D:/Workspace", true, project);
-        assert!(evaluator.contains("curl.exe -X POST"));
+        assert!(evaluator.contains("curl.exe -q --noproxy '*' -X POST"));
         assert!(evaluator.contains("\"cli\":\"codex\""));
         let prince = SessionController::build_prince_prompt("p-session", &cursor, "D:/Workspace", WorkspaceStrategy::SharedCell, true, project);
         for line in prince.lines().filter(|line| line.contains("localhost:18800")) {
@@ -26377,8 +26544,11 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
     #[test]
     fn p_tool_api_commands_use_document_executor_and_preserve_native_bytes() {
         let legacy = "curl -X POST \"http://localhost:18800/api/sessions/s/workers\" \\\n  -H \"Content-Type: application/json\"\nOther curl examples stay unchanged.\n";
+        let direct = legacy.replacen("curl ", "curl -q --noproxy '*' ", 1);
         for cli in ["claude", "codex"] {
-            assert_eq!(SessionController::api_commands_for_cli(cli, legacy), legacy);
+            assert_eq!(SessionController::api_commands_for_cli(cli, legacy), direct);
+            // Already-direct commands are left alone.
+            assert_eq!(SessionController::api_commands_for_cli(cli, &direct), direct);
         }
         for (executor, spawn, expected, forbidden) in [
             ("cursor", "codex", "curl.exe ", "curl "),
