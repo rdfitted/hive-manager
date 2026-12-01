@@ -594,7 +594,7 @@ fn watch_pending_delivery(state: &Arc<AppState>, session_id: &str, agent_id: &st
 /// worker. Recheck history and the current composer before issuing another Enter.
 async fn write_submit_retry(
     state: &Arc<AppState>, agent_id: &str, instance: uuid::Uuid, keystroke: &'static [u8],
-    agy: Option<(&SharedConfirmation, &str, SystemTime, u64)>,
+    agy: Option<(&SharedConfirmation, &str, SystemTime, u64)>, operator_while_frozen: bool,
 ) -> Result<Option<Delivery>, String> {
     let manager = Arc::clone(&state.pty_manager);
     let target = agent_id.to_owned();
@@ -620,6 +620,7 @@ async fn write_submit_retry(
                 &target, (instance, revision),
                 || agy_staged_text(&manager, &target, instance, &nonce),
                 || Instant::now() < deadline && writer_permit.swap(false, Ordering::AcqRel),
+                operator_while_frozen,
             )?;
             Ok((!wrote).then_some(delivery))
         });
@@ -630,7 +631,13 @@ async fn write_submit_retry(
         }
     } else {
         tokio::task::spawn_blocking(move || {
-            manager.read().write_instance(&target, instance, keystroke).map(|()| None)
+            let manager = manager.read();
+            if operator_while_frozen {
+                manager.write_instance_as_operator(&target, instance, keystroke)
+            } else {
+                manager.write_instance(&target, instance, keystroke)
+            }
+            .map(|()| None)
         }).await
     };
     match written {
@@ -708,6 +715,7 @@ async fn observe_injection_with_retry(
             let result = write_submit_retry(
                 state, agent_id, receipt.instance_id, retry_keystroke,
                 agy_revision.map(|revision| (&reader, nonce, since, revision)),
+                receipt.operator_while_frozen,
             ).await;
             match result {
                 Ok(Some(rechecked)) => verdict = rechecked,

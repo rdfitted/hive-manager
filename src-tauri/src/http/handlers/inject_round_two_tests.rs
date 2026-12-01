@@ -180,6 +180,20 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     ).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!state.pty_manager.read().write_records_for_test(&worker).unwrap().is_empty());
+    assert_eq!(body["status"], "success", "{body}");
+    {
+        // The submit-retry paths follow the same rule while frozen: an ordinary
+        // keystroke is refused, the operator's goes through.
+        let manager = state.pty_manager.read();
+        let instance = manager.instance_id(&worker).unwrap();
+        assert!(matches!(manager.write_instance(&worker, instance, &[13u8]), Err(crate::pty::PtyError::HiveFrozen)));
+        assert!(manager.write_instance_as_operator(&worker, instance, &[13u8]).is_ok());
+        assert!(matches!(
+            manager.retry_staged_submit(&worker, (instance, 0), || false, || false, false),
+            Err(crate::pty::PtyError::HiveFrozen)
+        ));
+        assert!(manager.retry_staged_submit(&worker, (instance, 0), || false, || false, true).is_ok());
+    }
     let log = state.storage.read_coordination_log(SESSION, None).unwrap();
     assert!(log.iter().any(|entry| format!("{entry:?}").contains("[OPERATOR, hive frozen] hold")), "{log:?}");
 

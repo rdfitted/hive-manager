@@ -36,6 +36,9 @@ impl<'a> CoordinationMessageEvent<'a> {
 pub struct InjectionReceipt {
     /// Runtime generation admitted for this write, never a later same-ID seat.
     pub instance_id: uuid::Uuid,
+    /// A proven operator write admitted into a frozen hive (#499). A submit
+    /// retry for this receipt takes the same operator path.
+    pub operator_while_frozen: bool,
     /// Protocol sends write no terminal bytes. Only correlated turn start confirms.
     pub protocol_delivery: Option<crate::delivery::Delivery>,
     pub protocol_submission_requested: bool,
@@ -313,6 +316,7 @@ impl InjectionManager {
             let submitted_at=Utc::now();
             return Ok(InjectionReceipt {
                 instance_id,
+                operator_while_frozen,
                 protocol_delivery:Some(delivery), protocol_submission_requested:submit, nonce:None,confirmation_since:None,confirmation_expires:None,
                 write_started_at,submitted_at,observation_started_at:submitted_at,payload_bytes_written:text.len(),
                 submit_keystroke_issued:false,submit_bytes_written:0,pty_output_before:None,pty_output_after_write:None,
@@ -368,6 +372,7 @@ impl InjectionManager {
 
         Ok(InjectionReceipt {
             instance_id,
+            operator_while_frozen,
             protocol_delivery: None,
             protocol_submission_requested: false,
             confirmation_expires: None,

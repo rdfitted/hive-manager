@@ -1363,8 +1363,10 @@ impl PtyManager {
     /// before writing to the PTY.
     pub(crate) fn retry_staged_submit(
         &self, id: &str, fence: (uuid::Uuid, u64), staged: impl FnOnce() -> bool, claim: impl FnOnce() -> bool,
+        operator_while_frozen: bool,
     ) -> Result<bool, PtyError> {
-        let state_dir = self.input_state_dir(id)?;
+        // #499: a retry of a proven operator write into a frozen hive skips only the freeze check.
+        let state_dir = if operator_while_frozen { None } else { self.input_state_dir(id)? };
         Self::check_input_state(state_dir.as_deref())?;
         let Some(session) = self.sessions.read().get(id).cloned() else { return Ok(false) };
         let mut freeze_error = None;

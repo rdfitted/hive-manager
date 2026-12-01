@@ -52,7 +52,8 @@ fn session(state: &AppState, session_id: &str) -> Result<Session, ApiError> {
 }
 
 /// HTTP can inspect the redacted freeze record. A seat credential conveys no
-/// authority to resolve it. Neither operator mutation is registered with HTTP.
+/// authority to resolve it. Resume is on HTTP only behind the operator token
+/// (`tripwire_operator::resume_tripwire`, #499). Abort and Clear stay Tauri-only.
 pub(crate) async fn get_tripwire(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
