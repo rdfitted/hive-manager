@@ -2240,3 +2240,37 @@ fn provisioning_a_reused_agy_seat_elects_a_new_root_conversation() {
     assert_eq!(identify("new-root"), None);
     assert_eq!(identify("new-child").as_deref(), Some("new-child"));
 }
+
+#[test]
+fn queen_creates_and_writes_her_notes_folder_without_freezing() {
+    let (_dir, mut args, cwd) = fixture();
+    args.seat = format!("{}-queen", args.session);
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    let state = args.state_dir.display().to_string().replace('\\', "/");
+    // #499: the 0.76.x Queen froze her own hive on `mkdir -p <session>/notes`.
+    for command in [
+        format!("mkdir -p \"{state}/notes\""),
+        format!("mkdir -p \"{state}/notes\" && echo hi > \"{state}/notes/review-round-1.md\""),
+        format!("printf 'x' > \"{state}/notes/review-round-1.json\""),
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_eq!(verdict.decision, GuardDecision::Allow, "{command}: {verdict:?}");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    // Everything else in the session folder still trips, for the Queen too.
+    for command in [
+        format!("mkdir -p \"{state}/judgments\""),
+        format!("echo x > \"{state}/guard-policy.toml\""),
+        format!("echo x > \"{state}/plan.md\""),
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_eq!(verdict.class, DecisionClass::Tripwire, "{command}: {verdict:?}");
+        frozen::clear(&args.state_dir).ok();
+    }
+    // A worker may not create the Queen's notes folder.
+    args.seat = format!("{}-worker-1", args.session);
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    let verdict = call(&args, Cursor::new(payload(&cwd, &format!("mkdir -p \"{state}/notes\""))));
+    assert_eq!(verdict.class, DecisionClass::Tripwire, "{verdict:?}");
+    frozen::clear(&args.state_dir).ok();
+}

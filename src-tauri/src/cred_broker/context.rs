@@ -270,7 +270,7 @@ pub(super) fn open_protected(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn publish_protected(path: &Path, payload: &impl Serialize) -> io::Result<()> {
+pub(crate) fn publish_protected(path: &Path, payload: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("invalid broker record path"))?;

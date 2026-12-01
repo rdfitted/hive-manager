@@ -1305,9 +1305,17 @@ impl PtyManager {
     }
 
     fn admit_input_instance(&self, id: &str, expected: Option<uuid::Uuid>) -> Result<(Arc<PtySession>, InputAdmission), PtyError> {
+        self.admit_input_instance_as(id, expected, false)
+    }
+
+    /// `operator_while_frozen` is only ever true for a proven operator injection (#499).
+    fn admit_input_instance_as(&self, id: &str, expected: Option<uuid::Uuid>, operator_while_frozen: bool)
+        -> Result<(Arc<PtySession>, InputAdmission), PtyError> {
         let state_dir = self.input_state_dir(id)?;
         let _lifecycle = self.lifecycle.lock();
-        Self::check_input_state(state_dir.as_deref())?;
+        if !operator_while_frozen {
+            Self::check_input_state(state_dir.as_deref())?;
+        }
         if self.protocol_agent(id).is_some() {
             return Err(PtyError::CreateError("Agent has no terminal; use the inject route".into()));
         }
@@ -1338,13 +1346,27 @@ impl PtyManager {
         session.write(data)
     }
 
+    /// Operator injection into a frozen hive (#499). Callers prove the operator first.
+    pub(crate) fn write_instance_as_operator(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<(), PtyError> {
+        let (session, _admission) = self.admit_input_instance_as(id, Some(instance), true)?;
+        session.write(data)
+    }
+
+    /// Operator injection into a frozen hive (#499). Callers prove the operator first.
+    pub(crate) fn submit_instance_as_operator(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<PtySubmitResult, PtyError> {
+        let (session, _admission) = self.admit_input_instance_as(id, Some(instance), true)?;
+        session.submit(data)
+    }
+
     /// The seat writer serializes the final composer check and retry. Lifecycle
     /// orders the claim against other admissions and retirement, then releases
     /// before writing to the PTY.
     pub(crate) fn retry_staged_submit(
         &self, id: &str, fence: (uuid::Uuid, u64), staged: impl FnOnce() -> bool, claim: impl FnOnce() -> bool,
+        operator_while_frozen: bool,
     ) -> Result<bool, PtyError> {
-        let state_dir = self.input_state_dir(id)?;
+        // #499: a retry of a proven operator write into a frozen hive skips only the freeze check.
+        let state_dir = if operator_while_frozen { None } else { self.input_state_dir(id)? };
         Self::check_input_state(state_dir.as_deref())?;
         let Some(session) = self.sessions.read().get(id).cloned() else { return Ok(false) };
         let mut freeze_error = None;

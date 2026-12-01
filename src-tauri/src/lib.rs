@@ -26,6 +26,7 @@ mod instance;
 #[cfg(test)]
 mod instance_fixture_tests;
 mod judgment;
+mod operator_auth;
 pub mod orchestrator;
 mod preview;
 mod process;
