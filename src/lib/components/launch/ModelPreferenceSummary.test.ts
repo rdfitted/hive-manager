@@ -63,8 +63,9 @@ describe('ModelPreferenceSummary', () => {
     expect(slots[3].textContent).toContain('gpt-6.2-sol');
     expect(slots[3].textContent).toContain('high');
 
-    expect(view.getByRole('list', { name: 'Model preference notes' }).textContent)
-      .toContain("using the first valid entry of 'principal_design'");
+    // Informational notes are not shown on the launch screen.
+    expect(view.queryByRole('list', { name: 'Model preference notes' })).toBeNull();
+    expect(view.container.textContent).not.toContain("using the first valid entry of 'principal_design'");
     expect(view.queryByRole('list', { name: 'Model preference warnings' })).toBeNull();
     expect(view.queryByRole('alert')).toBeNull();
   });

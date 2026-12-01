@@ -223,20 +223,35 @@ pub(super) struct LocalRequest<'a> {
 
 impl<'a> LocalRequest<'a> {
     pub fn curl(args: &[&'a str]) -> Option<Self> {
+        // A request that carries the agent token must provably stay on
+        // loopback: `-q` as curl's first argument skips the user's .curlrc, and
+        // `--noproxy '*'` keeps proxy settings from routing it elsewhere.
+        let config_suppressed = args.first() == Some(&"-q");
+        let mut sensitive = false;
         let mut args = args.iter().copied();
         let (mut method, mut url, mut body) = (None, None, None);
         let mut bare_noproxy = false;
+        let mut no_proxy = false;
         while let Some(arg) = args.next() {
             match arg {
                 "-s" | "-S" | "-f" | "-q" | "-sS" | "-fsS" | "--silent" | "--show-error"
                 | "--fail" => {}
-                "--noproxy" => match args.next()? {
-                    "*" => bare_noproxy = true,
-                    "'*'" | "\"*\"" => {}
-                    _ => return None,
-                },
+                "--noproxy" => {
+                    match args.next()? {
+                        "*" => bare_noproxy = true,
+                        "'*'" | "\"*\"" => {}
+                        _ => return None,
+                    }
+                    no_proxy = true;
+                }
                 "-X" | "--request" if method.is_none() => method = Some(args.next()?),
-                "-H" | "--header" if allowed_header(args.next()?) => {}
+                "-H" | "--header" => {
+                    let header = args.next()?;
+                    if !allowed_header(header) {
+                        return None;
+                    }
+                    sensitive |= header.starts_with("X-Hive-Agent-Token:");
+                }
                 "-d" | "--data" | "--data-raw" | "--data-binary" if body.is_none() => {
                     let value = args.next()?;
                     if !(json_object(value) || value == "@-" && arg != "--data-raw") {
@@ -248,6 +263,9 @@ impl<'a> LocalRequest<'a> {
                 _ => return None,
             }
         }
+        if sensitive && !(config_suppressed && no_proxy) {
+            return None;
+        }
         let mut request = Self::new(url?, method, body)?;
         request.bare_noproxy = bare_noproxy;
         Some(request)
@@ -257,9 +275,18 @@ impl<'a> LocalRequest<'a> {
         let mut args = args.iter().copied();
         let (mut method, mut url, mut body) = (None, None, None);
         let (mut content_type, mut headers) = (false, false);
+        let (mut no_proxy, mut no_redirect) = (false, false);
         while let Some(arg) = args.next() {
+            // -NoProxy is a switch: bypass every proxy so the request stays on
+            // loopback. -MaximumRedirection 0 keeps a redirect from sending the
+            // token and body anywhere else.
+            if arg.eq_ignore_ascii_case("-noproxy") && !no_proxy {
+                no_proxy = true;
+                continue;
+            }
             let value = args.next()?;
             match arg.to_ascii_lowercase().as_str() {
+                "-maximumredirection" if !no_redirect && value == "0" => no_redirect = true,
                 "-uri" if url.is_none() => url = Some(value),
                 "-method" if method.is_none() => {
                     method = Some(match value.to_ascii_uppercase().as_str() {
@@ -279,6 +306,9 @@ impl<'a> LocalRequest<'a> {
                 }
                 _ => return None,
             }
+        }
+        if headers && !(no_proxy && no_redirect) {
+            return None;
         }
         // PowerShell defaults to GET even when -Body is supplied.
         Self::new(url?, Some(method.unwrap_or("GET")), body)
@@ -328,6 +358,29 @@ fn token_hashtable<'a>(first: &'a str, args: &mut impl Iterator<Item = &'a str>)
         .is_some_and(|(key, value)| {
             key.trim().eq_ignore_ascii_case("X-Hive-Agent-Token")
                 && value.trim().eq_ignore_ascii_case("$env:HIVE_AGENT_TOKEN")
+        })
+}
+
+/// True when the arguments name at least one URL and every one of them is the
+/// loopback Hive Manager API (`localhost`, `127.0.0.1` or `[::1]` on 18800),
+/// with no userinfo. curl accepts several URLs in one call, so a single
+/// external URL anywhere makes this false.
+pub(super) fn only_local_hive_urls(args: &[&str]) -> bool {
+    let urls: Vec<&str> = args
+        .iter()
+        .map(|arg| arg.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|arg| arg.contains("://"))
+        .collect();
+    !urls.is_empty()
+        && urls.iter().all(|url| {
+            url.strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .is_some_and(|authority| {
+                    matches!(
+                        authority,
+                        "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800"
+                    )
+                })
         })
 }
 

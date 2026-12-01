@@ -119,7 +119,7 @@ impl Policy {
         identity: &SeatContext<'_>,
     ) -> Result<Evaluated<'_>, &'static str> {
         let segments = match &call.input {
-            Input::Command(command) => Segment::parse(command)?,
+            Input::Command(command) => Segment::parse_for(command, call.tool == "PowerShell")?,
             _ => Vec::new(),
         };
         let mut observed = command_targets(&segments, call, seat, identity);

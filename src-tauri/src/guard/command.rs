@@ -49,9 +49,18 @@ impl Segment {
     }
 
     pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
+        Self::parse_for(command, false)
+    }
+
+    /// `powershell` is true only when the harness says the command runs in
+    /// PowerShell (Claude's PowerShell tool). PowerShell-only syntax, such as a
+    /// `$name = '{...}'` assignment, is never trusted under any other shell: a
+    /// POSIX shell expands `$name` and runs the result as a program.
+    pub fn parse_for(command: &str, powershell: bool) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
         let mut expanded = Vec::new();
-        for segment in Self::tokenize(command)? {
+        for mut segment in Self::tokenize(command)? {
+            segment.powershell_source = powershell;
             segment.expand(0, &mut expanded)?;
         }
         Self::mark_powershell_http_helpers(&mut expanded);
@@ -62,7 +71,7 @@ impl Segment {
         for index in 0..segments.len() {
             let (before, rest) = segments.split_at_mut(index);
             let (current, after) = rest.split_first_mut().expect("index is in bounds");
-            if !current.is_powershell_http() {
+            if !current.is_powershell_http() || !current.powershell_source {
                 continue;
             }
             let Some(request) = current.local_http_request() else {
@@ -73,6 +82,7 @@ impl Segment {
                 before.last_mut(),
             ) {
                 if !previous.piped
+                    && previous.powershell_source
                     && matches!(previous.words.as_slice(), [name, equals, value]
                         if name.eq_ignore_ascii_case(variable) && equals == "=" && json_object(value))
                 {
@@ -81,6 +91,7 @@ impl Segment {
             }
             if let Some(next) = after.first_mut() {
                 if next.piped
+                    && next.powershell_source
                     && next.program() == "convertto-json"
                     && next.args().eq(["-Compress"])
                     && !next.has_program_path()
@@ -125,6 +136,7 @@ impl Segment {
             Some(Wrapped::Words(words)) => {
                 let mut child = Self::new(words, self.piped);
                 child.live_expansion = self.live_expansion;
+                child.powershell_source = self.powershell_source;
                 child.opaque_wrapper = self.unsafe_wrapper();
                 child.expand(depth + 1, expanded)?;
             }
@@ -406,8 +418,13 @@ impl Segment {
         let program = self.program();
         match program {
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
+                let args = self.args().collect::<Vec<_>>();
+                // A request whose every URL is Hive Manager's own loopback API
+                // stays on this machine. If it fails the strict local-request
+                // shape it is denied as routine, never frozen as an upload.
                 self.local_http_request().is_none()
-                    && options::upload(program, &self.args().collect::<Vec<_>>())
+                    && !super::session_io::only_local_hive_urls(&args)
+                    && options::upload(program, &args)
             }
             _ => false,
         }
