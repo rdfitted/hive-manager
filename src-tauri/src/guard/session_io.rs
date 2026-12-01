@@ -129,6 +129,8 @@ impl SeatContext<'_> {
             // path-only rule can't tell `mkdir` from `rm -rf` of a folder holding
             // the app's verdicts. `provision` creates the folders instead.
             [folder, sub, file] if folder == "evidence" && sub == "maintain-check" => {
+                // Windows file names are case-insensitive: X-APP.JSON is X-app.json.
+                let file = file.to_ascii_lowercase();
                 file.ends_with(".json") && !file.ends_with("-app.json")
             }
             [folder, file] if folder == "state" && file == "maintain-check.jsonl" => true,

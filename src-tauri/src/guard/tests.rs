@@ -2311,6 +2311,7 @@ fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
         // The app's own verdict, and anything else under state/ or evidence/, still trips.
         for command in [
             format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-app.json\"", args.session),
+            format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-APP.JSON\"", args.session),
             format!("echo x > \"{state}/state/other.json\""),
             format!("echo x > \"{state}/evidence/other.json\""),
             // Whole-folder mutations would take the app's verdicts with them.
