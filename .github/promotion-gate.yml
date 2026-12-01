@@ -42,4 +42,8 @@ high_risk_paths:                     # a diff touching these hits a hard stop
   - "src-tauri/permissions/**"
   - "src-tauri/build.rs"
   - "src/lib/components/UpdateChecker.svelte"  # the in-app update check and install
-human_runtime_check: true            # desktop app: release is a dry run until a person has run the build
+# Hive Manager is a personal tool: releases ship without a person running the build first, and a broken
+# release is fixed forward with a hotfix. Caveat: a release that breaks app startup or the updater can't
+# fix itself forward; those installs need a manual reinstall of the fixed version (Ryan, 2026-11-30: "you can skip these... if it doesn't work,
+# we just run a hotfix... this is a personal tool, not something my reputation is on").
+human_runtime_check: false
