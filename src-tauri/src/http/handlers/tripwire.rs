@@ -88,9 +88,12 @@ pub(crate) async fn resolve_tripwire(
     let state = Arc::clone(&app_state);
     tokio::task::spawn_blocking(move || match decision {
         // #499: a Resume also wakes the Queen.
+        // A failed wake-up is logged; the operator is at the app and can message
+        // the Queen. Resume itself succeeded, so it is not reported as an error.
         TripwireDecision::Resume => super::tripwire_operator::resume_and_wake(
             &state, &session_id, incident_id.as_deref(), "Resume button",
-        ),
+        )
+        .map(|_woken| ()),
         decision => resolve(&state, &session_id, incident_id.as_deref(), decision),
     })
     .await

@@ -34,22 +34,31 @@ pub(crate) async fn resume_tripwire(
         ));
     }
     tokio::task::spawn_blocking(move || {
-        resume_and_wake(&state, &session_id, Some(&request.incident_id), "operator API")
+        let woken = resume_and_wake(&state, &session_id, Some(&request.incident_id), "operator API")
             .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
-        Ok(Json(json!({"resumed": true, "session_id": session_id})))
+        // The resume and the wake-up are separate outcomes: the incident is
+        // already cleared, so a failed wake-up is retried as a plain operator
+        // message to the Queen, never as a second resume.
+        Ok(Json(json!({
+            "resumed": true,
+            "session_id": session_id,
+            "queen_woken": woken.is_ok(),
+            "wake_error": woken.err(),
+        })))
     })
     .await
     .map_err(|_| ApiError::internal("Tripwire resume failed"))?
 }
 
 /// Resume the freeze, then tell the Queen. Without the note she sits idle,
-/// because nothing else marks the end of a freeze.
+/// because nothing else marks the end of a freeze. The outer `Err` means the
+/// freeze was not resumed. The inner result is the wake-up delivery alone.
 pub(crate) fn resume_and_wake(
     state: &AppState,
     session_id: &str,
     incident_id: Option<&str>,
     by: &str,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     let incident = state
         .session_controller
         .read()
@@ -59,11 +68,10 @@ pub(crate) fn resume_and_wake(
         .and_then(|incident| serde_json::to_value(incident).ok())
         .unwrap_or(Value::Null);
     resolve(state, session_id, incident_id, TripwireDecision::Resume)?;
-    wake_queen(state, session_id, &incident, by);
-    Ok(())
+    Ok(wake_queen(state, session_id, &incident, by))
 }
 
-fn wake_queen(state: &AppState, session_id: &str, incident: &Value, by: &str) {
+fn wake_queen(state: &AppState, session_id: &str, incident: &Value, by: &str) -> Result<(), String> {
     let field = |name: &str| incident.get(name).and_then(Value::as_str).unwrap_or("unknown");
     let message = format!(
         "[HIVE MANAGER] The hive was frozen at {}: seat {}, rule {}, call {} ({}). \
@@ -82,7 +90,13 @@ repeat the action that tripped the guard.",
         .read()
         .operator_inject(session_id, &queen, &message, true)
     {
-        Ok(_) => tracing::info!(session_id, by, "Queen woken after tripwire resume"),
-        Err(error) => tracing::warn!(session_id, %error, "Could not wake the Queen after tripwire resume"),
+        Ok(_) => {
+            tracing::info!(session_id, by, "Queen woken after tripwire resume");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(session_id, %error, "Could not wake the Queen after tripwire resume");
+            Err(format!("The hive resumed, but the Queen was not woken ({error}). Message her directly."))
+        }
     }
 }

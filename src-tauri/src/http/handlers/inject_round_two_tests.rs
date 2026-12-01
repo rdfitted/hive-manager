@@ -210,6 +210,7 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     let (status, body) = post_with_operator(app.clone(), &resume, json!({"incident_id":incident}), token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!crate::guard::frozen::is_frozen(&dir).unwrap());
+    assert_eq!(body["queen_woken"], true, "{body}");
     let writes = state.pty_manager.read().write_records_for_test(&queen).unwrap();
     assert!(writes.len() > queen_writes_before);
     let woken = writes.iter().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).collect::<String>();
@@ -217,6 +218,16 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     assert!(woken.contains("rule protected_guard_state"), "{woken}");
 
     // A second resume of the same incident changes nothing.
-    let (status, _) = post_with_operator(app, &resume, json!({"incident_id":incident}), token).await;
+    let (status, _) = post_with_operator(app.clone(), &resume, json!({"incident_id":incident}), token).await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    // With no Queen to wake, the resume still succeeds and says the wake-up failed.
+    crate::guard::frozen::freeze(&dir, &record).unwrap();
+    state.pty_manager.read().kill(&queen).ok();
+    let incident = crate::session::tripwire::load(&dir).unwrap().incident.unwrap().id;
+    let (status, body) = post_with_operator(app, &resume, json!({"incident_id":incident}), token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!crate::guard::frozen::is_frozen(&dir).unwrap());
+    assert_eq!(body["queen_woken"], false, "{body}");
+    assert!(body["wake_error"].as_str().unwrap().contains("Message her directly"), "{body}");
 }
