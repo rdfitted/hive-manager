@@ -2,7 +2,7 @@
 
 use super::call::Access;
 use super::git_command::GitCommand;
-use super::session_io::SeatContext;
+use super::session_io::{body_variable, json_object, LocalRequest, SeatContext};
 
 #[path = "command_admission.rs"]
 mod admission;
@@ -17,6 +17,8 @@ pub(super) struct Segment {
     program: String,
     opaque_wrapper: bool,
     live_expansion: bool,
+    local_http_helper: bool,
+    powershell_source: bool,
 }
 
 pub(super) struct PathOperand<'a> {
@@ -41,6 +43,8 @@ impl Segment {
             program,
             opaque_wrapper: false,
             live_expansion: false,
+            local_http_helper: false,
+            powershell_source: false,
         }
     }
 
@@ -50,7 +54,42 @@ impl Segment {
         for segment in Self::tokenize(command)? {
             segment.expand(0, &mut expanded)?;
         }
+        Self::mark_powershell_http_helpers(&mut expanded);
         Ok(expanded)
+    }
+
+    fn mark_powershell_http_helpers(segments: &mut [Self]) {
+        for index in 0..segments.len() {
+            let (before, rest) = segments.split_at_mut(index);
+            let (current, after) = rest.split_first_mut().expect("index is in bounds");
+            if !current.is_powershell_http() {
+                continue;
+            }
+            let Some(request) = current.local_http_request() else {
+                continue;
+            };
+            if let (Some(variable), Some(previous)) = (
+                request.body.filter(|value| body_variable(value)),
+                before.last_mut(),
+            ) {
+                if !previous.piped
+                    && matches!(previous.words.as_slice(), [name, equals, value]
+                        if name.eq_ignore_ascii_case(variable) && equals == "=" && json_object(value))
+                {
+                    previous.local_http_helper = true;
+                }
+            }
+            if let Some(next) = after.first_mut() {
+                if next.piped
+                    && next.program() == "convertto-json"
+                    && next.args().eq(["-Compress"])
+                    && !next.has_program_path()
+                    && next.program_index() == Some(0)
+                {
+                    next.local_http_helper = true;
+                }
+            }
+        }
     }
 
     fn expand(mut self, depth: usize, expanded: &mut Vec<Self>) -> Result<(), &'static str> {
@@ -78,7 +117,8 @@ impl Segment {
                     first.live_expansion |= self.live_expansion;
                     first.opaque_wrapper |= self.unsafe_wrapper();
                 }
-                for child in children {
+                for mut child in children {
+                    child.powershell_source = matches!(self.program(), "pwsh" | "powershell");
                     child.expand(depth + 1, expanded)?;
                 }
             }
@@ -226,7 +266,8 @@ impl Segment {
         self.opaque_wrapper
             || self.program_index().is_some_and(|index| {
                 let name = &self.words[index];
-                name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}'])
+                !self.local_http_helper
+                    && (name.starts_with(['@', '(']) || name.contains(['$', '%', '!', '\u{0060}']))
             })
             || self.live_expansion
             || self.stops_processes()
@@ -341,18 +382,32 @@ impl Segment {
             })
     }
 
-    pub fn upload(&self, session: &str) -> bool {
+    fn is_powershell_http(&self) -> bool {
+        matches!(
+            self.program(),
+            "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
+        )
+    }
+
+    fn local_http_request(&self) -> Option<LocalRequest<'_>> {
+        if self.program_index() != Some(0) || self.has_program_path() || self.ambiguous() {
+            return None;
+        }
+        if self.program() == "curl" {
+            LocalRequest::curl(&self.args().collect::<Vec<_>>())
+        } else if self.is_powershell_http() {
+            LocalRequest::powershell(&self.args().collect::<Vec<_>>())
+        } else {
+            None
+        }
+    }
+
+    pub fn upload(&self) -> bool {
         let program = self.program();
         match program {
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
-                let args: Vec<_> = self.args().collect();
-                let local = self.program_index() == Some(0)
-                    && matches!(
-                        self.words.first().map(String::as_str),
-                        Some("curl" | "curl.exe")
-                    )
-                    && super::session_io::local_json_post(&args, session);
-                !local && options::upload(program, &args)
+                self.local_http_request().is_none()
+                    && options::upload(program, &self.args().collect::<Vec<_>>())
             }
             _ => false,
         }
@@ -379,8 +434,17 @@ impl Segment {
         if let Some(git) = git {
             return git.kind(self.command_args());
         }
-        let local_http = self.program() == "curl" && identity.local_request(&args);
-        let kind = admission::classify(self.program(), &args, local_http);
+        if self.local_http_helper
+            || self.local_http_request().is_some_and(|request| {
+                // PowerShell passes a bare star to curl.exe. An unknown shell may
+                // expand it to multiple argv entries before curl ever sees it.
+                (!request.bare_noproxy || self.powershell_source)
+                    && identity.local_request(&request)
+            })
+        {
+            return Kind::Inspected;
+        }
+        let kind = admission::classify(self.program(), &args);
         if self.piped && kind == Kind::ProjectRunner {
             Kind::Opaque
         } else {
@@ -472,16 +536,9 @@ fn sees_expansion(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> 
 }
 
 fn requires_literal_curl_argument(words: &[String]) -> bool {
-    if !matches!(words.first().map(String::as_str), Some("curl" | "curl.exe")) {
-        return false;
-    }
-    let mut previous = words.iter().rev().map(String::as_str);
-    // Preserve the shell's literal spelling for the local curl exception.
-    match previous.next() {
-        Some("--noproxy") => true,
-        Some("POST" | "PUT" | "DELETE") => previous.next() == Some("-X"),
-        _ => false,
-    }
+    words.first().is_some_and(|word| {
+        word.eq_ignore_ascii_case("curl") || word.eq_ignore_ascii_case("curl.exe")
+    }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
 fn append_quoted_character(

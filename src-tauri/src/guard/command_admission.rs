@@ -20,7 +20,7 @@ pub(super) fn broker_run(args: &[&str]) -> bool {
         && std::path::Path::new(executable).is_absolute()
 }
 
-pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
+pub(super) fn classify(program: &str, args: &[&str]) -> Kind {
     if let Some(runner) = project_runner(program, args) {
         return if runner {
             Kind::ProjectRunner
@@ -30,7 +30,7 @@ pub(super) fn classify(program: &str, args: &[&str], local_http: bool) -> Kind {
     }
     let inspected = match program {
         "gh" => github(args),
-        "curl" => local_http || ordinary_fetch(args),
+        "curl" => ordinary_fetch(args),
         "sed" => sed(args),
         "get-childitem" | "ls" | "dir" => !args.iter().any(|arg| {
             let flag = arg.to_ascii_lowercase();
@@ -148,6 +148,7 @@ fn ordinary_fetch(args: &[&str]) -> bool {
         return false;
     };
     (url.starts_with("https://") || url.starts_with("http://"))
+        && !super::super::session_io::hive_api_port(url)
         && flags
             .iter()
             .all(|flag| matches!(*flag, "-s" | "-S" | "-sS" | "-f" | "-fsS" | "-I" | "--head"))

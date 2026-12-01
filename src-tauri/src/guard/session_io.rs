@@ -48,34 +48,22 @@ impl SeatContext<'_> {
             .is_some_and(|broker| broker.matches(executable))
     }
 
-    pub fn local_request(&self, args: &[&str]) -> bool {
-        if local_json_post(args, self.session) {
-            return true;
-        }
-        let mut args = args.iter().copied().peekable();
-        while let Some("-s" | "-S" | "-sS" | "-f" | "-fsS") = args.peek().copied() {
-            args.next();
-        }
-        if args.next() != Some("-X") {
-            return false;
-        }
-        let Some(method) = args.next() else {
-            return false;
-        };
-        let Some(url) = args.next().and_then(quoted_string) else {
-            return false;
-        };
-        let Some(route) = local_session_route(url, self.session) else {
-            return false;
-        };
-        if !self.may_request(method, route) {
-            return false;
-        }
-        inline_json_options(args)
+    pub fn local_request(&self, request: &LocalRequest<'_>) -> bool {
+        self.role().is_some()
+            && request.session == self.session
+            && self.may_request(request.method, request.route)
     }
 
     fn may_request(&self, method: &str, route: &str) -> bool {
         match (method, route) {
+            (
+                "GET",
+                "" | "workers" | "work-graph" | "queue" | "planners" | "evaluators" | "project-dna"
+                | "learnings",
+            ) => true,
+            ("GET", route) => route
+                .strip_prefix("conversations/")
+                .is_some_and(|id| super::validate_id(id).is_ok()),
             ("POST", "complete") => self.may_write_milestone(),
             ("PUT", "retirement") => self.role() == Some("queen"),
             ("POST", route) if route.ends_with("/release") => {
@@ -225,43 +213,198 @@ fn number(text: &str) -> Option<u8> {
     (number > 0 && text == number.to_string()).then_some(number)
 }
 
-pub(super) fn local_json_post(args: &[&str], session: &str) -> bool {
-    let ["-q", "--noproxy", "'*'" | "\"*\"", "-fsS" | "-sS" | "-s", "-X", "POST", url, "-H", "Content-Type: application/json", "-H", token, "--data-binary", "@-"] =
-        args
-    else {
-        return false;
-    };
-    let Some(url) = quoted_string(url) else {
-        return false;
-    };
-    matches!(
-        *token,
-        "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" | "X-Hive-Agent-Token: $env:HIVE_AGENT_TOKEN"
-    ) && local_session_route(url, session).is_some_and(is_coordination_route)
+pub(super) struct LocalRequest<'a> {
+    session: &'a str,
+    route: &'a str,
+    method: &'a str,
+    pub body: Option<&'a str>,
+    pub bare_noproxy: bool,
 }
 
-fn quoted_string(raw: &str) -> Option<&str> {
-    let quote = raw.chars().next()?;
-    if matches!(quote, '"' | '\'') {
-        raw.strip_prefix(quote)?.strip_suffix(quote)
-    } else {
-        None
+impl<'a> LocalRequest<'a> {
+    pub fn curl(args: &[&'a str]) -> Option<Self> {
+        let mut args = args.iter().copied();
+        let (mut method, mut url, mut body) = (None, None, None);
+        let mut bare_noproxy = false;
+        while let Some(arg) = args.next() {
+            match arg {
+                "-s" | "-S" | "-f" | "-q" | "-sS" | "-fsS" | "--silent" | "--show-error"
+                | "--fail" => {}
+                "--noproxy" => match args.next()? {
+                    "*" => bare_noproxy = true,
+                    "'*'" | "\"*\"" => {}
+                    _ => return None,
+                },
+                "-X" | "--request" if method.is_none() => method = Some(args.next()?),
+                "-H" | "--header" if allowed_header(args.next()?) => {}
+                "-d" | "--data" | "--data-raw" | "--data-binary" if body.is_none() => {
+                    let value = args.next()?;
+                    if !(json_object(value) || value == "@-" && arg != "--data-raw") {
+                        return None;
+                    }
+                    body = Some(value);
+                }
+                _ if url.is_none() && arg.starts_with("http://") => url = Some(arg),
+                _ => return None,
+            }
+        }
+        let mut request = Self::new(url?, method, body)?;
+        request.bare_noproxy = bare_noproxy;
+        Some(request)
+    }
+
+    pub fn powershell(args: &[&'a str]) -> Option<Self> {
+        let mut args = args.iter().copied();
+        let (mut method, mut url, mut body) = (None, None, None);
+        let (mut content_type, mut headers) = (false, false);
+        while let Some(arg) = args.next() {
+            let value = args.next()?;
+            match arg.to_ascii_lowercase().as_str() {
+                "-uri" if url.is_none() => url = Some(value),
+                "-method" if method.is_none() => {
+                    method = Some(match value.to_ascii_uppercase().as_str() {
+                        "GET" => "GET",
+                        "POST" => "POST",
+                        "PUT" => "PUT",
+                        "DELETE" => "DELETE",
+                        _ => return None,
+                    });
+                }
+                "-contenttype" if !content_type && value == "application/json" => {
+                    content_type = true
+                }
+                "-headers" if !headers && token_hashtable(value, &mut args) => headers = true,
+                "-body" if body.is_none() && (json_object(value) || body_variable(value)) => {
+                    body = Some(value);
+                }
+                _ => return None,
+            }
+        }
+        // PowerShell defaults to GET even when -Body is supplied.
+        Self::new(url?, Some(method.unwrap_or("GET")), body)
+    }
+
+    fn new(url: &'a str, method: Option<&'a str>, body: Option<&'a str>) -> Option<Self> {
+        let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
+        if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") || method == "GET" && body.is_some()
+        {
+            return None;
+        }
+        let (session, route) = local_session_route(url, method)?;
+        Some(Self {
+            session,
+            route,
+            method,
+            body,
+            bare_noproxy: false,
+        })
     }
 }
 
-fn local_session_route<'a>(url: &'a str, session: &str) -> Option<&'a str> {
-    let (authority, path) = url
-        .strip_prefix("http://")
-        .and_then(|rest| rest.split_once('/'))?;
+fn allowed_header(value: &str) -> bool {
+    matches!(
+        value,
+        "Content-Type: application/json"
+            | "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN"
+            | "X-Hive-Agent-Token: $env:HIVE_AGENT_TOKEN"
+    )
+}
+
+fn token_hashtable<'a>(first: &'a str, args: &mut impl Iterator<Item = &'a str>) -> bool {
+    let Some(first) = first.strip_prefix("@{") else {
+        return false;
+    };
+    let mut table = first.to_owned();
+    while !table.ends_with('}') {
+        let Some(part) = args.next() else {
+            return false;
+        };
+        table.push(' ');
+        table.push_str(part);
+    }
+    table
+        .strip_suffix('}')
+        .and_then(|table| table.split_once('='))
+        .is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("X-Hive-Agent-Token")
+                && value.trim().eq_ignore_ascii_case("$env:HIVE_AGENT_TOKEN")
+        })
+}
+
+pub(super) fn body_variable(value: &str) -> bool {
+    value.strip_prefix('$').is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+pub(super) fn json_object(value: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_object())
+}
+
+pub(super) fn hive_api_port(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(_, rest)| {
+        rest.trim_start_matches(['/', '\\'])
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .is_some_and(|authority| {
+                authority.split('@').any(|part| {
+                    part.rsplit_once(':')
+                        .is_some_and(|(_, port)| port.parse() == Ok(18800u16))
+                })
+            })
+    })
+}
+
+fn local_session_route<'a>(url: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
+    let (authority, path) = url.strip_prefix("http://")?.split_once('/')?;
     if !matches!(
         authority,
         "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800"
     ) {
         return None;
     }
-    path.strip_prefix("api/sessions/")?
-        .strip_prefix(session)?
-        .strip_prefix('/')
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(path, query)| (path, Some(query)));
+    let path = path.strip_prefix("api/sessions/")?;
+    let (session, route) = path.split_once('/').unwrap_or((path, ""));
+    super::validate_id(session).ok()?;
+    if (!route.is_empty()
+        && !route
+            .split('/')
+            .all(|part| super::validate_id(part).is_ok()))
+        || path.ends_with('/')
+    {
+        return None;
+    }
+    if let Some(query) = query {
+        if method != "GET" || !read_query(route, query) {
+            return None;
+        }
+    }
+    Some((session, route))
+}
+
+fn read_query(route: &str, query: &str) -> bool {
+    query.split('&').all(|item| {
+        let Some((key, value)) = item.split_once('=') else {
+            return false;
+        };
+        let allowed = match route {
+            "learnings" => matches!(key, "category" | "keywords"),
+            route if route.starts_with("conversations/") => key == "since",
+            _ => false,
+        };
+        allowed
+            && !value.is_empty()
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'-' | b'_' | b',' | b':' | b'.' | b'+')
+            })
+    })
 }
 
 fn is_coordination_route(path: &str) -> bool {
@@ -272,32 +415,6 @@ fn is_coordination_route(path: &str) -> bool {
             .is_some_and(|target| super::validate_id(target).is_ok())
 }
 
-fn inline_json_options<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
-    let mut body = false;
-    while let Some(flag) = args.next() {
-        match (flag, args.next()) {
-            (
-                "-H",
-                Some(
-                    "Content-Type: application/json"
-                    | "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN"
-                    | "X-Hive-Agent-Token: $env:HIVE_AGENT_TOKEN",
-                ),
-            ) => {}
-            ("-d" | "--data" | "--data-raw", Some(value)) if !body => {
-                body = true;
-                if !serde_json::from_str::<serde_json::Value>(value)
-                    .is_ok_and(|value| value.is_object())
-                {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// Only the renderer's single, quoted JSON here-document is data. Keep all
 /// other shell lines in the ordinary parser, including any trailing commands.
 pub(super) fn rendered_heartbeat_command(command: &str) -> Option<&str> {
@@ -306,7 +423,9 @@ pub(super) fn rendered_heartbeat_command(command: &str) -> Option<&str> {
     } else {
         command
     };
-    if !command.starts_with("cat <<'JSON' | curl") {
+    if !command.starts_with("cat <<'JSON' | curl ")
+        && !command.starts_with("cat <<'JSON' | curl.exe ")
+    {
         return None;
     }
     let mut offset = 0;
@@ -317,15 +436,8 @@ pub(super) fn rendered_heartbeat_command(command: &str) -> Option<&str> {
         }
     }
     let header = command[..offset].trim_end();
-    if !header.ends_with("--data-binary @-") {
-        return None;
-    }
     let body = command[offset..].trim_end().strip_suffix("\nJSON")?;
-    if body.lines().count() != 1
-        || !serde_json::from_str::<serde_json::Value>(body)
-            .ok()?
-            .is_object()
-    {
+    if body.lines().count() != 1 || !json_object(body) {
         return None;
     }
     Some(header)

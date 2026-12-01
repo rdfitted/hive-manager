@@ -26348,6 +26348,165 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
         }
     }
 
+    fn documented_session_api_commands(text: &str, session: &str) -> Vec<String> {
+        const PROGRAMS: &[&str] = &[
+            "curl ",
+            "curl.exe ",
+            "Invoke-RestMethod ",
+            "Invoke-WebRequest ",
+            "irm ",
+            "iwr ",
+        ];
+        let mut lines = text.lines().map(str::trim);
+        let mut commands = Vec::new();
+        while let Some(line) = lines.next() {
+            // Relative endpoint references and prohibited "curl ..." prose are
+            // documentation, without an executable HTTP command.
+            if line.starts_with('#') || !line.contains("://") || !line.contains("/api/sessions/") {
+                continue;
+            }
+            let heredoc = line.starts_with("cat <<'JSON' | ");
+            let starts_with_program =
+                |line: &str| PROGRAMS.iter().any(|name| line.starts_with(name));
+            let mut command = if heredoc || line.starts_with('$') || starts_with_program(line) {
+                line.to_owned()
+            } else if let Some(inline) = line
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .find(|part| starts_with_program(part) && part.contains("/api/sessions/"))
+            {
+                inline.to_owned()
+            } else if let Some(bullet) = line
+                .strip_prefix("- ")
+                .filter(|part| starts_with_program(part))
+            {
+                bullet.to_owned()
+            } else {
+                continue;
+            };
+            while command.ends_with('\\') {
+                command.push('\n');
+                command.push_str(lines.next().expect("continued API command"));
+            }
+            if heredoc {
+                loop {
+                    let line = lines.next().expect("API here-document terminator");
+                    command.push('\n');
+                    command.push_str(line);
+                    if line == "JSON" {
+                        break;
+                    }
+                }
+            } else if command.contains("-d '") && !command.ends_with('\'') {
+                // Some generated tools show a JSON object across several lines.
+                while !command.ends_with('\'') {
+                    command.push('\n');
+                    command.push_str(lines.next().expect("API JSON body terminator"));
+                }
+            }
+            commands.push(
+                command
+                    .replace("{{session_id}}", session)
+                    .replace("{worker_id}", &format!("{session}-worker-2"))
+                    .replace("<last_check_ts>", "2026-01-01T00:00:00Z")
+                    .replace("<exact-agent-id>", &format!("{session}-worker-2"))
+                    .replace("\"worker_count\": N", "\"worker_count\": 2"),
+            );
+        }
+        commands
+    }
+
+    #[test]
+    fn rendered_session_api_commands_are_admitted_without_freezing() {
+        use crate::guard::{frozen, provision, run_fixture, GuardDecision};
+
+        const SESSION: &str = "p-session";
+        for cli in ["claude", "codex", "cursor"] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().to_path_buf();
+            let state = project.join(".hive-manager").join(SESSION);
+            let workspace = project.join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            // Include the conditional judge documentation when writing the session tools.
+            let scripts = project.join("tools/judgment");
+            std::fs::create_dir_all(&scripts).unwrap();
+            std::fs::write(scripts.join("judge.py"), "").unwrap();
+            SessionController::write_swarm_tool_files(&project, SESSION, 2, cli, cli).unwrap();
+
+            let check = |source: &str, role: &str, text: &str| {
+                let commands = documented_session_api_commands(text, SESSION);
+                for command in &commands {
+                    // The worker tool documents both launching a worker and
+                    // the Queen's recovery command for a stuck claim.
+                    let role = if source == "spawn-worker.md" && command.contains("/release") {
+                        "queen"
+                    } else {
+                        role
+                    };
+                    let seat = format!("{SESSION}-{role}");
+                    provision(&state, &seat, Some(&workspace)).unwrap();
+                    let payload = serde_json::to_vec(&serde_json::json!({
+                        "hook_event_name": "PreToolUse",
+                        "cwd": workspace,
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                    }))
+                    .unwrap();
+                    let decision = run_fixture("codex", &state, SESSION, &seat, &payload);
+                    assert_eq!(
+                        decision,
+                        GuardDecision::Allow,
+                        "{source}/{cli}/{role}: {command}"
+                    );
+                    assert!(
+                        !frozen::is_frozen(&state).unwrap(),
+                        "{source}/{cli}/{role}: {command}"
+                    );
+                }
+                commands.len()
+            };
+
+            let mut prompt_commands = 0;
+            for (name, text) in p_prompt_matrix(cli) {
+                let role = match name {
+                    "queen" | "swarm-queen" | "templated-queen" | "fusion-queen"
+                    | "post-workers-on" | "post-workers-off" | "milestone-handoff" => "queen",
+                    "worker" | "worker-tier" | "worker-artifact" => "worker-1",
+                    "planner" => "planner-1",
+                    "master-planner" | "swarm-master-planner" => "master-planner",
+                    _ => continue,
+                };
+                assert!(!text.contains("failed to render"), "{name}/{cli}");
+                let count = check(name, role, &text);
+                if ["queen", "worker", "planner"].contains(&name) {
+                    assert!(count > 0, "{name}/{cli} lost API command coverage");
+                }
+                prompt_commands += count;
+            }
+            assert!(prompt_commands >= 20, "{cli}: {prompt_commands}");
+
+            let mut tool_commands = 0;
+            for entry in std::fs::read_dir(state.join("tools")).unwrap() {
+                let path = entry.unwrap().path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".md") {
+                    continue;
+                }
+                let role = match name {
+                    "spawn-qa-worker.md" => "evaluator",
+                    "spawn-worker.md" | "list-workers.md" => "planner-1",
+                    "submit-learning.md" | "list-learnings.md" => "worker-1",
+                    _ => "queen",
+                };
+                tool_commands += check(name, role, &std::fs::read_to_string(&path).unwrap());
+            }
+            assert!(tool_commands >= 15, "{cli}: {tool_commands}");
+        }
+    }
+
     #[test]
     fn p_curl_selection_uses_the_executor_in_mixed_cli_sessions() {
         let project = Path::new("D:/Project Root");

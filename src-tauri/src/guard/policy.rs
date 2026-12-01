@@ -521,7 +521,7 @@ impl Predicate {
                         CommandPattern::GitPush => {
                             unreachable!("push decisions use repository context")
                         }
-                        CommandPattern::Upload => segment.upload(context.identity.session),
+                        CommandPattern::Upload => segment.upload(),
                     })
             }
             Self::Always => true,
