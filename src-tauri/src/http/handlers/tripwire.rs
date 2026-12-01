@@ -86,8 +86,12 @@ pub(crate) async fn resolve_tripwire(
     decision: TripwireDecision,
 ) -> Result<(), String> {
     let state = Arc::clone(&app_state);
-    tokio::task::spawn_blocking(move || {
-        resolve(&state, &session_id, incident_id.as_deref(), decision)
+    tokio::task::spawn_blocking(move || match decision {
+        // #499: a Resume also wakes the Queen.
+        TripwireDecision::Resume => super::tripwire_operator::resume_and_wake(
+            &state, &session_id, incident_id.as_deref(), "Resume button",
+        ),
+        decision => resolve(&state, &session_id, incident_id.as_deref(), decision),
     })
     .await
     .map_err(|_| "Tripwire update failed".to_owned())?
@@ -206,7 +210,7 @@ fn decide_credential(
         .map_err(|e| e.to_string())
 }
 
-fn resolve(
+pub(crate) fn resolve(
     state: &AppState,
     session_id: &str,
     incident_id: Option<&str>,

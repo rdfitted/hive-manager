@@ -1305,9 +1305,17 @@ impl PtyManager {
     }
 
     fn admit_input_instance(&self, id: &str, expected: Option<uuid::Uuid>) -> Result<(Arc<PtySession>, InputAdmission), PtyError> {
+        self.admit_input_instance_as(id, expected, false)
+    }
+
+    /// `operator_while_frozen` is only ever true for a proven operator injection (#499).
+    fn admit_input_instance_as(&self, id: &str, expected: Option<uuid::Uuid>, operator_while_frozen: bool)
+        -> Result<(Arc<PtySession>, InputAdmission), PtyError> {
         let state_dir = self.input_state_dir(id)?;
         let _lifecycle = self.lifecycle.lock();
-        Self::check_input_state(state_dir.as_deref())?;
+        if !operator_while_frozen {
+            Self::check_input_state(state_dir.as_deref())?;
+        }
         if self.protocol_agent(id).is_some() {
             return Err(PtyError::CreateError("Agent has no terminal; use the inject route".into()));
         }
@@ -1336,6 +1344,18 @@ impl PtyManager {
     pub fn write_instance(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<(), PtyError> {
         let (session, _admission) = self.admit_input_instance(id, Some(instance))?;
         session.write(data)
+    }
+
+    /// Operator injection into a frozen hive (#499). Callers prove the operator first.
+    pub(crate) fn write_instance_as_operator(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<(), PtyError> {
+        let (session, _admission) = self.admit_input_instance_as(id, Some(instance), true)?;
+        session.write(data)
+    }
+
+    /// Operator injection into a frozen hive (#499). Callers prove the operator first.
+    pub(crate) fn submit_instance_as_operator(&self, id: &str, instance: uuid::Uuid, data: &[u8]) -> Result<PtySubmitResult, PtyError> {
+        let (session, _admission) = self.admit_input_instance_as(id, Some(instance), true)?;
+        session.submit(data)
     }
 
     /// The seat writer serializes the final composer check and retry. Lifecycle

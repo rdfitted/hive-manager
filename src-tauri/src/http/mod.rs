@@ -59,5 +59,9 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error
     let _broker_endpoint = crate::cred_broker::http::publish_endpoint(&listener)
         .map_err(|error| tracing::error!(%error, "Credential broker endpoint unavailable"))
         .ok();
+    // #499: the operator token, also only after the bind succeeds.
+    if let Err(error) = crate::operator_auth::publish() {
+        tracing::error!(%error, "Operator token unavailable; freeze bypass and API resume are off");
+    }
     axum::serve(listener, app).await
 }

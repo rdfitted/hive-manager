@@ -122,7 +122,9 @@ impl SeatContext<'_> {
         };
         match relative {
             [file] if role == "master-planner" => file == "plan.md",
-            [file] if role == "queen" => file == "coordination.log",
+            // The Queen keeps review notes under `notes/`, and her protocol
+            // creates the folder (`mkdir -p notes`) before the first note (#499).
+            [file] if role == "queen" => file == "coordination.log" || file == "notes",
             [folder, file] if folder == "contracts" && file == "milestone-1.md" => {
                 self.may_write_milestone()
             }

@@ -876,8 +876,11 @@ pub struct EvaluatorInjectRequest {
 pub async fn operator_inject(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<OperatorInjectRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    // #499: only a request carrying the operator token reaches a frozen hive.
+    let verified = crate::operator_auth::verify(&headers);
     validate_session_id(&id)?;
     validate_agent_id(&payload.target_agent_id)?;
 
@@ -889,7 +892,14 @@ pub async fn operator_inject(
     let manager = Arc::clone(&state.injection_manager);
     let injection_session_id = id.clone();
     let injection_result = tokio::task::spawn_blocking(move || {
-        manager.read().operator_inject(
+        let manager = manager.read();
+        let inject = if verified {
+            crate::coordination::InjectionManager::operator_inject_verified
+        } else {
+            crate::coordination::InjectionManager::operator_inject
+        };
+        inject(
+            &manager,
             &injection_session_id,
             &injection_target_agent_id,
             &payload.message,
@@ -1207,6 +1217,10 @@ mod tests {
             .route("/api/sessions/{id}/agents/{agent}", delete(super::super::agents::stop_agent))
             .route("/api/sessions/{id}/agents/{agent}/input", post(super::super::agents::send_agent_input))
             .route("/api/sessions/{id}/inject", post(operator_inject))
+            .route(
+                "/api/sessions/{id}/tripwire/resume",
+                post(crate::http::handlers::tripwire_operator::resume_tripwire),
+            )
             .route("/api/sessions/{id}/inject/queen", post(queen_inject))
             .route(
                 "/api/sessions/{id}/inject/evaluator",
