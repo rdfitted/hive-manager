@@ -83,12 +83,54 @@ def _hidden(env_overrides=None):
     return options
 
 
+def _descendant_groups(root_pid):
+    """Process groups of root_pid's descendants (Unix only).
+
+    A gate runner (`hive-guard gate run`) starts its child in a process group of
+    its own, so killing only the root's group would orphan a running build while
+    the killed guard releases its gate slot. Collect them before killing: once
+    the root dies its children are reparented and the tree can't be walked.
+    """
+    try:
+        listing = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid='], capture_output=True,
+                                 text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    children, groups_of = {}, {}
+    for line in listing.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid, pgid = (int(part) for part in parts)
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+        groups_of[pid] = pgid
+    found, stack, seen = set(), [root_pid], {root_pid}
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in seen:
+                seen.add(child)
+                found.add(groups_of[child])
+                stack.append(child)
+    found.discard(os.getpgrp())  # never our own group
+    found.discard(root_pid)      # killed separately below
+    return found
+
+
 def _kill_tree(process):
     try:
         if os.name == 'nt':
             subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], timeout=10, **_hidden())
         else:
+            orphans = _descendant_groups(process.pid)
             os.killpg(process.pid, signal.SIGKILL)
+            for group in orphans:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except OSError:
+                    pass
     except (OSError, subprocess.SubprocessError):
         pass
     try:

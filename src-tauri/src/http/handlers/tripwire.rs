@@ -56,6 +56,11 @@ fn review_session(
     session_id: &str,
 ) -> Result<(PathBuf, Option<Session>), ApiError> {
     validate_session_id(session_id)?;
+    // The persisted fallback joins the ID into storage paths. On Windows a
+    // drive-relative ID such as `C:x` makes Path::join discard the base, so only
+    // plain [A-Za-z0-9_-] IDs may reach it (same rule as guard_external_stop).
+    crate::transport::feed::safe_component(session_id)
+        .map_err(|_| ApiError::bad_request("Invalid session ID"))?;
     if let Some(session) = state.session_controller.read().get_session(session_id) {
         return Ok((session.project_path.clone(), Some(session)));
     }
@@ -281,6 +286,16 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn review_session_refuses_drive_relative_ids() {
+        // A drive-relative ID would make Path::join escape the session stores.
+        for id in ["C:fixture", "c:x", "a:b", "id with space", ""] {
+            assert!(crate::transport::feed::safe_component(id).is_err(), "{id}");
+        }
+        assert!(crate::transport::feed::safe_component("7b4be531-9aac-4725-a4c1-6706ed05c996").is_ok());
+    }
+
     use super::*;
     use crate::guard::frozen::FreezeRecord;
     use crate::pty::{AgentRole, PtyManager};
