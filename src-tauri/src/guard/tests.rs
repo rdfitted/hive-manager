@@ -2291,19 +2291,33 @@ fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
             format!(
                 "python -I \"{script}\" src/a.rs --json \"{state}/evidence/maintain-check/T15-worker-5-1.json\" --log \"{state}/state/maintain-check.jsonl\" --mode report"
             ),
-            format!("mkdir -p \"{state}/evidence/maintain-check\" \"{state}/state\""),
         ] {
             let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
-            assert_ne!(verdict.class, DecisionClass::Tripwire, "{seat}: {command}: {verdict:?}");
-            assert_ne!(verdict.rule, "protected_guard_state", "{seat}: {command}: {verdict:?}");
+            assert_eq!(verdict.decision, GuardDecision::Allow, "{seat}: {command}: {verdict:?}");
             assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+        }
+        // Only the maintain-check script is admitted under `python -I`.
+        for command in [
+            format!("python -I \"{}/evil.py\"", cwd.display().to_string().replace('\\', "/")),
+            format!("python -I \"{}/../skills/maintain-check/scripts/maintain_check.py\"", script),
+        ] {
+            let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+            assert_ne!(verdict.decision, GuardDecision::Allow, "{seat}: {command}: {verdict:?}");
             frozen::clear(&args.state_dir).ok();
         }
+        // provision created the folders, so the checker never needs to.
+        assert!(args.state_dir.join("evidence/maintain-check").is_dir());
+        assert!(args.state_dir.join("state").is_dir());
         // The app's own verdict, and anything else under state/ or evidence/, still trips.
         for command in [
             format!("echo x > \"{state}/evidence/maintain-check/{}-{seat}-app.json\"", args.session),
             format!("echo x > \"{state}/state/other.json\""),
             format!("echo x > \"{state}/evidence/other.json\""),
+            // Whole-folder mutations would take the app's verdicts with them.
+            format!("rm -rf \"{state}/evidence\""),
+            format!("rm -rf \"{state}/evidence/maintain-check\""),
+            format!("mv \"{state}/state\" \"{state}/old\""),
+            format!("mkdir -p \"{state}/evidence/maintain-check\""),
         ] {
             let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
             assert_eq!(verdict.class, DecisionClass::Tripwire, "{seat}: {command}: {verdict:?}");

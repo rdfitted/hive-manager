@@ -125,8 +125,9 @@ impl SeatContext<'_> {
             // seat to write its own verdict under `evidence/maintain-check/` and to
             // append to `state/maintain-check.jsonl`. `<agent>-app.json` is the
             // app's verdict, which gates completion, so no seat may write it.
-            [folder] if matches!(folder.as_str(), "evidence" | "state") => true,
-            [folder, sub] if folder == "evidence" && sub == "maintain-check" => true,
+            // Only these files: the folders themselves stay protected, since a
+            // path-only rule can't tell `mkdir` from `rm -rf` of a folder holding
+            // the app's verdicts. `provision` creates the folders instead.
             [folder, sub, file] if folder == "evidence" && sub == "maintain-check" => {
                 file.ends_with(".json") && !file.ends_with("-app.json")
             }

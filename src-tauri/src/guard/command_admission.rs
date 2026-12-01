@@ -124,6 +124,12 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
 }
 
 fn python(args: &[&str]) -> bool {
+    // The maintain-check protocol (session/maintain_gate.rs) runs
+    // `python -I <root>/skills/maintain-check/scripts/maintain_check.py ...`,
+    // where <root> is the worktree's or the home's .claude/.agents/.codex folder.
+    if let ["-I", script, ..] = args {
+        return maintain_checker(script);
+    }
     let Some((script, options)) = args.split_first() else {
         return false;
     };
@@ -134,6 +140,15 @@ fn python(args: &[&str]) -> bool {
         "scripts/check.py" => true,
         _ => args.starts_with(&["-m", "pytest"]),
     }
+}
+
+fn maintain_checker(script: &str) -> bool {
+    let path = script.replace('\\', "/").to_ascii_lowercase();
+    let path = path.strip_prefix("./").unwrap_or(&path);
+    [".claude", ".agents", ".codex"].iter().any(|root| {
+        let tail = format!("{root}/skills/maintain-check/scripts/maintain_check.py");
+        path == tail || path.ends_with(&format!("/{tail}"))
+    }) && !path.split('/').any(|part| part == "..")
 }
 
 fn judge(mut args: &[&str]) -> bool {
