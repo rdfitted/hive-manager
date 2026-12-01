@@ -129,7 +129,12 @@ fn render_with_roots(
         return String::new();
     }
     let script = script_in(roots);
-    let script_name = script.as_deref().map(display).unwrap_or_else(|| "<script>".into());
+    // A checker inside the workspace is named relative to it: that is the only
+    // form the tool guard admits (run it from the workspace root).
+    let script_name = script.as_deref().map(|path| match path.strip_prefix(workspace) {
+        Ok(relative) => display(relative),
+        Err(_) => display(path),
+    }).unwrap_or_else(|| "<script>".into());
     let task = plan_task_id.unwrap_or("<task>");
     let command = render_command(mode, &script_name, &display(workspace), &display(session_root), session_id, task);
     let script_rule = if script.is_some() {
@@ -181,6 +186,21 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn a_worktree_checker_is_rendered_relative_so_the_guard_admits_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("wt");
+        checker(&workspace.join(".claude"), CONTRACT_MARKER);
+        let contract = render_with_roots(
+            MaintainGateMode::Report, &temp.path().join("session"), &workspace, "s1", Some("T1"), false,
+            &[workspace.join(".claude")],
+        );
+        assert!(
+            contract.contains("python -I \".claude/skills/maintain-check/scripts/maintain_check.py\""),
+            "{contract}"
+        );
     }
 
     #[test]

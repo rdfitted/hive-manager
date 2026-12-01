@@ -289,7 +289,8 @@ impl Action for OperatorInject {
         let request: OperatorInjectRequest = deserialize_input(input)?;
         let manager = Arc::clone(&ctx.state.injection_manager);
         run_blocking_injection(move || {
-            manager.read().operator_inject(
+            // The frontend is the operator, so this reaches a frozen hive (#499).
+            manager.read().operator_inject_verified(
                 &request.session_id,
                 &request.target_agent_id,
                 &request.message,

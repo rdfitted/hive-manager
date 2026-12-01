@@ -125,6 +125,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Gate and seat telemetry, read-only (#487 lane C).
         .route("/api/telemetry/gates", get(crate::http::handlers::telemetry::gates))
         .route("/api/telemetry/instances", get(crate::http::handlers::telemetry::instances))
+        .route(
+            "/api/sessions/{id}/tripwire/resume",
+            post(crate::http::handlers::tripwire_operator::resume_tripwire),
+        )
         .route("/api/sessions/{id}/credential-broker/run", post(crate::cred_broker::http::run))
         .route("/api/sessions/{id}/close", post(sessions::close_session))
         .route("/api/sessions/{id}/continue", post(sessions::continue_after_planning))

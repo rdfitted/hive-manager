@@ -60,8 +60,10 @@ commit) and pushes to `main`. After a release, dispatch it from the tag to get
 `gh workflow run smoke.yml --ref vX.Y.Z -f target=production`. It asserts that this
 tag and commit are the latest published release, and stops if dispatched from a branch.
 The smoke does not compile the Rust app or launch it. Rust Tests, macOS Tests,
-Render Check and a Release dry run cover that, and a person runs the built app
-before a tag is pushed.
+Render Check and a Release dry run cover that. No person runs the built app before a tag
+is pushed (`human_runtime_check: false` in `.github/promotion-gate.yml`): a broken release
+is fixed forward with a hotfix, except one that breaks startup or the updater, whose
+installs need a manual reinstall of the fixed version.
 
 ## Local replay isolation
 

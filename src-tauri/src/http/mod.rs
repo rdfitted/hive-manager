@@ -59,6 +59,14 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error
     let _broker_endpoint = crate::cred_broker::http::publish_endpoint(&listener)
         .map_err(|error| tracing::error!(%error, "Credential broker endpoint unavailable"))
         .ok();
+    // #499: the operator token, also only after the bind succeeds. An isolated
+    // instance (render checks, fixtures, smoke runs) binds its own port and must
+    // never replace the live app's token, so it publishes none.
+    if crate::instance::is_isolated() {
+        tracing::info!("Isolated instance: no operator token; freeze bypass and API resume are off");
+    } else if let Err(error) = crate::operator_auth::publish() {
+        tracing::error!(%error, "Operator token unavailable; freeze bypass and API resume are off");
+    }
     // #487 lane C: bounded-interval seat memory sampler (read-only, windowless).
     let seat_telemetry = tokio::spawn(crate::telemetry::watch_seats(state));
     let result = axum::serve(listener, app).await;
