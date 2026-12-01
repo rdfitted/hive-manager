@@ -641,10 +641,20 @@ fn powershell_assignment_helper_is_trusted_only_under_powershell() {
         assert_ne!(verdict.decision, GuardDecision::Allow, "{bash}: {verdict:?}");
         frozen::clear(&args.state_dir).ok();
     }
-    // An explicit pwsh wrapper also counts as PowerShell.
+    // An explicit, single-quoted pwsh wrapper also counts as PowerShell. The
+    // doubled apostrophes are PowerShell quoting, so this one runs through the
+    // PowerShell tool.
     let wrapped = format!(r#"pwsh -NoProfile -Command '{}'"#, command.replace('\'', "''"));
-    let verdict = call(&args, Cursor::new(payload(&cwd, &wrapped)));
+    let verdict = call(&args, Cursor::new(powershell_payload(&cwd, &wrapped)));
     assert_eq!(verdict.decision, GuardDecision::Allow, "{wrapped}: {verdict:?}");
+    // Through Bash, a single-quoted script with no apostrophes inside reaches
+    // pwsh byte for byte, so it is PowerShell source too.
+    let inline = format!(
+        r#"Invoke-RestMethod -NoProxy -MaximumRedirection 0 -Method Post -Uri "{base}/heartbeat" -ContentType "application/json" -Headers @{{"X-Hive-Agent-Token"=$env:HIVE_AGENT_TOKEN}} -Body "{{}}""#
+    );
+    let bash_wrapped = format!("pwsh -NoProfile -Command '{inline}'");
+    let verdict = call(&args, Cursor::new(payload(&cwd, &bash_wrapped)));
+    assert_eq!(verdict.decision, GuardDecision::Allow, "{bash_wrapped}: {verdict:?}");
     assert!(!frozen::is_frozen(&args.state_dir).unwrap());
 }
 

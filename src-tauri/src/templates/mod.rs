@@ -134,21 +134,47 @@ const HEARTBEAT_SHELL_GUIDANCE: &str = "\nHeartbeat commands shown in Bash block
 /// bypasses proxies. The tool guard admits local Hive API calls only in this
 /// shape, so builtin and stored templates are upgraded at the render boundary.
 pub(crate) fn render_direct_api_commands(rendered: &str) -> String {
+    let lines: Vec<&str> = rendered.split_inclusive('\n').collect();
     let mut output = String::with_capacity(rendered.len() + 64);
-    for line in rendered.split_inclusive('\n') {
-        let local = line.contains("localhost:18800") || line.contains("127.0.0.1:18800");
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
         let executable = ["curl.exe ", "curl "]
             .into_iter()
             .find_map(|exe| line.find(exe).map(|start| (start, exe.len())));
-        match executable {
-            Some((start, len)) if local && !line.contains("--noproxy") => {
-                let end = start + len;
-                output.push_str(&line[..end]);
-                output.push_str("-q --noproxy '*' ");
-                output.push_str(&line[end..]);
-            }
-            _ => output.push_str(line),
+        let Some((start, len)) = executable else {
+            output.push_str(line);
+            index += 1;
+            continue;
+        };
+        // One logical command: this line plus its `\` continuation lines.
+        let mut end = index;
+        while end + 1 < lines.len() && lines[end].trim_end().ends_with('\\') {
+            end += 1;
         }
+        let logical: String = lines[index..=end].concat();
+        let local = logical.contains("localhost:18800") || logical.contains("127.0.0.1:18800");
+        if local {
+            let after = start + len;
+            let rest = &line[after..];
+            output.push_str(&line[..after]);
+            // `-q` must be curl's first argument; add `--noproxy '*'` once.
+            if !rest.starts_with("-q ") {
+                output.push_str("-q ");
+            }
+            if !logical.contains("--noproxy") {
+                output.push_str("--noproxy '*' ");
+            }
+            output.push_str(rest);
+            for continuation in &lines[index + 1..=end] {
+                output.push_str(continuation);
+            }
+        } else {
+            for part in &lines[index..=end] {
+                output.push_str(part);
+            }
+        }
+        index = end + 1;
     }
     output
 }
@@ -3100,6 +3126,20 @@ mod tests {
         }).unwrap();
         assert!(prompt.contains("curl.exe -q --noproxy '*' -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\""));
         assert!(prompt.contains("installed Git Bash"));
+    }
+
+    #[test]
+    fn direct_api_commands_cover_multiline_and_partial_stored_commands() {
+        let multiline = "curl -X POST \\\n  \"http://localhost:18800/api/sessions/s/workers\" \\\n  -d '{}'\n";
+        let rendered = crate::templates::render_direct_api_commands(multiline);
+        assert!(rendered.starts_with("curl -q --noproxy '*' -X POST \\\n"), "{rendered}");
+        let partial = "curl -s --noproxy '*' \"http://localhost:18800/api/sessions/s/workers\"\n";
+        let rendered = crate::templates::render_direct_api_commands(partial);
+        assert_eq!(rendered, "curl -q -s --noproxy '*' \"http://localhost:18800/api/sessions/s/workers\"\n");
+        let direct = "curl -q --noproxy '*' \"http://localhost:18800/api/sessions/s/workers\"\n";
+        assert_eq!(crate::templates::render_direct_api_commands(direct), direct);
+        let external = "curl https://example.invalid\n";
+        assert_eq!(crate::templates::render_direct_api_commands(external), external);
     }
 
     #[test]
