@@ -150,8 +150,14 @@ fn agy_hook_command(hook: &super::GuardHook<'_>) -> Result<String, String> {
         if hook.words().any(|word| word.contains(['"', '%', '!']) || word.chars().any(char::is_control)) {
             return Err("agy tool guard path cannot be quoted safely by cmd.exe".into());
         }
+        // agy runs hook commands through cmd.exe. Whether that cmd strips one
+        // outer pair of quotes depends on how it is invoked (`/c` vs `/s /c`;
+        // agy 1.5.20 keeps them, so an outer wrap broke every path with a
+        // space). A command that starts with `call` reads the same either way:
+        // cmd only strips quotes when the text begins with one. `%` and `!`
+        // are refused above, so call's second expansion pass changes nothing.
         let words: Vec<_> = hook.words().map(|word| format!("\"{word}\"")).collect();
-        Ok(format!("\"{}\"", words.join(" ")))
+        Ok(format!("call {}", words.join(" ")))
     } else {
         let words: Vec<_> = hook.words().map(|word| format!("'{}'", word.replace('\'', "'\\''"))).collect();
         Ok(words.join(" "))
@@ -366,6 +372,54 @@ fn is_explicit_prompt_marker(line_lower: &str, trimmed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn agy_hook_command_runs_through_cmd_from_paths_with_spaces() {
+        use std::io::Write as _;
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("Hive Manager");
+        std::fs::create_dir_all(&bin).unwrap();
+        let probe = bin.join("hive guard.cmd");
+        // Echo the arguments and stdin, then exit 3 so the exit code is checked too.
+        std::fs::write(&probe, "@echo off\r\necho args=[%*]\r\nmore\r\nexit /b 3\r\n").unwrap();
+        let probe = probe.to_str().unwrap().to_string();
+        let state = temp.path().join("state dir");
+        let state = state.to_str().unwrap().to_string();
+        let hook = super::super::GuardHook {
+            executable: &probe,
+            args: ["hook", "--vendor", "agy", "--session", "s", "--seat", "s-worker-1", "--state-dir", &state],
+        };
+        let command = super::agy_hook_command(&hook).unwrap();
+        assert!(command.starts_with("call \""), "{command}");
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32").join("cmd.exe");
+        // Both ways cmd.exe can receive a hook command line.
+        for line in [format!("/d /s /c \"{command}\""), format!("/d /c {command}")] {
+            let mut process = Command::new(&cmd);
+            process.raw_arg(&line).current_dir(temp.path())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            crate::process::hide_std_console_window(&mut process);
+            let mut child = process.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(b"{\"tool\":\"read\"}\r\n").unwrap();
+            let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.stderr.is_empty(), "{line}: {}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(output.status.code(), Some(3), "{line}: {stdout}");
+            assert!(stdout.contains(&format!("\"--state-dir\" \"{state}\"")), "{line}: {stdout}");
+            assert!(stdout.contains("{\"tool\":\"read\"}"), "{line}: {stdout}");
+        }
+        // The shipped 0.76.1 form fails under `/s /c`, which is how agy 1.5.20 runs it.
+        let old = format!("\"\"{probe}\" \"hook\"\"");
+        let mut process = Command::new(&cmd);
+        process.raw_arg(format!("/d /s /c \"{old}\"")).current_dir(temp.path())
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::process::hide_std_console_window(&mut process);
+        assert!(!process.output().unwrap().status.success());
+    }
+
     use super::*;
     use std::path::PathBuf;
 
