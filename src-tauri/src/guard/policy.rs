@@ -13,6 +13,10 @@ use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "false_freeze_tests.rs"]
+mod false_freeze_tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
@@ -119,7 +123,9 @@ impl Policy {
         identity: &SeatContext<'_>,
     ) -> Result<Evaluated<'_>, &'static str> {
         let segments = match &call.input {
-            Input::Command(command) => Segment::parse_for(command, call.tool == "PowerShell")?,
+            Input::Command(command) => {
+                Segment::parse_for(command, call.tool == "PowerShell", Some(identity))?
+            }
             _ => Vec::new(),
         };
         let mut observed = command_targets(&segments, call, seat, identity);
@@ -255,7 +261,35 @@ fn observe_segment(
             ));
         }
 
-        for operand in segment.paths(git.as_ref(), arguments) {
+        let worktree = git_paths
+            .as_ref()
+            .and_then(|(_, worktree)| worktree.as_deref());
+        let explicit_worktree = worktree.filter(|worktree| *worktree != effective);
+        let prefixed_paths = !call.git_environment_override
+            && explicit_worktree
+                .is_some_and(|worktree| git_cwd_within_worktree(effective, worktree, seat));
+        let top_pathspec_root = worktree.filter(|_| {
+            git.as_ref().is_some_and(|git| {
+                !segment
+                    .command_args()
+                    .take(git.prefix_len)
+                    .any(|arg| arg == "--literal-pathspecs")
+            })
+        });
+        for mut operand in segment.paths(git.as_ref(), arguments) {
+            if operand.opaque_pathspec {
+                observed.opaque = true;
+                continue;
+            }
+            if operand.top_pathspec {
+                if let Some(worktree) = top_pathspec_root.filter(|_| operand.spelling.len() > 2) {
+                    operand.spelling = &operand.spelling[2..];
+                    observed.push_operand(&operand, worktree, seat);
+                } else {
+                    observed.opaque = true;
+                }
+                continue;
+            }
             let cwd = if operand.redirected {
                 directory
             } else {
@@ -263,14 +297,31 @@ fn observe_segment(
             };
             observed.push_operand(&operand, cwd, seat);
             if !operand.redirected {
-                if let Some((_, Some(worktree))) = &git_paths {
-                    if worktree != effective {
-                        observed.push_operand(&operand, worktree, seat);
-                    }
+                if let Some(worktree) = explicit_worktree
+                    .filter(|_| !prefixed_paths || worktree_root_operand(&operand, kind))
+                {
+                    observed.push_operand(&operand, worktree, seat);
                 }
             }
         }
     }
+}
+
+fn worktree_root_operand(operand: &PathOperand<'_>, kind: Kind) -> bool {
+    !matches!(kind, Kind::Inspected | Kind::WorktreeGit)
+        || operand.spelling.starts_with([':', '-'])
+        || operand.spelling.contains(['*', '?', '[', ']', '$', '%', '{', '}'])
+}
+
+fn git_cwd_within_worktree(cwd: &Path, worktree: &Path, seat: &SeatState) -> bool {
+    // Git prefixes ordinary pathspecs with the cwd when it is inside the
+    // selected worktree. The root is still a candidate when that is uncertain.
+    requested_spelling(cwd, seat).is_ok_and(|cwd| within(&cwd, worktree))
+        && cwd
+            .canonicalize()
+            .ok()
+            .zip(worktree.canonicalize().ok())
+            .is_some_and(|(cwd, worktree)| within(&cwd, &worktree))
 }
 
 impl ObservedPaths {

@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::Path as FsPath;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -51,6 +51,25 @@ fn session(state: &AppState, session_id: &str) -> Result<Session, ApiError> {
         .ok_or_else(|| ApiError::not_found("Session not found"))
 }
 
+fn review_session(
+    state: &AppState,
+    session_id: &str,
+) -> Result<(PathBuf, Option<Session>), ApiError> {
+    validate_session_id(session_id)?;
+    // The persisted fallback joins the ID into storage paths. On Windows a
+    // drive-relative ID such as `C:x` makes Path::join discard the base, so only
+    // plain [A-Za-z0-9_-] IDs may reach it (same rule as guard_external_stop).
+    crate::transport::feed::safe_component(session_id)
+        .map_err(|_| ApiError::bad_request("Invalid session ID"))?;
+    if let Some(session) = state.session_controller.read().get_session(session_id) {
+        return Ok((session.project_path.clone(), Some(session)));
+    }
+    persisted_project(state, session_id)
+        .map_err(ApiError::internal)?
+        .map(|path| (path, None))
+        .ok_or_else(|| ApiError::not_found("Session not found"))
+}
+
 /// HTTP can inspect the redacted freeze record. A seat credential conveys no
 /// authority to resolve it. Resume is on HTTP only behind the operator token
 /// (`tripwire_operator::resume_tripwire`, #499). Abort and Clear stay Tauri-only.
@@ -59,8 +78,8 @@ pub(crate) async fn get_tripwire(
     Path(session_id): Path<String>,
 ) -> Result<Json<tripwire::Status>, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let session = session(&state, &session_id)?;
-        tripwire::load(&tripwire::state_dir(&session.project_path, &session_id))
+        let (project, _) = review_session(&state, &session_id)?;
+        tripwire::load(&tripwire::state_dir(&project, &session_id))
             .map(Json)
             .map_err(|error| ApiError::internal(format!("Could not read tripwire: {error}")))
     })
@@ -132,45 +151,54 @@ pub(crate) fn guard_external_stop(state: &AppState, session_id: &str) -> Result<
         .get_session(session_id)
         .map(|session| session.project_path);
     let project = match live_project {
-        Some(project) => project,
-        None => match state.storage.load_session(session_id) {
-            Ok(session) if FsPath::new(&session.project_path).is_absolute() => {
-                session.project_path.into()
-            }
-            Ok(_) => {
-                return Err(
-                    "tripwire_state_unavailable: the persisted session requires an absolute project path"
-                        .into(),
-                );
-            }
-            Err(StorageError::SessionNotFound(_)) => return Ok(()),
-            Err(error) => {
-                tracing::warn!(session_id, %error, "Could not resolve persisted tripwire state");
-                return Err(
-                    "tripwire_state_unavailable: could not read persisted session metadata".into(),
-                );
-            }
-        },
+        Some(project) => Some(project),
+        None => persisted_project(state, session_id)?,
     };
-    tripwire::ensure_unfrozen(&tripwire::state_dir(&project, session_id)).map_err(|error| error.to_string())
+    let Some(project) = project else {
+        return Ok(());
+    };
+    tripwire::ensure_unfrozen(&tripwire::state_dir(&project, session_id))
+        .map_err(|error| error.to_string())
+}
+
+fn persisted_project(state: &AppState, session_id: &str) -> Result<Option<PathBuf>, String> {
+    match state.storage.load_session(session_id) {
+        Ok(session) if FsPath::new(&session.project_path).is_absolute() => {
+            Ok(Some(session.project_path.into()))
+        }
+        Ok(_) => Err(
+            "tripwire_state_unavailable: the persisted session requires an absolute project path"
+                .into(),
+        ),
+        Err(StorageError::SessionNotFound(_)) => Ok(None),
+        Err(error) => {
+            tracing::warn!(session_id, %error, "Could not resolve persisted tripwire state");
+            Err("tripwire_state_unavailable: could not read persisted session metadata".into())
+        }
+    }
 }
 
 fn review_status(state: &AppState, session_id: &str) -> Result<OperatorReview, String> {
-    let session = session(state, session_id).map_err(|e| e.message)?;
-    let dir = tripwire::state_dir(&session.project_path, session_id);
+    let (project, session) = review_session(state, session_id).map_err(|e| e.message)?;
+    let dir = tripwire::state_dir(&project, session_id);
     let mut review = OperatorReview {
         tripwire: tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?,
-        stopped: tripwire::is_stopped(&session.state),
+        stopped: review_stopped(session.as_ref()),
         ..OperatorReview::default()
     };
-    if review.stopped {
-        return Ok(review);
-    }
-    match list_approvals(&dir, &session) {
-        Ok(approvals) => review.approvals = approvals,
-        Err(error) => review.approval_error = Some(error),
+    if let Some(session) = session.filter(|_| !review.stopped) {
+        match list_approvals(&dir, &session) {
+            Ok(approvals) => review.approvals = approvals,
+            Err(error) => review.approval_error = Some(error),
+        }
     }
     Ok(review)
+}
+
+fn review_stopped(session: Option<&Session>) -> bool {
+    // A persisted session has no running controller here. The operator can
+    // clear its incident, then use the normal cold-resume flow.
+    session.is_none_or(|session| tripwire::is_stopped(&session.state))
 }
 
 fn list_approvals(dir: &FsPath, session: &Session) -> Result<Vec<ApprovalReview>, String> {
@@ -225,8 +253,8 @@ pub(crate) fn resolve(
     // The hook publishes with create-if-absent. Serialize operator actions so a
     // stale second Resume cannot remove a newly published incident.
     let _guard = OPERATOR_DECISION.lock();
-    let session = session(state, session_id).map_err(|e| e.message)?;
-    let dir = tripwire::state_dir(&session.project_path, session_id);
+    let (project, session) = review_session(state, session_id).map_err(|e| e.message)?;
+    let dir = tripwire::state_dir(&project, session_id);
     let status = tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?;
     if !status.frozen
         || incident_id
@@ -242,7 +270,7 @@ pub(crate) fn resolve(
         .incident
         .as_ref()
         .and_then(|incident| serde_json::to_value(incident).ok());
-    let result = match (tripwire::is_stopped(&session.state), decision) {
+    let result = match (review_stopped(session.as_ref()), decision) {
         (false, TripwireDecision::Resume) if incident_id.is_none() => {
             Err("Cannot resume with an unreadable tripwire record".into())
         }
@@ -258,6 +286,16 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn review_session_refuses_drive_relative_ids() {
+        // A drive-relative ID would make Path::join escape the session stores.
+        for id in ["C:fixture", "c:x", "a:b", "id with space", ""] {
+            assert!(crate::transport::feed::safe_component(id).is_err(), "{id}");
+        }
+        assert!(crate::transport::feed::safe_component("7b4be531-9aac-4725-a4c1-6706ed05c996").is_ok());
+    }
+
     use super::*;
     use crate::guard::frozen::FreezeRecord;
     use crate::pty::{AgentRole, PtyManager};
@@ -776,6 +814,31 @@ mod tests {
             state.storage.load_session(SESSION).unwrap().state,
             "Running"
         );
+    }
+
+    #[test]
+    fn guard_operator_can_review_and_clear_a_persisted_freeze_after_restart() {
+        let (temp, state, _) = crate::http::tests_agent_events::setup();
+        save_quiet_persisted_fusion(&state, temp.path());
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        freeze(&dir, "2026-11-29T19:14:00Z");
+
+        let review = review_status(&state, SESSION).unwrap();
+        assert!(review.tripwire.frozen && review.stopped);
+        let incident = review.tripwire.incident.unwrap();
+        assert_eq!(
+            serde_json::to_value(&incident).unwrap()["rule_id"],
+            "protected_hook_settings"
+        );
+
+        assert!(resolve(&state, SESSION, Some("stale"), TripwireDecision::Clear).is_err());
+        assert!(resolve(&state, SESSION, Some(&incident.id), TripwireDecision::Resume).is_err());
+        assert!(guard_external_stop(&state, SESSION).is_err());
+        resolve(&state, SESSION, Some(&incident.id), TripwireDecision::Clear).unwrap();
+
+        assert!(!review_status(&state, SESSION).unwrap().tripwire.frozen);
+        assert!(guard_external_stop(&state, SESSION).is_ok());
+        assert_eq!(state.storage.load_session(SESSION).unwrap().state, "Running");
     }
 
     #[test]

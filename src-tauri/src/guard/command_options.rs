@@ -80,6 +80,9 @@ fn curl_upload(args: &[&str]) -> bool {
         let next = args.get(index + 1).copied().unwrap_or_default();
         if let Some(long) = arg.strip_prefix("--") {
             let (flag, value) = long.split_once('=').unwrap_or((long, next));
+            if flag == "data-raw" {
+                return sensitive_argument(value);
+            }
             return flag == "upload-file"
                 || flag.starts_with("form") && file_argument(value)
                 || flag == "data-urlencode"
@@ -138,6 +141,8 @@ pub(super) fn path_operands<'a>(
     let access = segment.access(git);
     let file_operands = segment.uses_file_operands();
     let arguments = arguments && !segment.changes_directory();
+    let is_git = git.is_some();
+    let may_use_pathspecs = git.is_some_and(|git| git.verb != Some("push"));
     let mut git_prefix = git.map_or(0, |git| git.prefix_len);
     segment
         .words
@@ -162,6 +167,10 @@ pub(super) fn path_operands<'a>(
             if argument.is_some() && ps_parameter(flag, "value") {
                 return Some(None);
             }
+            let git_operand = is_git && redirected.is_none() && argument.is_none();
+            let top_pathspec = git_operand && plain_top_pathspec(word);
+            let opaque_pathspec =
+                may_use_pathspecs && git_operand && unsupported_git_pathspec(word, top_pathspec);
             let word = argument.unwrap_or(word);
             let word = word.trim_start_matches('@');
             let word = if segment.program() == "go" && word.starts_with("./") {
@@ -171,18 +180,41 @@ pub(super) fn path_operands<'a>(
             };
             let plain_operand =
                 file_operands && !word.starts_with('-') && !word.contains(['\n', '\r']);
-            let candidate = (redirected.is_some() || path_like(word) || plain_operand)
+            let required = redirected.is_some() || plain_operand || top_pathspec;
+            let literal_candidate = (required || path_like(word))
                 && !word.is_empty()
                 && !word.contains("://")
                 && !word.starts_with("/dev/");
-            Some(candidate.then_some(PathOperand {
+            Some((opaque_pathspec || literal_candidate).then_some(PathOperand {
                 spelling: word,
                 access: redirected.unwrap_or(access),
-                required: redirected.is_some() || plain_operand,
+                required,
                 redirected: redirected.is_some(),
+                top_pathspec,
+                opaque_pathspec,
             }))
         })
         .flatten()
+}
+
+fn plain_top_pathspec(word: &str) -> bool {
+    word.strip_prefix(":/")
+        .is_some_and(|pattern| !pattern.is_empty() && !pattern.starts_with(['/', '!', '^', ':']))
+}
+
+fn unsupported_git_pathspec(word: &str, top_pathspec: bool) -> bool {
+    word.strip_prefix(':')
+        .is_some_and(|suffix| !top_pathspec && !pure_exclude_pathspec(suffix))
+}
+
+fn pure_exclude_pathspec(suffix: &str) -> bool {
+    // Git consumes the whole short-magic run before the optional colon.
+    // An exclude combined with top magic still needs opaque classification.
+    suffix.starts_with(['!', '^'])
+        && !suffix
+            .bytes()
+            .take_while(|byte| matches!(byte, b'/' | b'!' | b'^'))
+            .any(|byte| byte == b'/')
 }
 
 fn redirection_access(word: &str) -> Option<Access> {
