@@ -1,6 +1,6 @@
 //! Native console child with explicit hidden startup and a three-handle inherit list.
 
-use super::{Failure, HostEnvironment, Result};
+use super::WaitError;
 use crate::transport::process::ProcessTree;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -18,45 +18,64 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::{Pipes::CreatePipe, Threading::*};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-pub(super) struct Child {
+pub(crate) struct Child {
     process: OwnedHandle,
     tree: ProcessTree,
 }
 
 impl Child {
-    pub(super) fn stop(&self) {
+    #[cfg(test)]
+    pub(crate) fn fixture_pid(&self) -> u32 {
+        unsafe { GetProcessId(self.process.as_raw_handle()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_tree(&self) -> &ProcessTree {
+        &self.tree
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kill_root(&mut self) -> io::Result<()> {
+        checked(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
+    }
+
+    pub(crate) fn stop(&mut self) {
         // Explicit termination backs up the job's kill-on-close policy.
         let _ = self.tree.terminate();
     }
 
-    pub(super) fn wait(&self, deadline: Instant) -> Result<i32> {
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u32;
+    pub(crate) fn wait(&mut self, deadline: Option<Instant>) -> Result<i32, WaitError> {
+        let timeout = deadline.map_or(INFINITE, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(INFINITE - 1)) as u32
+        });
         // The owned process handle remains open throughout the wait.
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), timeout) } {
             WAIT_OBJECT_0 => {
                 let mut status = 0;
-                checked(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut status) })
-                    .map_err(|_| Failure::ChildOutput)?;
-                if !self.tree.is_empty().map_err(|_| Failure::ChildOutput)? {
-                    self.tree.terminate().map_err(|_| Failure::ChildOutput)?;
+                checked(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut status) })?;
+                if !self.tree.is_empty().map_err(io::Error::other)? {
+                    self.tree.terminate().map_err(io::Error::other)?;
                 }
                 Ok(status as i32)
             }
-            WAIT_TIMEOUT => Err(Failure::ChildTimeout),
-            _ => Err(Failure::ChildOutput),
+            WAIT_TIMEOUT => Err(WaitError::Deadline),
+            _ => Err(io::Error::last_os_error().into()),
         }
+    }
+
+    pub(super) fn into_tree(self) -> ProcessTree {
+        self.tree
     }
 }
 
-pub(super) fn spawn(
+pub(super) fn spawn<'a>(
     exe: &Path,
     cwd: &Path,
     args: &[OsString],
-    host: &HostEnvironment,
-    env: &str,
-    secret: &str,
+    vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> io::Result<(Child, File, File)> {
     let tree = ProcessTree::new().map_err(io::Error::other)?;
     let (stdin, unused) = pipe(false)?;
@@ -72,7 +91,7 @@ pub(super) fn spawn(
     let exe_name = nul_terminated(exe.as_os_str())?;
     let cwd = nul_terminated(cwd.as_os_str())?;
     let mut line = command_line(exe.as_os_str(), args)?;
-    let environment = environment_block(host, env, secret)?;
+    let environment = environment_block(vars)?;
 
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -116,18 +135,20 @@ pub(super) fn spawn(
     }
 }
 
-fn environment_block(host: &HostEnvironment, name: &str, secret: &str) -> io::Result<Vec<u16>> {
-    let mut vars: Vec<_> = host
-        .iter()
-        .chain(std::iter::once((name, OsStr::new(secret))))
-        .collect();
-    vars.sort_unstable_by_key(|(name, _)| name.to_ascii_uppercase());
+fn environment_block<'a>(
+    vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> io::Result<Vec<u16>> {
+    let mut vars: Vec<_> = vars.into_iter().collect();
+    vars.sort_unstable_by_key(|(name, _)| name.to_string_lossy().to_ascii_uppercase());
     let mut block = Vec::new();
     for (name, value) in vars {
         let mut assignment = OsString::from(name);
         assignment.push("=");
         assignment.push(value);
         block.extend(nul_terminated(&assignment)?);
+    }
+    if block.is_empty() {
+        block.push(0);
     }
     block.push(0);
     Ok(block)

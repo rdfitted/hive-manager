@@ -16,6 +16,7 @@ use crate::cli::agent_store;
 use crate::coordination::role_contract::ReviewAuthor;
 use crate::session::tripwire::{self, managed_session_id, ManagedSeatLaunch};
 use crate::tauri_shim::{AppHandle, Emitter};
+use crate::telemetry::{SeatSnapshot, SeatTree};
 use std::path::{Path, PathBuf};
 
 /// Environment exported to managed agent processes.
@@ -397,17 +398,29 @@ impl HeartbeatCredentialMatcher {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Instance {
     id: uuid::Uuid,
     spawned_at: chrono::DateTime<chrono::Utc>,
     input_revision: u64,
     input_active: u64,
+    published: Option<PublishedSeat>,
+}
+
+#[derive(Clone)]
+struct PublishedSeat {
+    tree: Option<SeatTree>,
 }
 
 impl Instance {
     fn new() -> Self {
-        Self { id: uuid::Uuid::new_v4(), spawned_at: chrono::Utc::now(), input_revision: 0, input_active: 0 }
+        Self {
+            id: uuid::Uuid::new_v4(),
+            spawned_at: chrono::Utc::now(),
+            input_revision: 0,
+            input_active: 0,
+            published: None,
+        }
     }
 }
 
@@ -581,6 +594,7 @@ impl PtyManager {
         id: &str,
         thread_id: Option<String>,
         transport: Arc<dyn crate::transport::AgentTransport>,
+        tree: Option<SeatTree>,
     ) -> Result<(), String> {
         let starting = self.starting_transports.read();
         if self.transport_shutdown.load(Ordering::Acquire) {
@@ -594,7 +608,11 @@ impl PtyManager {
             return Err("Transport startup cancelled".into());
         }
         // The source fence and registration are ordered by the starting map lock.
-        registry.register(session_id, id, thread_id, transport)
+        registry.register(session_id, id, thread_id, transport)?;
+        if let Some(instance) = self.instances.write().get_mut(id) {
+            instance.published = Some(PublishedSeat { tree });
+        }
+        Ok(())
     }
 
     /// Final startup decision shares kill's guard, but never holds it during input.
@@ -745,6 +763,7 @@ impl PtyManager {
                     &id,
                     transport.thread_id(),
                     transport.clone(),
+                    Some(transport.telemetry_tree()),
                 )?;
                 transport.activate()?;
                 if !transport.is_alive() {
@@ -824,6 +843,7 @@ impl PtyManager {
                     &id,
                     transport.thread_id(),
                     transport.clone(),
+                    Some(transport.telemetry_tree()),
                 )?;
                 transport.activate()?;
                 if !transport.is_alive() {
@@ -1055,6 +1075,8 @@ impl PtyManager {
         rows: u16,
     ) -> Result<String, PtyError> {
         crate::instance::refuse("agent spawn").map_err(PtyError::CreateError)?;
+        crate::machine::admission::check_spawn(&id, self.app_handle.as_ref())
+            .map_err(|error| PtyError::CreateError(error.to_string()))?;
         let state_dir = self.input_state_dir(&id)?;
         Self::check_input_state(state_dir.as_deref())?;
         let protocol = self.selected_protocol(&id, &role, command);
@@ -1188,9 +1210,16 @@ impl PtyManager {
 
         // Insert session BEFORE spawning reader thread (fixes race condition)
         {
+            #[cfg(not(test))]
+            let tree = Some(session.telemetry_tree());
+            #[cfg(test)]
+            let tree = None;
             let mut sessions = self.sessions.write();
             sessions.insert(id.clone(), Arc::clone(&session));
-            self.instances.write().insert(id.clone(), instance);
+            self.instances.write().insert(
+                id.clone(),
+                Instance { published: Some(PublishedSeat { tree }), ..instance.clone() },
+            );
             self.record_spawn_cwd(&id, cwd);
             self.pty_sizes.write().insert(id.clone(), (cols, rows));
         }
@@ -1670,6 +1699,36 @@ impl PtyManager {
             .map(|(id, session)| (id.clone(), session.role.clone(), session.status.read().clone()))
             .collect()
     }
+
+    pub(crate) fn live_instance_count(&self) -> usize {
+        let ids: Vec<_> = self.instances.read().keys().cloned().collect();
+        ids.iter().filter(|id| self.is_alive(id)).count()
+    }
+
+    /// Copy published identities and weak observers without waiting or querying a process.
+    pub(crate) fn telemetry_seats(&self) -> Vec<SeatSnapshot> {
+        let Some(_lifecycle) = self.lifecycle.try_lock() else { return Vec::new() };
+        let Some(instances) = self.instances.try_read() else { return Vec::new() };
+        let Some(sessions) = self.sessions.try_read() else { return Vec::new() };
+
+        let mut seats = Vec::new();
+        for (agent_id, instance) in instances.iter() {
+            let Some(published) = &instance.published else { continue };
+            if let Some(session) = sessions.get(agent_id) {
+                let Some(status) = session.status.try_read() else { return Vec::new() };
+                if matches!(&*status, AgentStatus::Completed) {
+                    continue;
+                }
+            }
+            seats.push(SeatSnapshot {
+                agent_id: agent_id.clone(),
+                instance_id: instance.id,
+                spawned_at: instance.spawned_at,
+                tree: published.tree.clone(),
+            });
+        }
+        seats
+    }
 }
 
 impl Default for PtyManager {
@@ -1685,9 +1744,47 @@ pub mod manager_trust; // #466 accessors for the trust-prompt sweep
 
 #[cfg(test)]
 mod cross_platform_spawn_tests {
-    use super::{AgentRole, PtyManager};
+    use super::{AgentRole, AgentStatus, Instance, PtyManager};
     #[cfg(windows)]
     use std::{sync::{mpsc, Arc}, thread, time::Duration};
+
+    #[test]
+    fn telemetry_snapshot_is_bound_to_the_published_seat_generation() {
+        let manager = PtyManager::new();
+        let id = "telemetry-fixture";
+        let spawn = || {
+            manager
+                .create_session(id.into(), AgentRole::Queen, "claude", &[], None, 80, 24)
+                .unwrap();
+            manager.instance_id(id).unwrap()
+        };
+        let first = spawn();
+        manager.instances.write().insert("unpublished-fixture".into(), Instance::new());
+
+        let seats = manager.telemetry_seats();
+        assert_eq!(seats.len(), 1);
+        assert_eq!(seats[0].agent_id, id);
+        assert_eq!(seats[0].instance_id, first);
+        assert_eq!(Some(seats[0].spawned_at), manager.spawned_at(id));
+        assert!(seats[0].tree.is_none());
+
+        {
+            let _busy = manager.lifecycle.lock();
+            assert!(manager.telemetry_seats().is_empty());
+        }
+        {
+            let session = manager.sessions.read().get(id).cloned().unwrap();
+            *session.status.write() = AgentStatus::Completed;
+        }
+        assert!(manager.telemetry_seats().is_empty());
+        manager.kill(id).unwrap();
+
+        let replacement = spawn();
+        assert_ne!(first, replacement);
+        assert_eq!(seats[0].instance_id, first);
+        assert_eq!(manager.telemetry_seats()[0].instance_id, replacement);
+        manager.kill(id).unwrap();
+    }
 
     #[test]
     fn review_round_two_duplicate_spawn_stops_before_guard_preparation() {
@@ -2916,14 +3013,15 @@ mod transport_tests {
     #[test]
     fn removal_unblocks_a_reader_waiting_on_a_full_emitter_queue() {
         let instance = Instance::new();
+        let instance_id = instance.id;
         let instances = Arc::new(RwLock::new(HashMap::from([("seat".into(), instance)])));
         let (tx, _receiver) = mpsc::sync_channel(1);
         tx.send(output("busy", 0, b"full")).unwrap();
         let (done, completed) = mpsc::channel();
         let current = instances.clone();
         let reader = thread::spawn(move || {
-            send_reader_message(&tx, EmitterMessage::Exited { id: "seat".into(), instance: instance.id },
-                "seat", instance.id, &current);
+            send_reader_message(&tx, EmitterMessage::Exited { id: "seat".into(), instance: instance_id },
+                "seat", instance_id, &current);
             done.send(()).unwrap();
         });
         assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
@@ -3236,7 +3334,7 @@ mod instance_tests {
     fn publish(manager: &PtyManager, registry: &TransportRegistry, transport: Arc<TestTransport>) {
         {
             let _lifecycle = manager.lifecycle.lock();
-            manager.register_started_transport(registry, "session", "worker", None, transport.clone()).unwrap();
+            manager.register_started_transport(registry, "session", "worker", None, transport.clone(), None).unwrap();
         }
         manager.finish_transport_start(registry, "worker", transport, None).unwrap();
     }
@@ -3697,7 +3795,7 @@ mod transport_shutdown_tests {
             futures::executor::block_on(child.start()).unwrap();
             let _lifecycle = owner.lifecycle.lock();
             let result =
-                owner.register_started_transport(&registered, "session", "worker", None, child);
+                owner.register_started_transport(&registered, "session", "worker", None, child, None);
             owner.starting_transports.write().remove("worker");
             result
         });

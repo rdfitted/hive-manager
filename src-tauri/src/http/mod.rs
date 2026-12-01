@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 #[cfg_attr(test, allow(dead_code))]
 pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error> {
-    let app = create_router(state);
+    let app = create_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // #484 lane C: publish the authenticated broker endpoint only after the bind succeeds.
@@ -67,5 +67,9 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error
     } else if let Err(error) = crate::operator_auth::publish() {
         tracing::error!(%error, "Operator token unavailable; freeze bypass and API resume are off");
     }
-    axum::serve(listener, app).await
+    // #487 lane C: bounded-interval seat memory sampler (read-only, windowless).
+    let seat_telemetry = tokio::spawn(crate::telemetry::watch_seats(state));
+    let result = axum::serve(listener, app).await;
+    seat_telemetry.abort();
+    result
 }

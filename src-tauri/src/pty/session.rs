@@ -473,6 +473,15 @@ unsafe impl Send for PtySession {}
 unsafe impl Sync for PtySession {}
 
 impl PtySession {
+    pub(crate) fn telemetry_tree(self: &Arc<Self>) -> crate::telemetry::SeatTree {
+        let session = Arc::downgrade(self);
+        crate::telemetry::SeatTree::new(move || {
+            session.upgrade()?.process_tree.working_set_bytes()
+        })
+    }
+}
+
+impl PtySession {
     // Only the isolated G49 test child sets this variable. Validate the final
     // executable before openpty (which itself can start a console host), and
     // again immediately before handing the builder to the OS launch boundary.

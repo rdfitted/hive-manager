@@ -38,6 +38,9 @@ pub enum EventType {
     WorkerReclaimed,
     WorkerFinalized,
     WorkNodeCompleted,
+    /// A fresh memory sample fell below the machine reserve and a spawn was refused (#487 lane A).
+    #[serde(rename = "machine.low_memory")]
+    MachineLowMemory,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

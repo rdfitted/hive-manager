@@ -80,6 +80,17 @@ pub(crate) struct RpcClient {
     cancelled: AtomicBool,
 }
 
+impl super::CodexTransport {
+    pub(crate) fn telemetry_tree(&self) -> crate::telemetry::SeatTree {
+        let client = Arc::downgrade(&self.core.client);
+        crate::telemetry::SeatTree::new(move || {
+            let client = client.upgrade()?;
+            let query = client.tree.try_lock()?.as_ref()?.working_set_observer()?;
+            query.working_set_bytes()
+        })
+    }
+}
+
 impl RpcClient {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {

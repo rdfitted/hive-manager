@@ -7,6 +7,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -15,7 +16,7 @@ BIND_ERRORS = ('only one usage of each socket address', 'address already in use'
                'forbidden by its access permissions')
 
 
-def run(args, cwd=ROOT):
+def process_options(cwd):
     options = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                    stderr=subprocess.STDOUT, shell=False)
     if os.name == 'nt':
@@ -23,7 +24,11 @@ def run(args, cwd=ROOT):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
         options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
-    result = subprocess.run(args, **options)
+    return options
+
+
+def run(args, cwd=ROOT):
+    result = subprocess.run(args, **process_options(cwd))
     if result.returncode:
         raise RuntimeError(f'{args[0]} failed ({result.returncode}); no attestation written.\n'
                            + result.stdout.decode('utf-8', errors='replace'))
@@ -76,16 +81,110 @@ def snapshot_checkout(temp, sha, base_sha, base_ref, repository):
     return snapshot
 
 
-def main():
+def replay_jobs(jobs, temp, logs):
+    snapshot = temp / 'checkout'
+    event = temp / 'event.json'
+    empty = temp / 'empty'
+    results = []
+    for job in jobs:
+        workflow = snapshot / job['workflow']
+        command = ['act', 'pull_request', '-W', str(workflow), '-j', job['job'],
+                   '--eventpath', str(event), '--secret-file', str(empty),
+                   '--env-file', str(empty), '--var-file', str(empty),
+                   '--secret', 'GITHUB_TOKEN=', '--env', 'GITHUB_TOKEN=',
+                   '--container-daemon-socket', '-',
+                   '--artifact-server-path', str(temp / 'artifacts'),
+                   '--container-architecture', 'linux/amd64',
+                   '-P', 'ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-latest',
+                   '-P', 'ubuntu-24.04=ghcr.io/catthehacker/ubuntu:act-24.04']
+        print(f'Replaying {job["workflow"]}: {job["job"]}', flush=True)
+        # Own artifact-server port per replay; retry once if another process wins the bind race.
+        port, retry = free_port(), None
+        try:
+            output = run(command + ['--artifact-server-port', str(port)], cwd=snapshot)
+        except RuntimeError as error:
+            if not bind_failed(error, port):
+                raise
+            # Keep the failed attempt's output too: evidence must show a retry happened.
+            first = str(error).encode('utf-8')
+            first_sha = hashlib.sha256(first).hexdigest()
+            first_log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.attempt1-' + first_sha[:12] + '.log')
+            first_log.write_bytes(first)
+            retry = {'failed_attempt_port': port, 'failed_attempt_output_sha256': first_sha,
+                     'failed_attempt_log': str(first_log)}
+            output = run(command + ['--artifact-server-port', str(free_port())], cwd=snapshot)
+        # A zero exit with every job skipped is not evidence of a passing gate.
+        if b'Job succeeded' not in output:
+            raise RuntimeError('Replay did not report a successful job; no attestation written.')
+        log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.log')
+        log.write_bytes(output)
+        results.append(dict(job, workflow_sha256=hashlib.sha256(workflow.read_bytes()).hexdigest(),
+                                     output_sha256=hashlib.sha256(output).hexdigest(), log=str(log),
+                                     **(retry or {})))
+    return results
+
+
+def gate_executable():
+    guard = shutil.which('hive-guard')
+    if not guard:
+        return None
+    probe = subprocess.run([guard, 'gate', '--help'], **process_options(ROOT))
+    if probe.returncode == 2 and not probe.stdout.strip():
+        return None  # Versions before the gate subcommand return plain usage status.
+    if probe.returncode or b'hive-guard gate run <heavy|medium|free>' not in probe.stdout:
+        raise RuntimeError('Could not verify hive-guard gate support; no attestation written.')
+    return str(Path(guard).resolve())
+
+
+def replay_with_gate(jobs, temp, logs, sha):
+    guard = gate_executable()
+    if guard is None:
+        print('hive-guard gate unavailable; no heavy gate taken.', flush=True)
+        return replay_jobs(jobs, temp, logs)
+    print('Running the replay through the hive-guard heavy gate.', flush=True)
+    command = [guard, 'gate', 'run', 'heavy', '--', sys.executable, str(Path(__file__).resolve()),
+               '--replay-jobs', str(temp), sha]
+    with subprocess.Popen(command, **process_options(ROOT)) as process:
+        while chunk := process.stdout.read1(65536):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        if process.wait():
+            raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
+    return json.loads((temp / 'replay-jobs.json').read_text(encoding='utf-8'))
+
+
+def replay_worker(temp, sha):
+    # The private worker replays the checked-out job list. Attestation remains with the parent.
+    if os.environ.get('HIVE_GATE_HELD') != '1':
+        raise SystemExit('The replay worker requires a held gate.')
+    if not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise SystemExit('Invalid replay HEAD.')
+    if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha:
+        raise SystemExit('The checkout changed before replay; no attestation written.')
+    snapshot = temp / 'checkout'
+    if run(['git', '-C', str(snapshot), 'rev-parse', 'HEAD']).decode().strip() != sha:
+        raise SystemExit('The replay snapshot does not match HEAD.')
+    jobs = json.loads((snapshot / 'scripts/local-gate.json').read_text(encoding='utf-8'))['jobs']
+    gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
+    results = replay_jobs(jobs, temp, gitdir / 'local-gate-logs' / sha)
+    (temp / 'replay-jobs.json').write_text(json.dumps(results), encoding='utf-8')
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 3 and argv[0] == '--replay-jobs':
+        return replay_worker(Path(argv[1]), argv[2])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--pr', required=True, type=int)
+    parser.add_argument('--pr', type=int)
     parser.add_argument('--attest', action='store_true', help='Post evidence to this PR after success')
     parser.add_argument('--list', action='store_true', help='Inspect coverage without running tests')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     config = json.loads((ROOT / 'scripts/local-gate.json').read_text(encoding='utf-8'))
     if args.list:
         print(json.dumps(config, indent=2))
         return
+    if args.pr is None:
+        parser.error('--pr is required unless --list is used')
     if not shutil.which('act'):
         raise SystemExit('Install nektos/act and start a Docker Engine first; see CONTRIBUTING-CI.md.')
     if run(['git', 'status', '--porcelain']).strip():
@@ -118,43 +217,8 @@ def main():
                                      'pull_request': local_pr, 'repository': pr['base']['repo']}), encoding='utf-8')
         empty = temp / 'empty'
         empty.write_text('', encoding='utf-8')
-        snapshot = snapshot_checkout(temp, sha, pr['base']['sha'],
-                                     pr['base']['ref'], config['repository'])
-        for job in config['jobs']:
-            workflow = snapshot / job['workflow']
-            command = ['act', 'pull_request', '-W', str(workflow), '-j', job['job'],
-                       '--eventpath', str(event), '--secret-file', str(empty),
-                       '--env-file', str(empty), '--var-file', str(empty),
-                       '--secret', 'GITHUB_TOKEN=', '--env', 'GITHUB_TOKEN=',
-                       '--container-daemon-socket', '-',
-                       '--artifact-server-path', str(temp / 'artifacts'),
-                       '--container-architecture', 'linux/amd64',
-                       '-P', 'ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-latest',
-                       '-P', 'ubuntu-24.04=ghcr.io/catthehacker/ubuntu:act-24.04']
-            print(f'Replaying {job["workflow"]}: {job["job"]}', flush=True)
-            # Own artifact-server port per replay; retry once if another process wins the bind race.
-            port, retry = free_port(), None
-            try:
-                output = run(command + ['--artifact-server-port', str(port)], cwd=snapshot)
-            except RuntimeError as error:
-                if not bind_failed(error, port):
-                    raise
-                # Keep the failed attempt's output too: evidence must show a retry happened.
-                first = str(error).encode('utf-8')
-                first_sha = hashlib.sha256(first).hexdigest()
-                first_log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.attempt1-' + first_sha[:12] + '.log')
-                first_log.write_bytes(first)
-                retry = {'failed_attempt_port': port, 'failed_attempt_output_sha256': first_sha,
-                         'failed_attempt_log': str(first_log)}
-                output = run(command + ['--artifact-server-port', str(free_port())], cwd=snapshot)
-            # A zero exit with every job skipped is not evidence of a passing gate.
-            if b'Job succeeded' not in output:
-                raise RuntimeError('Replay did not report a successful job; no attestation written.')
-            log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.log')
-            log.write_bytes(output)
-            evidence['jobs'].append(dict(job, workflow_sha256=hashlib.sha256(workflow.read_bytes()).hexdigest(),
-                                         output_sha256=hashlib.sha256(output).hexdigest(), log=str(log),
-                                         **(retry or {})))
+        snapshot_checkout(temp, sha, pr['base']['sha'], pr['base']['ref'], config['repository'])
+        evidence['jobs'] = replay_with_gate(config['jobs'], temp, logs, sha)
         if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha or run(['git', 'status', '--porcelain']).strip():
             raise SystemExit('The checkout changed during replay; no attestation written.')
         latest = json.loads(run(['gh', 'api', f'repos/{config["repository"]}/pulls/{args.pr}']))
