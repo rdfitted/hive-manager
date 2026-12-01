@@ -487,6 +487,11 @@ pub(super) fn json_object(value: &str) -> bool {
 }
 
 pub(super) fn hive_api_port(url: &str) -> bool {
+    // curl expands `{a,b}` and `[1-3]` anywhere in the URL, so a globbed
+    // authority (`localhost:1880{0}`) can still reach the Hive port.
+    if url.contains(['{', '}', '[', ']']) {
+        return true;
+    }
     url.split_once("://").is_some_and(|(_, rest)| {
         rest.trim_start_matches(['/', '\\'])
             .split(['/', '\\', '?', '#'])

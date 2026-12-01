@@ -133,6 +133,8 @@ impl Segment {
                     first.opaque_wrapper |= self.unsafe_wrapper();
                 }
                 for mut child in children {
+                    // An outer `$name` taints everything the wrapper runs.
+                    child.variable_expansion |= self.variable_expansion;
                     // Only a script the outer shell passed through unchanged is
                     // PowerShell source. In double quotes, Bash (and PowerShell)
                     // substitute `$name` first, so the guard would be checking
@@ -145,6 +147,7 @@ impl Segment {
             Some(Wrapped::Words(words)) => {
                 let mut child = Self::new(words, self.piped);
                 child.live_expansion = self.live_expansion;
+                child.variable_expansion = self.variable_expansion;
                 child.powershell_source = self.powershell_source;
                 child.opaque_wrapper = self.unsafe_wrapper();
                 child.expand(depth + 1, expanded)?;

@@ -607,6 +607,32 @@ fn local_stdin_exception_does_not_allow_other_upload_shapes() {
 }
 
 #[test]
+fn globbed_or_variable_tainted_wrappers_are_not_trusted() {
+    let (_dir, mut args, cwd) = fixture();
+    args.seat = format!("{}-queen", args.session);
+    crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
+    let base = format!("http://localhost:18800/api/sessions/{}", args.session);
+    for command in [
+        // curl globs in the authority still reach the Hive port.
+        "curl -s http://localhost:1880{0}/api/sessions/x/workers".to_string(),
+        "curl -s http://localhost:1880[0-0]/api/sessions/x/workers".to_string(),
+        "curl -s http://localhost{:18800}/api/sessions/x/workers".to_string(),
+        // An outer variable expansion carries through a `command` wrapper.
+        format!(
+            r#"printf -v body ./tool.sh; command pwsh -NoProfile -Command "irm -NoProxy -MaximumRedirection 0 -Uri {base}/workers -Body $body""#
+        ),
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_ne!(verdict.decision, GuardDecision::Allow, "{command}: {verdict:?}");
+        frozen::clear(&args.state_dir).ok();
+    }
+    // A plain external GET is still an ordinary fetch.
+    let ordinary = "curl -s https://example.com/";
+    let verdict = call(&args, Cursor::new(payload(&cwd, ordinary)));
+    assert_eq!(verdict.decision, GuardDecision::Allow, "{ordinary}: {verdict:?}");
+}
+
+#[test]
 fn powershell_assignment_helper_is_trusted_only_under_powershell() {
     let (_dir, mut args, cwd) = fixture();
     args.seat = format!("{}-queen", args.session);
