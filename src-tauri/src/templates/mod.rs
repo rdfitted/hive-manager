@@ -129,6 +129,30 @@ fn render_qa_polling(rendered: &mut String, context: &PromptContext, api_base_ur
 
 const HEARTBEAT_SHELL_GUIDANCE: &str = "\nHeartbeat commands shown in Bash blocks must run in Bash. On Windows Codex, select installed Git Bash explicitly; PowerShell uses $env:HIVE_AGENT_TOKEN and curl.exe instead. Send X-Hive-Agent-Token from the process environment. Never print the token, enable shell tracing, use verbose curl, or write its value to a file.\n";
 
+/// Every Hive API curl command a template renders must provably stay on loopback:
+/// `-q` (curl's first argument) skips the user's .curlrc and `--noproxy '*'`
+/// bypasses proxies. The tool guard admits local Hive API calls only in this
+/// shape, so builtin and stored templates are upgraded at the render boundary.
+pub(crate) fn render_direct_api_commands(rendered: &str) -> String {
+    let mut output = String::with_capacity(rendered.len() + 64);
+    for line in rendered.split_inclusive('\n') {
+        let local = line.contains("localhost:18800") || line.contains("127.0.0.1:18800");
+        let executable = ["curl.exe ", "curl "]
+            .into_iter()
+            .find_map(|exe| line.find(exe).map(|start| (start, exe.len())));
+        match executable {
+            Some((start, len)) if local && !line.contains("--noproxy") => {
+                let end = start + len;
+                output.push_str(&line[..end]);
+                output.push_str("-q --noproxy '*' ");
+                output.push_str(&line[end..]);
+            }
+            _ => output.push_str(line),
+        }
+    }
+    output
+}
+
 /// Stored template overrides can predate authentication. Upgrade their heartbeat curl
 /// commands at the same rendering boundary as builtins, using variable references only.
 fn render_heartbeat_commands(rendered: &str, cli: &str) -> String {
@@ -2210,6 +2234,7 @@ You are a Planner agent managing the {{domain}} domain in a Swarm session.
                     .map(String::as_str).unwrap_or("claude"));
             rendered.push_str(HEARTBEAT_SHELL_GUIDANCE);
         }
+        rendered = render_direct_api_commands(&rendered);
 
         Ok(rendered)
     }
@@ -3073,7 +3098,7 @@ mod tests {
             session_id: "session-auth".to_string(), project_path: "/repo".to_string(), task: None,
             variables: HashMap::from([("cli".to_string(), "cursor".to_string())]),
         }).unwrap();
-        assert!(prompt.contains("curl.exe -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\""));
+        assert!(prompt.contains("curl.exe -q --noproxy '*' -H \"X-Hive-Agent-Token: $HIVE_AGENT_TOKEN\""));
         assert!(prompt.contains("installed Git Bash"));
     }
 

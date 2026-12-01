@@ -17,6 +17,9 @@ pub(super) struct Segment {
     program: String,
     opaque_wrapper: bool,
     live_expansion: bool,
+    /// A `$name` or `${...}` outside single quotes: the outer shell substitutes
+    /// it before any wrapped interpreter sees the text.
+    variable_expansion: bool,
     local_http_helper: bool,
     powershell_source: bool,
 }
@@ -43,6 +46,7 @@ impl Segment {
             program,
             opaque_wrapper: false,
             live_expansion: false,
+            variable_expansion: false,
             local_http_helper: false,
             powershell_source: false,
         }
@@ -93,7 +97,7 @@ impl Segment {
                 if next.piped
                     && next.powershell_source
                     && next.program() == "convertto-json"
-                    && next.args().eq(["-Compress"])
+                    && next.args().map(str::to_ascii_lowercase).eq(["-compress".to_string()])
                     && !next.has_program_path()
                     && next.program_index() == Some(0)
                 {
@@ -129,7 +133,12 @@ impl Segment {
                     first.opaque_wrapper |= self.unsafe_wrapper();
                 }
                 for mut child in children {
-                    child.powershell_source = matches!(self.program(), "pwsh" | "powershell");
+                    // Only a script the outer shell passed through unchanged is
+                    // PowerShell source. In double quotes, Bash (and PowerShell)
+                    // substitute `$name` first, so the guard would be checking
+                    // different text than the one pwsh runs.
+                    child.powershell_source = matches!(self.program(), "pwsh" | "powershell")
+                        && !self.variable_expansion;
                     child.expand(depth + 1, expanded)?;
                 }
             }
@@ -195,8 +204,10 @@ impl Segment {
         let mut quote = None;
         let mut piped = false;
         let mut live_expansion = false;
+        let mut variable_expansion = false;
         while let Some(ch) = chars.next() {
             live_expansion |= sees_expansion(ch, chars.peek().copied(), quote);
+            variable_expansion |= sees_variable(ch, chars.peek().copied(), quote);
             if let Some((delimiter, keep)) = quote {
                 if append_quoted_character(&mut chars, &mut word, delimiter, keep, ch) {
                     quote = None;
@@ -227,7 +238,12 @@ impl Segment {
                     finish_word(&mut word, &mut words);
                     let had_command = !words.is_empty();
                     if had_command {
-                        segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
+                        segments.push(Self::from_tokens(
+                            &mut words,
+                            piped,
+                            &mut live_expansion,
+                            &mut variable_expansion,
+                        ));
                     }
                     let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if doubled {
@@ -248,7 +264,12 @@ impl Segment {
         }
         finish_word(&mut word, &mut words);
         if !words.is_empty() {
-            segments.push(Self::from_tokens(&mut words, piped, &mut live_expansion));
+            segments.push(Self::from_tokens(
+                &mut words,
+                piped,
+                &mut live_expansion,
+                &mut variable_expansion,
+            ));
         }
         if quote.is_some() || segments.is_empty() || segments.len() > 96 {
             return Err("command_ambiguous");
@@ -256,9 +277,15 @@ impl Segment {
         Ok(segments)
     }
 
-    fn from_tokens(words: &mut Vec<String>, piped: bool, live_expansion: &mut bool) -> Self {
+    fn from_tokens(
+        words: &mut Vec<String>,
+        piped: bool,
+        live_expansion: &mut bool,
+        variable_expansion: &mut bool,
+    ) -> Self {
         let mut segment = Self::new(std::mem::take(words), piped);
         segment.live_expansion = std::mem::take(live_expansion);
+        segment.variable_expansion = std::mem::take(variable_expansion);
         segment
     }
 
@@ -407,7 +434,8 @@ impl Segment {
         }
         if self.program() == "curl" {
             LocalRequest::curl(&self.args().collect::<Vec<_>>())
-        } else if self.is_powershell_http() {
+        } else if self.is_powershell_http() && self.powershell_source {
+            // Under another shell these names can be any program or alias.
             LocalRequest::powershell(&self.args().collect::<Vec<_>>())
         } else {
             None
@@ -423,7 +451,7 @@ impl Segment {
                 // stays on this machine. If it fails the strict local-request
                 // shape it is denied as routine, never frozen as an upload.
                 self.local_http_request().is_none()
-                    && !super::session_io::only_local_hive_urls(&args)
+                    && !super::session_io::only_local_hive_destinations(program, &args)
                     && options::upload(program, &args)
             }
             _ => false,
@@ -546,6 +574,12 @@ impl Segment {
             )
             .map(String::as_str)
     }
+}
+
+fn sees_variable(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {
+    !matches!(quote, Some(('\'', _)))
+        && ch == '$'
+        && next.is_some_and(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '{'))
 }
 
 fn sees_expansion(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {

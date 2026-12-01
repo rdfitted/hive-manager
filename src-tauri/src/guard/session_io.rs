@@ -223,11 +223,12 @@ pub(super) struct LocalRequest<'a> {
 
 impl<'a> LocalRequest<'a> {
     pub fn curl(args: &[&'a str]) -> Option<Self> {
-        // A request that carries the agent token must provably stay on
-        // loopback: `-q` as curl's first argument skips the user's .curlrc, and
-        // `--noproxy '*'` keeps proxy settings from routing it elsewhere.
-        let config_suppressed = args.first() == Some(&"-q");
-        let mut sensitive = false;
+        // Every local request must provably stay on loopback: `-q` as curl's
+        // first argument skips the user's .curlrc (which could change the
+        // destination, method or proxy), and `--noproxy '*'` bypasses proxies.
+        if args.first() != Some(&"-q") {
+            return None;
+        }
         let mut args = args.iter().copied();
         let (mut method, mut url, mut body) = (None, None, None);
         let mut bare_noproxy = false;
@@ -245,13 +246,7 @@ impl<'a> LocalRequest<'a> {
                     no_proxy = true;
                 }
                 "-X" | "--request" if method.is_none() => method = Some(args.next()?),
-                "-H" | "--header" => {
-                    let header = args.next()?;
-                    if !allowed_header(header) {
-                        return None;
-                    }
-                    sensitive |= header.starts_with("X-Hive-Agent-Token:");
-                }
+                "-H" | "--header" if allowed_header(args.next()?) => {}
                 "-d" | "--data" | "--data-raw" | "--data-binary" if body.is_none() => {
                     let value = args.next()?;
                     if !(json_object(value) || value == "@-" && arg != "--data-raw") {
@@ -263,7 +258,12 @@ impl<'a> LocalRequest<'a> {
                 _ => return None,
             }
         }
-        if sensitive && !(config_suppressed && no_proxy) {
+        if !no_proxy {
+            return None;
+        }
+        // curl expands `{a,b}` and `[1-3]` in URLs, which could address other
+        // sessions' routes. Local requests take a literal path only.
+        if url.is_some_and(url_has_glob) {
             return None;
         }
         let mut request = Self::new(url?, method, body)?;
@@ -307,7 +307,9 @@ impl<'a> LocalRequest<'a> {
                 _ => return None,
             }
         }
-        if headers && !(no_proxy && no_redirect) {
+        // No PowerShell request is local unless it bypasses proxies and refuses
+        // redirects, whatever it carries.
+        if !(no_proxy && no_redirect) {
             return None;
         }
         // PowerShell defaults to GET even when -Body is supplied.
@@ -361,27 +363,114 @@ fn token_hashtable<'a>(first: &'a str, args: &mut impl Iterator<Item = &'a str>)
         })
 }
 
-/// True when the arguments name at least one URL and every one of them is the
-/// loopback Hive Manager API (`localhost`, `127.0.0.1` or `[::1]` on 18800),
-/// with no userinfo. curl accepts several URLs in one call, so a single
-/// external URL anywhere makes this false.
-pub(super) fn only_local_hive_urls(args: &[&str]) -> bool {
-    let urls: Vec<&str> = args
-        .iter()
-        .map(|arg| arg.trim_matches(|c| c == '"' || c == '\''))
-        .filter(|arg| arg.contains("://"))
-        .collect();
-    !urls.is_empty()
-        && urls.iter().all(|url| {
-            url.strip_prefix("http://")
-                .and_then(|rest| rest.split('/').next())
-                .is_some_and(|authority| {
-                    matches!(
-                        authority,
-                        "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800"
-                    )
-                })
+/// True when the URL's path or query (after the authority, which may be the
+/// bracketed IPv6 loopback `[::1]`) contains curl glob characters.
+fn url_has_glob(url: &str) -> bool {
+    let url = url.trim_matches(|c| c == '"' || c == '\'');
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    path.contains(['{', '}', '[', ']'])
+}
+
+fn local_hive_url(url: &str) -> bool {
+    let url = url.trim_matches(|c| c == '"' || c == '\'');
+    if url_has_glob(url) {
+        return false;
+    }
+    url.strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|authority| {
+            matches!(authority, "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800")
         })
+}
+
+/// True only when a client-specific parse accounts for every argument and every
+/// destination is the loopback Hive API. Any unknown option, proxy setting or
+/// positional argument that isn't a local Hive URL (curl accepts hosts without
+/// a scheme) makes this false, so the upload classifier stays in control.
+pub(super) fn only_local_hive_destinations(program: &str, args: &[&str]) -> bool {
+    match program {
+        "curl" => curl_destinations_local(args),
+        "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" => {
+            powershell_destination_local(args)
+        }
+        _ => false,
+    }
+}
+
+fn curl_destinations_local(args: &[&str]) -> bool {
+    const VALUE: &[&str] = &[
+        "-H", "--header", "-d", "--data", "--data-raw", "--data-binary", "--data-ascii",
+        "--data-urlencode", "-X", "--request", "--noproxy", "-o", "--output", "-F",
+        "--form", "--form-string", "-T", "--upload-file", "-A", "--user-agent", "-e",
+        "--referer", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
+    ];
+    const FLAG: &[&str] = &[
+        "-s", "-S", "-f", "-q", "-sS", "-fsS", "-L", "-i", "-v", "--silent",
+        "--show-error", "--fail", "--location", "--include", "--verbose", "--compressed",
+    ];
+    let mut urls = 0;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if VALUE.contains(&arg) {
+            if args.next().is_none() {
+                return false;
+            }
+        } else if FLAG.contains(&arg) {
+        } else if let Some(url) = arg.strip_prefix("--url=") {
+            if !local_hive_url(url) {
+                return false;
+            }
+            urls += 1;
+        } else if arg == "--url" {
+            if !args.next().is_some_and(local_hive_url) {
+                return false;
+            }
+            urls += 1;
+        } else if arg.starts_with('-') {
+            // Unknown option (including -x/--proxy, --resolve, --connect-to, -K).
+            return false;
+        } else if local_hive_url(arg) {
+            urls += 1;
+        } else {
+            return false;
+        }
+    }
+    urls > 0
+}
+
+fn powershell_destination_local(args: &[&str]) -> bool {
+    const SWITCH: &[&str] = &["-noproxy", "-usebasicparsing", "-skipcertificatecheck"];
+    const VALUE: &[&str] = &[
+        "-method", "-contenttype", "-body", "-maximumredirection", "-headers", "-infile",
+        "-outfile", "-form",
+    ];
+    let mut uri = false;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let lower = arg.to_ascii_lowercase();
+        if SWITCH.contains(&lower.as_str()) {
+        } else if lower == "-uri" {
+            if !args.next().is_some_and(local_hive_url) {
+                return false;
+            }
+            uri = true;
+        } else if VALUE.contains(&lower.as_str()) {
+            let Some(value) = args.next() else {
+                return false;
+            };
+            // A hashtable value may span several words: consume to its end.
+            if value.starts_with("@{") && !value.ends_with('}') {
+                if !args.by_ref().any(|part| part.ends_with('}')) {
+                    return false;
+                }
+            }
+        } else {
+            // Unknown parameter (including -Proxy) or a positional argument.
+            return false;
+        }
+    }
+    uri
 }
 
 pub(super) fn body_variable(value: &str) -> bool {

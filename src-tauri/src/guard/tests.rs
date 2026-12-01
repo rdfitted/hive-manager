@@ -321,8 +321,8 @@ fn rendered_controller_post(route: &str, session: &str) -> String {
         command.push_str(line.trim_end_matches('\r'));
     }
     command
-        .replace("{api_curl}", "curl")
-        .replace("{worker_one_curl}", "curl")
+        .replace("{api_curl}", "curl -q --noproxy '*'")
+        .replace("{worker_one_curl}", "curl -q --noproxy '*'")
         .replace("{session_id}", session)
         .replace("{cli}", "claude")
         .replace("{{", "{")
@@ -345,7 +345,7 @@ fn rendered_qa_verdict_requests_require_the_matching_seat() {
             .map(|block| {
                 block
                     .join("\n")
-                    .replace("{{api_curl}}", "curl")
+                    .replace("{{api_curl}}", "curl -q --noproxy '*'")
                     .replace("{{api_base_url}}", "http://localhost:18800")
                     .replace("{{session_id}}", &args.session)
             })
@@ -387,15 +387,15 @@ fn documented_session_mutations_require_the_authorized_role_and_method() {
     args.seat = queen.clone();
     crate::guard::provision(&args.state_dir, &args.seat, Some(&cwd)).unwrap();
     let base = format!("http://localhost:18800/api/sessions/{}", args.session);
-    let complete = format!(r#"curl -fsS -X POST "{base}/complete""#);
+    let complete = format!(r#"curl -q --noproxy '*' -fsS -X POST "{base}/complete""#);
     let release = format!(
-        r#"curl -sS -X POST "{base}/workers/{}-worker-2/release""#,
+        r#"curl -q --noproxy '*' -sS -X POST "{base}/workers/{}-worker-2/release""#,
         args.session
     );
     let retirement = format!(
-        r#"curl -X PUT "{base}/retirement" -H "Content-Type: application/json" -d '{{"enabled":false}}'"#
+        r#"curl -q --noproxy '*' -X PUT "{base}/retirement" -H "Content-Type: application/json" -d '{{"enabled":false}}'"#
     );
-    let learning = format!(r#"curl -X DELETE "{base}/learnings/abc-123-def""#);
+    let learning = format!(r#"curl -q --noproxy '*' -X DELETE "{base}/learnings/abc-123-def""#);
     for command in [&complete, &release, &retirement, &learning] {
         let verdict = call(&args, Cursor::new(payload(&cwd, command)));
         assert_eq!(
@@ -479,13 +479,13 @@ fn incident_session_requests_are_allowed_without_freezing() {
     assert_eq!(verdict.decision, GuardDecision::Allow, "{powershell_heartbeat}: {verdict:?}");
     assert!(!frozen::is_frozen(&args.state_dir).unwrap());
     for command in [
-        format!(r#"curl -s --noproxy '*' "{base}/workers""#),
+        format!(r#"curl -q --noproxy '*' -s "{base}/workers""#),
         format!(
             r#"curl -q --noproxy '*' -s -X POST {base}/heartbeat -H "Content-Type: application/json" -H "X-Hive-Agent-Token: $HIVE_AGENT_TOKEN" -d '{body}'"#
         ),
         heartbeat.clone(),
         format!(
-            r#"pwsh -NoProfile -Command 'curl.exe {base}/workers --show-error --noproxy * --silent --request GET -q --fail'"#
+            r#"pwsh -NoProfile -Command 'curl.exe -q {base}/workers --show-error --noproxy * --silent --request GET --fail'"#
         ),
         format!(
             r#"curl -q --data-raw '{body}' --header "X-Hive-Agent-Token: $env:HIVE_AGENT_TOKEN" --noproxy "*" {base}/heartbeat"#
@@ -493,11 +493,6 @@ fn incident_session_requests_are_allowed_without_freezing() {
         format!(
             r#"curl -q --noproxy '*' --data-binary '{body}' {base}/heartbeat --request POST --header "Content-Type: application/json""#
         ),
-        format!(
-            r#"iwr -NoProxy -MaximumRedirection 0 -Body '{body}' -Headers @{{ "X-Hive-Agent-Token" = $env:HIVE_AGENT_TOKEN }} -Uri {base}/heartbeat -ContentType application/json -Method post"#
-        ),
-        format!(r#"irm -Uri "{base}/work-graph""#),
-        format!(r#"Invoke-WebRequest -Uri "{base}" -Method GET"#),
         heartbeat.replace("--data-binary @-", "--data @- -s"),
     ] {
         let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
@@ -506,6 +501,23 @@ fn incident_session_requests_are_allowed_without_freezing() {
             GuardDecision::Allow,
             "{command}: {verdict:?}"
         );
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+    }
+    // PowerShell cmdlets are local requests only through the PowerShell tool,
+    // and only with proxies bypassed and redirects refused.
+    for command in [
+        format!(
+            r#"iwr -NoProxy -MaximumRedirection 0 -Body '{body}' -Headers @{{ "X-Hive-Agent-Token" = $env:HIVE_AGENT_TOKEN }} -Uri {base}/heartbeat -ContentType application/json -Method post"#
+        ),
+        format!(r#"irm -NoProxy -MaximumRedirection 0 -Uri "{base}/work-graph""#),
+        format!(r#"Invoke-WebRequest -NoProxy -MaximumRedirection 0 -Uri "{base}" -Method GET"#),
+    ] {
+        let verdict = call(&args, Cursor::new(powershell_payload(&cwd, &command)));
+        assert_eq!(verdict.decision, GuardDecision::Allow, "{command}: {verdict:?}");
+        assert!(!frozen::is_frozen(&args.state_dir).unwrap());
+        // The same cmdlet names under Bash are not trusted.
+        let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
+        assert_ne!(verdict.decision, GuardDecision::Allow, "bash: {command}: {verdict:?}");
         assert!(!frozen::is_frozen(&args.state_dir).unwrap());
     }
 }
@@ -574,6 +586,14 @@ fn local_stdin_exception_does_not_allow_other_upload_shapes() {
         format!(
             r#"irm -NoProxy -Method Post -Uri {base}/heartbeat -Headers @{{"X-Hive-Agent-Token"=$env:HIVE_AGENT_TOKEN}} -Body '{{"agent_id":"queen"}}'"#
         ),
+        // No token, but a body or a read without -q: .curlrc could redirect it.
+        format!(r#"curl --noproxy '*' -X POST {base}/workers -d '{{"role_type":"x"}}'"#),
+        format!(r#"curl -s --noproxy '*' "{base}/workers""#),
+        // A host without a scheme next to the local URL is not provably local.
+        format!(r#"curl -q --noproxy '*' {base}/workers example.invalid"#),
+        // curl URL globs could reach other sessions' routes.
+        format!(r#"curl -q --noproxy '*' "http://localhost:18800/api/sessions/{{{},other}}/workers""#, args.session),
+        format!(r#"curl -q --noproxy '*' "{base}/conversations/[a-z]""#),
     ] {
         let verdict = call(&args, Cursor::new(payload(&cwd, &command)));
         assert_eq!(
@@ -610,6 +630,17 @@ fn powershell_assignment_helper_is_trusted_only_under_powershell() {
     let command = format!(r#"$body = '{{"agent_id":"queen","status":"working"}}'; {request}"#);
     let verdict = call(&args, Cursor::new(powershell_payload(&cwd, &command)));
     assert_eq!(verdict.decision, GuardDecision::Allow, "{command}: {verdict:?}");
+    // A double-quoted pwsh script under Bash is rewritten by Bash first
+    // ($body expands before pwsh runs), so it is not trusted as PowerShell.
+    let double = format!(r#"pwsh -NoProfile -Command "{}""#, command.replace('"', "`\""));
+    for bash in [
+        double.clone(),
+        format!(r#"printf -v body ./tool.sh; {double}"#),
+    ] {
+        let verdict = call(&args, Cursor::new(payload(&cwd, &bash)));
+        assert_ne!(verdict.decision, GuardDecision::Allow, "{bash}: {verdict:?}");
+        frozen::clear(&args.state_dir).ok();
+    }
     // An explicit pwsh wrapper also counts as PowerShell.
     let wrapped = format!(r#"pwsh -NoProfile -Command '{}'"#, command.replace('\'', "''"));
     let verdict = call(&args, Cursor::new(payload(&cwd, &wrapped)));
