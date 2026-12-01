@@ -54,6 +54,7 @@ pub(super) fn inspect<'a>(
 struct Operands<'a> {
     remote: Option<&'a str>,
     specs: Vec<&'a str>,
+    tags: bool,
     delete: bool,
     opaque: bool,
 }
@@ -102,11 +103,26 @@ fn parse_operands<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<Operand
         }
     }
     let mut positionals = positionals.into_iter();
-    if parsed.remote.is_none() {
-        parsed.remote = positionals.next();
-    }
-    parsed.specs.extend(positionals);
+    // Git uses the positional repository in preference to --repo.
+    parsed.remote = positionals.next().or(parsed.remote);
+    parse_refspecs(positionals, &mut parsed);
     Some(parsed)
+}
+
+fn parse_refspecs<'a>(mut args: impl Iterator<Item = &'a str>, parsed: &mut Operands<'a>) {
+    while let Some(spec) = args.next() {
+        if spec == "tag" {
+            parsed.tags = true;
+            parsed.opaque |= !args.next().is_some_and(|name| {
+                !name.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/')
+                    })
+            });
+        } else {
+            parsed.specs.push(spec);
+        }
+    }
 }
 
 fn long_option(arg: &str, parsed: &mut Operands<'_>) -> Option<()> {
@@ -119,6 +135,7 @@ fn long_option(arg: &str, parsed: &mut Operands<'_>) -> Option<()> {
         | "--all"
         | "--branches" => return None,
         "--delete" => parsed.delete = true,
+        "--tags" if flag == arg => parsed.tags = true,
         "--set-upstream"
         | "--no-verify"
         | "--dry-run"
@@ -131,7 +148,6 @@ fn long_option(arg: &str, parsed: &mut Operands<'_>) -> Option<()> {
         | "--no-progress"
         | "--no-force-with-lease"
         | "--follow-tags"
-        | "--tags"
         | "--push-option" => {}
         _ => parsed.opaque = true,
     }
@@ -303,6 +319,9 @@ impl Repository {
             .map(|(_, spec)| spec.as_str())
             .collect();
         if push.specs.is_empty() {
+            if push.tags {
+                return Safe;
+            }
             return if specs.is_empty() {
                 self.default_destination(branch, remote)
             } else {

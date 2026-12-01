@@ -1,5 +1,7 @@
 //! Explicitly classified shell operations. Protected policy rules run first.
 
+use super::{executable, SeatContext, Segment};
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::guard) enum Kind {
     Inspected,
@@ -18,6 +20,50 @@ pub(super) fn broker_run(args: &[&str]) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         && std::path::Path::new(executable).is_absolute()
+}
+
+fn gate_run(args: &[String]) -> Option<&[String]> {
+    let (gate, args) = args.split_first()?;
+    if gate != "gate" {
+        return None;
+    }
+    crate::gate::parse_run_args(args).map(|run| run.command)
+}
+
+pub(super) fn trusted_gate_child<'a>(
+    segment: &'a Segment,
+    identity: Option<&SeatContext<'_>>,
+) -> Option<&'a [String]> {
+    let identity = identity?;
+    if segment.program() != "hive-guard"
+        || segment.program_index != Some(0)
+        || segment.in_pipeline
+        || segment.ambiguous()
+        || segment.variable_expansion
+    {
+        return None;
+    }
+    let (program, arguments) = segment.words.split_first()?;
+    let inner = gate_run(arguments)?;
+    // The gate launches a native executable, so a shell-only alias
+    // cannot establish what child would run.
+    if matches!(executable(inner.first()?).as_str(), "call" | "command") {
+        return None;
+    }
+    identity
+        .trusted_broker(std::path::Path::new(program))
+        .then_some(inner)
+}
+
+pub(super) fn requires_literal_curl_argument(words: &[String]) -> bool {
+    let words = words
+        .split_first()
+        .filter(|(exe, _)| executable(exe) == "hive-guard")
+        .and_then(|(_, args)| gate_run(args))
+        .unwrap_or(words);
+    words.first().is_some_and(|word| {
+        word.eq_ignore_ascii_case("curl") || word.eq_ignore_ascii_case("curl.exe")
+    }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
 pub(super) fn classify(program: &str, args: &[&str]) -> Kind {
@@ -152,6 +198,18 @@ fn ordinary_fetch(args: &[&str]) -> bool {
         && flags
             .iter()
             .all(|flag| matches!(*flag, "-s" | "-S" | "-sS" | "-f" | "-fsS" | "-I" | "--head"))
+}
+
+pub(super) fn read_only_sed(segment: &Segment) -> bool {
+    segment.program() == "sed"
+        && segment.program_index == Some(0)
+        && !segment.has_program_path()
+        && !segment.ambiguous()
+        && !segment.variable_expansion
+        && !segment
+            .command_args()
+            .any(|arg| arg.contains(['*', '?', '[', ']', '{', '}', '%', '~']))
+        && sed(&segment.command_args().collect::<Vec<_>>())
 }
 
 fn sed(args: &[&str]) -> bool {

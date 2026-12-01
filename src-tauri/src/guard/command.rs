@@ -13,6 +13,7 @@ pub(super) use admission::Kind;
 pub(super) struct Segment {
     words: Vec<String>,
     piped: bool,
+    in_pipeline: bool,
     program_index: Option<usize>,
     program: String,
     opaque_wrapper: bool,
@@ -29,6 +30,8 @@ pub(super) struct PathOperand<'a> {
     pub access: Access,
     pub required: bool,
     pub redirected: bool,
+    pub top_pathspec: bool,
+    pub opaque_pathspec: bool,
 }
 
 impl Segment {
@@ -42,6 +45,7 @@ impl Segment {
         Self {
             words,
             piped,
+            in_pipeline: piped,
             program_index,
             program,
             opaque_wrapper: false,
@@ -53,19 +57,23 @@ impl Segment {
     }
 
     pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
-        Self::parse_for(command, false)
+        Self::parse_for(command, false, None)
     }
 
     /// `powershell` is true only when the harness says the command runs in
     /// PowerShell (Claude's PowerShell tool). PowerShell-only syntax, such as a
     /// `$name = '{...}'` assignment, is never trusted under any other shell: a
     /// POSIX shell expands `$name` and runs the result as a program.
-    pub fn parse_for(command: &str, powershell: bool) -> Result<Vec<Self>, &'static str> {
+    pub fn parse_for(
+        command: &str,
+        powershell: bool,
+        identity: Option<&SeatContext<'_>>,
+    ) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
         let mut expanded = Vec::new();
         for mut segment in Self::tokenize(command)? {
             segment.powershell_source = powershell;
-            segment.expand(0, &mut expanded)?;
+            segment.expand(0, &mut expanded, identity)?;
         }
         Self::mark_powershell_http_helpers(&mut expanded);
         Ok(expanded)
@@ -107,12 +115,19 @@ impl Segment {
         }
     }
 
-    fn expand(mut self, depth: usize, expanded: &mut Vec<Self>) -> Result<(), &'static str> {
+    fn expand(
+        mut self,
+        depth: usize,
+        expanded: &mut Vec<Self>,
+        identity: Option<&SeatContext<'_>>,
+    ) -> Result<(), &'static str> {
         if expanded.len() >= 96 {
             return Err("command_ambiguous");
         }
         let wrapper = if depth >= 6 {
             Err("command_ambiguous")
+        } else if let Some(inner) = admission::trusted_gate_child(&self, identity) {
+            return Self::new(inner.to_vec(), false).expand(depth + 1, expanded, identity);
         } else {
             self.wrapper()
         };
@@ -133,6 +148,7 @@ impl Segment {
                     first.opaque_wrapper |= self.unsafe_wrapper();
                 }
                 for mut child in children {
+                    child.in_pipeline |= self.in_pipeline;
                     // An outer `$name` taints everything the wrapper runs.
                     child.variable_expansion |= self.variable_expansion;
                     // Only a script the outer shell passed through unchanged is
@@ -141,16 +157,17 @@ impl Segment {
                     // different text than the one pwsh runs.
                     child.powershell_source = matches!(self.program(), "pwsh" | "powershell")
                         && !self.variable_expansion;
-                    child.expand(depth + 1, expanded)?;
+                    child.expand(depth + 1, expanded, identity)?;
                 }
             }
             Some(Wrapped::Words(words)) => {
                 let mut child = Self::new(words, self.piped);
+                child.in_pipeline |= self.in_pipeline;
                 child.live_expansion = self.live_expansion;
                 child.variable_expansion = self.variable_expansion;
                 child.powershell_source = self.powershell_source;
                 child.opaque_wrapper = self.unsafe_wrapper();
-                child.expand(depth + 1, expanded)?;
+                child.expand(depth + 1, expanded, identity)?;
             }
             None => expanded.push(self),
         }
@@ -219,7 +236,7 @@ impl Segment {
             }
             match ch {
                 '\'' | '"' => {
-                    let keep = word.is_empty() && requires_literal_curl_argument(&words);
+                    let keep = word.is_empty() && admission::requires_literal_curl_argument(&words);
                     if keep {
                         word.push(ch);
                     }
@@ -240,15 +257,17 @@ impl Segment {
                 ';' | '|' | '&' | '\n' => {
                     finish_word(&mut word, &mut words);
                     let had_command = !words.is_empty();
+                    let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if had_command {
-                        segments.push(Self::from_tokens(
+                        let mut segment = Self::from_tokens(
                             &mut words,
                             piped,
                             &mut live_expansion,
                             &mut variable_expansion,
-                        ));
+                        );
+                        segment.in_pipeline |= ch == '|' && !doubled;
+                        segments.push(segment);
                     }
-                    let doubled = matches!(ch, '|' | '&') && chars.peek() == Some(&ch);
                     if doubled {
                         chars.next();
                     }
@@ -533,6 +552,7 @@ impl Segment {
 
     fn access(&self, git: Option<&GitCommand<'_>>) -> Access {
         if git.is_some_and(GitCommand::read_only)
+            || admission::read_only_sed(self)
             || matches!(
                 self.program(),
                 "get-content"
@@ -587,12 +607,6 @@ fn sees_variable(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> b
 
 fn sees_expansion(ch: char, next: Option<char>, quote: Option<(char, bool)>) -> bool {
     !matches!(quote, Some(('\'', _))) && (ch == '\u{0060}' || ch == '$' && next == Some('('))
-}
-
-fn requires_literal_curl_argument(words: &[String]) -> bool {
-    words.first().is_some_and(|word| {
-        word.eq_ignore_ascii_case("curl") || word.eq_ignore_ascii_case("curl.exe")
-    }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
 fn append_quoted_character(
