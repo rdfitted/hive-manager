@@ -38,6 +38,9 @@ pub enum EventType {
     WorkerReclaimed,
     WorkerFinalized,
     WorkNodeCompleted,
+    /// Two live claims from different sessions intersect (#487 lane D). Reported, never blocked.
+    #[serde(rename = "claims.overlap")]
+    ClaimsOverlap,
     /// A fresh memory sample fell below the machine reserve and a spawn was refused (#487 lane A).
     #[serde(rename = "machine.low_memory")]
     MachineLowMemory,

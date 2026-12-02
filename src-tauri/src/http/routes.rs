@@ -125,6 +125,24 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         // Gate and seat telemetry, read-only (#487 lane C).
         .route("/api/telemetry/gates", get(crate::http::handlers::telemetry::gates))
         .route("/api/telemetry/instances", get(crate::http::handlers::telemetry::instances))
+        // Repo-scoped claims registry (#487 lane D).
+        .route(
+            "/api/repos/{repo_key}/claims",
+            get(crate::http::handlers::claims::list).post(crate::http::handlers::claims::register),
+        )
+        .route(
+            "/api/repos/{repo_key}/claims/{claim_id}",
+            axum::routing::patch(crate::http::handlers::claims::update),
+        )
+        // Cross-hive conductor view and admission queue (#487 lane E).
+        .route("/api/repos/{repo_key}/hives", get(crate::http::handlers::conductor_view::hives))
+        .route(
+            "/api/admission",
+            get(crate::http::handlers::conductor_view::list).post(crate::http::handlers::conductor_view::enqueue),
+        )
+        .route("/api/admission/pause", post(crate::http::handlers::conductor_view::pause))
+        .route("/api/admission/resume", post(crate::http::handlers::conductor_view::resume))
+        .route("/api/admission/{id}/cancel", post(crate::http::handlers::conductor_view::cancel))
         .route(
             "/api/sessions/{id}/tripwire/resume",
             post(crate::http::handlers::tripwire_operator::resume_tripwire),
