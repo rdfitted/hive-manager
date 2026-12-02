@@ -472,12 +472,11 @@ impl Segment {
                 // A request whose every URL is Hive Manager's own loopback API
                 // stays on this machine. If it fails the strict local-request
                 // shape it is denied as routine, never frozen as an upload.
-                // Shell redirections (`< spec.json`, `> out`) are the shell's,
-                // not curl's: they feed or capture the request on this machine
-                // and can't add a destination, so the check skips them.
-                let destinations = options::without_redirections(args.iter().copied()).collect::<Vec<_>>();
+                // Shell redirections are NOT skipped here: the tokenizer drops
+                // quotes, so a quoted '<' or '>' would be indistinguishable from
+                // a real redirect and could hide an off-machine URL after it.
                 self.local_http_request().is_none()
-                    && !super::session_io::only_local_hive_destinations(program, &destinations)
+                    && !super::session_io::only_local_hive_destinations(program, &args)
                     && options::upload(program, &args)
             }
             _ => false,
