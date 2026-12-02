@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { GitDiff, Minus, Plus, Pulse, Square, SidebarSimple, MagnifyingGlass, X } from 'phosphor-svelte';
+  import { GearSix, GitDiff, Minus, Plus, Pulse, Square, SidebarSimple, MagnifyingGlass, X } from 'phosphor-svelte';
   import { shell } from '$lib/stores/shell';
   import { activeSession, serdeEnumVariantName, sessionDisplayName } from '$lib/stores/sessions';
   import { ui } from '$lib/stores/ui';
@@ -11,10 +11,12 @@
   import PreviewControl from '../session/PreviewControl.svelte';
   import SessionHeader from '../session/SessionHeader.svelte';
   import ViewModeSwitch from './ViewModeSwitch.svelte';
+  import SettingsDialog from './SettingsDialog.svelte';
   import { windowChrome } from './windowChrome';
 
   const chrome = windowChrome(typeof navigator === 'undefined' ? '' : navigator.userAgent);
   let modalOpen = $state(false);
+  let settingsOpen = $state(false);
   let windowError = $state('');
   let modalFocusTarget: HTMLButtonElement | null = null;
   const focusedAgent = $derived($activeSession?.agents.find((agent) => agent.id === ($ui.focusedAgentId || $ui.selectedAgentId)));
@@ -123,10 +125,11 @@
         label={`${panelLabel} (${shortcutLabel('J')})`} tooltip={panelLabel} shortcut={shortcutLabel('J')}
         onclick={() => layout.toggleRight()} aria-expanded={!$layout.rightCollapsed} />
     {/if}
+    <IconButton icon={GearSix} size="sm" label="Open settings" tooltip="Settings"
+      onclick={() => { rememberAppControlFocus(); settingsOpen = true; }} />
     <IconButton icon={MagnifyingGlass} size="sm"
       label={`Open command palette (${shortcutLabel('Shift+P')})`} tooltip="Open command palette"
       shortcut={shortcutLabel('Shift+P')} onclick={openPalette} />
-    <span class="actions-sep" aria-hidden="true"></span>
     <IconButton icon={Plus} size="sm" variant="primary" label="New hive" tooltip="New hive"
       onclick={() => shell.requestStartAction('hive')} />
   </div>
@@ -138,6 +141,7 @@
     </div>
   {/if}
 </header>
+<SettingsDialog open={settingsOpen} onclose={() => settingsOpen = false} />
 {#if windowError}<p class="window-error" role="status">{windowError}</p>{/if}
 
 <style>
@@ -172,7 +176,6 @@
   .shell-actions:not([inert]) :global(button) { pointer-events: auto; }
   .shell-actions[inert] { opacity: 0.5; }
   .shell-actions :global(svg), :global(.window-control svg) { pointer-events: none; }
-  .actions-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--line-strong); }
   .brand-mark :global(svg) { pointer-events: none; }
   .brand-mark { display: flex; }
   .brand-wordmark { flex: none; white-space: nowrap; color: var(--ink); font: 600 22px/1 var(--font-display); letter-spacing: .02em; }
@@ -194,5 +197,5 @@
   .window-error { position: fixed; top: var(--toolbar-height); right: 8px; z-index: 113; margin: 0; padding: 8px; background: var(--surface-overlay); color: var(--text-primary); }
 
   @media (max-width: 900px) { .agent-name, .separator { display: none; } }
-  @media (forced-colors: active) { .title-bar { border-bottom: 1px solid CanvasText; } .actions-sep { background: CanvasText; } .window-controls :global(.window-control:hover) { background: Highlight; color: HighlightText; } }
+  @media (forced-colors: active) { .title-bar { border-bottom: 1px solid CanvasText; } .window-controls :global(.window-control:hover) { background: Highlight; color: HighlightText; } }
 </style>

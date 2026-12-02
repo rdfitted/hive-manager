@@ -74,7 +74,7 @@
   }
   .sidebar-rail :global(.lattice-icon-button:hover:not(:disabled)) { border-color: var(--line-strong); background: var(--well); }
   .sidebar-rail :global(.lattice-icon-button[aria-pressed='true']) { border-color: var(--line-strong); background: var(--glass-strong); }
-  .sidebar-rail :global(.lattice-icon-button:last-child) { border-style: dashed; border-color: var(--line-strong); background: transparent; }
+  .sidebar-rail :global(.lattice-icon-button:last-child) { border-style: dashed; border-color: var(--line-strong); background: var(--wash); }
   .session-tile { display: grid; grid-template: 1fr 1fr / 1fr 1fr; gap: 2px; width: 30px; height: 30px; }
   .session-tile-dot { border-radius: 2px; background: color-mix(in srgb, var(--ink) 12%, transparent); }
   .session-tile-dot[data-state='running'] { background: var(--tone-info); }

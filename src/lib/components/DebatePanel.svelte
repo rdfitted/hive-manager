@@ -378,7 +378,6 @@
     padding: 12px;
     background: color-mix(in srgb, var(--status-error) 12%, transparent);
     color: var(--status-error);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 25%, transparent);
     border-radius: var(--radius-sm);
     font-size: 13px;
   }
@@ -589,7 +588,6 @@
     align-items: center;
     /* Captured-PR banner intentionally uses a success-state surface. */
     background: color-mix(in srgb, var(--status-success) 10%, var(--surface));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-success) 20%, transparent);
     border-radius: var(--radius-md);
     padding: 16px;
     gap: 16px;

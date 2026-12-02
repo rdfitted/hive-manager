@@ -121,8 +121,9 @@
   </ol>
 
   <!-- Notes are informational (resolution details, effort annotations). They
-       stay in the API response for diagnostics but are not shown on the launch
-       screen: only warnings, which need the operator to act, are rendered. -->
+       stay in the API response for diagnostics but are not shown here: only
+       warnings, which need the operator to act, are rendered. The launch screen
+       shows a one-line notice pointing here when any exist. -->
   {#if effectivePreferences && effectivePreferences.warnings.length > 0}
     <ul class="preference-warnings lattice-forced-colors-boundary" aria-label="Model preference warnings">
       {#each effectivePreferences.warnings as warning}
@@ -282,7 +283,6 @@
 
   .preference-warnings {
     padding: 6px 8px;
-    border: 1px solid color-mix(in srgb, var(--status-warning) 38%, var(--line));
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--status-warning) 10%, transparent);
     color: var(--status-warning);

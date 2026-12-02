@@ -57,7 +57,7 @@
                       <input data-launch-owned
                         type="text"
                         class="card-title-input lattice-input"
-                        style="font-size: 12px; opacity: 0.8; font-weight: normal; width: 100%; border-bottom: 1px dashed color-mix(in srgb, var(--text-primary) 10%, transparent);"
+                        style="font-size: 12px; opacity: 0.8; font-weight: normal; width: 100%;"
                         bind:value={debateDebaters[i].stance}
                         placeholder="Stance (optional, e.g. Pro / Con)"
                       />

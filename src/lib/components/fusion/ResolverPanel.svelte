@@ -205,7 +205,6 @@
         border-radius: var(--radius-md);
         /* Semantic error treatment intentionally remains state-tinted. */
         background: color-mix(in srgb, var(--status-error) 12%, transparent);
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 30%, transparent);
         color: var(--status-error);
         text-align: center;
     }

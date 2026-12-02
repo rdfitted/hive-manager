@@ -69,11 +69,11 @@
     }
 
     .summary-item.pass {
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-success) 20%, transparent);
+        background: color-mix(in srgb, var(--status-success) 8%, var(--surface));
     }
 
     .summary-item.fail {
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 20%, transparent);
+        background: color-mix(in srgb, var(--status-error) 8%, var(--surface));
     }
 
     .count {
@@ -105,7 +105,6 @@
 
     .failure-item {
         background: color-mix(in srgb, var(--status-error) 5%, transparent);
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 10%, transparent);
         border-radius: var(--radius-lg);
         padding: 8px;
     }

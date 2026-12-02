@@ -266,7 +266,7 @@
 
   .verdict-comparison.disagreement,
   .criterion-item.disagreement {
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-warning) 32%, transparent);
+    background: color-mix(in srgb, var(--status-warning) 8%, transparent);
   }
 
   .verdict-card {
@@ -311,12 +311,14 @@
     padding: 10px;
     border-radius: var(--radius-md);
     background: color-mix(in srgb, var(--status-error) 5%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 10%, transparent);
   }
 
   .criterion-item.passed {
     background: color-mix(in srgb, var(--status-success) 5%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-success) 10%, transparent);
+  }
+
+  .criterion-item.passed.disagreement {
+    background: color-mix(in srgb, var(--status-warning) 8%, transparent);
   }
 
   .criterion-results {

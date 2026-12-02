@@ -196,7 +196,6 @@
 
   .tree-row.selected {
     background: var(--glass-strong);
-    box-shadow: inset 0 0 0 1px var(--line);
   }
 
   /* The disclosure is a small glyph, not a full control-height button. */

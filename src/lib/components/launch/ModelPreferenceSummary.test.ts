@@ -210,7 +210,7 @@ function renderDeferredLaunch(...requests: Promise<Response>[]) {
     props: { show: true, defaultProjectPath: 'D:/code/hive-project' },
     events: { launchHive, launchSolo },
   });
-  const summary = () => view.getByRole('region', { name: 'Model preferences' });
+  const preferenceState = () => view.container.querySelector('.launch-content')?.getAttribute('data-model-preferences');
   const choosePreset = async (id: string) => {
     const preset = view.getByLabelText('Preset');
     await waitFor(() => expect(preset.querySelector(`option[value="${id}"]`)).toBeTruthy());
@@ -219,7 +219,7 @@ function renderDeferredLaunch(...requests: Promise<Response>[]) {
   const launchedTuples = () => launchHive.mock.lastCall?.[0].detail.workers.map(
     ({ cli, model, flags }: { cli: string; model: string; flags: string[] }) => ({ cli, model, flags }),
   );
-  return { ...view, fetchMock, launchHive, launchSolo, summary, choosePreset, launchedTuples };
+  return { ...view, fetchMock, launchHive, launchSolo, preferenceState, choosePreset, launchedTuples };
 }
 
 function fixtureTuples(fixture = modelPreferencesContractFixture) {
@@ -255,7 +255,10 @@ describe('LaunchDialog preference request and generated rows', () => {
     const request = deferredResponse();
     const view = renderDeferredLaunch(request.promise);
     request.reject(new Error('fixture offline'));
-    await waitFor(() => expect(view.summary().textContent).toContain('(offline fallback)'));
+    await waitFor(() => expect(view.preferenceState()).toBe('offline'));
+    // The summary lives in Settings; the launch screen only points there.
+    expect(view.queryByRole('region', { name: 'Model preferences' })).toBeNull();
+    expect(view.getByText(/Model preferences are unavailable/).textContent).toContain('Open Settings');
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchHive).toHaveBeenCalledOnce();
     expect(view.launchedTuples()?.[0]).toEqual({ cli: 'antigravity', model: 'gemini-4-carbon-high', flags: [] });
@@ -266,7 +269,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     const view = renderDeferredLaunch(request.promise);
     if (timing === 'before') await view.choosePreset(queenOnlyTemplate.id);
     request.resolve(jsonResponse(modelPreferencesContractFixture));
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     if (timing === 'after') await view.choosePreset(queenOnlyTemplate.id);
 
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
@@ -284,7 +287,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     expect(view.launchedTuples()).toEqual(authored);
 
     request.resolve(jsonResponse(modelPreferencesContractFixture));
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     await fireEvent.click(launch);
     expect(view.launchHive).toHaveBeenCalledTimes(2);
     expect(view.launchedTuples()).toEqual(authored);
@@ -355,7 +358,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     expect(view.launchedTuples()).toEqual([tuple]);
 
     request.resolve(jsonResponse(modelPreferencesContractFixture));
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     await fireEvent.click(smoke);
     expect(view.launchHive).toHaveBeenCalledTimes(2);
     expect(view.launchedTuples()).toEqual([tuple]);
@@ -364,7 +367,7 @@ describe('LaunchDialog preference request and generated rows', () => {
   it('refreshes generated slots on reopen and preserves an edited sibling', async () => {
     const next = deferredResponse();
     const view = renderDeferredLaunch(Promise.resolve(jsonResponse(modelPreferencesContractFixture)), next.promise);
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     await fireEvent.change(view.getByLabelText('Workers'), { target: { value: '2' } });
     await fireEvent.click(view.getByRole('button', { name: 'Advanced' }));
     const rowLabel = view.container.querySelector<HTMLInputElement>('#launch-principal-1-label')!;
@@ -376,7 +379,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     fixtureB.defaultLineup[0] = { ...fixtureB.defaultLineup[0], cli: 'codex', model: 'gpt-6.2-sol', flags: ['-c', 'model_reasoning_effort="high"'] };
     fixtureB.defaultLineup[1] = { ...fixtureB.defaultLineup[1], model: 'gemini-4-carbon-high' };
     next.resolve(jsonResponse(fixtureB));
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchedTuples()).toEqual(fixtureTuples(fixtureB).slice(0, 2));
     expect(view.launchHive.mock.lastCall?.[0].detail.workers[1].label).toBe('My edited principal');
@@ -390,12 +393,12 @@ describe('LaunchDialog preference request and generated rows', () => {
     await view.rerender({ show: true });
 
     current.resolve(jsonResponse(modelPreferencesContractFixture));
-    await waitFor(() => expect(view.summary().getAttribute('aria-busy')).toBe('false'));
+    await waitFor(() => expect(view.preferenceState()).not.toMatch(/^(loading|idle)$/));
     previous.resolve(jsonResponse(modelPreferencesBuiltinMissingFixture));
     await previous.promise;
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchedTuples()).toEqual(fixtureTuples());
-    expect(view.summary().textContent).toContain(modelPreferencesContractFixture.source.path);
+    expect(view.preferenceState()).toBe('file');
   });
 });
 
@@ -423,10 +426,7 @@ describe('LaunchDialog model preferences integration', () => {
       events: { launchHive },
     });
 
-    await waitFor(() => {
-      expect(view.getByRole('region', { name: 'Model preferences' }).textContent)
-        .toContain('C:\\Users\\RDuff\\.claude\\model-preferences.json');
-    });
+    await waitFor(() => expect(view.container.querySelector('.launch-content')?.getAttribute('data-model-preferences')).toBe('file'));
 
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(launchHive).toHaveBeenCalledTimes(1);
@@ -457,10 +457,7 @@ describe('LaunchDialog model preferences integration', () => {
       events: { launchHive },
     });
 
-    await waitFor(() => {
-      expect(view.getByRole('region', { name: 'Model preferences' }).textContent)
-        .toContain('built-in defaults');
-    });
+    await waitFor(() => expect(view.container.querySelector('.launch-content')?.getAttribute('data-model-preferences')).toBe('offline'));
 
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(launchHive).toHaveBeenCalledTimes(1);

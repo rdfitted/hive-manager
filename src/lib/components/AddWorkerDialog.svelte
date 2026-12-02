@@ -383,7 +383,6 @@
     /* Semantic validation alert, not a reusable structural surface. */
     padding: 10px 12px;
     background: rgba(var(--rgb-error), 0.1);
-    box-shadow: inset 0 0 0 1px rgba(var(--rgb-error), 0.4);
     color: var(--status-error);
     border-radius: var(--radius-sm);
     font-size: 13px;

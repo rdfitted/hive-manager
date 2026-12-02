@@ -123,6 +123,31 @@ describe('TitleBar', () => {
     expect(get(shell).startAction!.id).toBeGreaterThan(before);
   });
 
+  it('opens model preferences in a settings popup from the gear, closes it, and returns focus', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'offline' }), { status: 503 })));
+    try {
+      const view = render(TitleBar);
+      const gear = view.getByRole('button', { name: 'Open settings' });
+      expect(view.queryByRole('region', { name: 'Model preferences' })).toBeNull();
+
+      gear.focus();
+      await fireEvent.click(gear);
+      const dialog = await view.findByRole('dialog', { name: 'Settings' });
+      const summary = within(dialog).getByRole('region', { name: 'Model preferences' });
+      await waitFor(() => expect(summary.getAttribute('aria-busy')).toBe('false'));
+      await fireEvent.click(within(dialog).getByRole('button', { name: 'Close settings' }));
+      await waitFor(() => expect(view.queryByRole('dialog', { name: 'Settings' })).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(gear));
+
+      await fireEvent.click(gear);
+      await view.findByRole('dialog', { name: 'Settings' });
+      await fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      await waitFor(() => expect(view.queryByRole('dialog', { name: 'Settings' })).toBeNull());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps drag targets on passive surfaces and off every interactive descendant', () => {
     const view = render(TitleBar);
     const bar = view.getByRole('banner');
