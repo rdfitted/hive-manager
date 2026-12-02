@@ -25,6 +25,7 @@ describe('LaunchComposer controls', () => {
     expect(normal, 'normal-color editor focus outline declaration').toMatch(/textarea:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);[^}]*outline-offset:\s*2px;/);
     // Borderless: the card no longer lights an accent border on focus.
     expect(normal).not.toContain('.composer-input:focus-within { border-color: var(--accent); }');
+    expect(normal).toContain('.landing .composer-input:has(textarea:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }');
     expect(forced).toContain('textarea:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }');
   });
   it('keeps every configuration chip and action inside the card after the editor', async () => {

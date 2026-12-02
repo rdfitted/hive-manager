@@ -363,7 +363,7 @@
     align-items: center;
     padding: 8px 12px;
     /* Full-width semantic error strip intentionally remains state-adjacent chrome. */
-    background: var(--surface);
+    background: color-mix(in srgb, var(--status-error) 10%, var(--surface));
     color: var(--status-error);
     font-size: 12px;
   }

@@ -256,6 +256,9 @@ describe('LaunchDialog preference request and generated rows', () => {
     const view = renderDeferredLaunch(request.promise);
     request.reject(new Error('fixture offline'));
     await waitFor(() => expect(view.preferenceState()).toBe('offline'));
+    // The summary lives in Settings; the launch screen only points there.
+    expect(view.queryByRole('region', { name: 'Model preferences' })).toBeNull();
+    expect(view.getByText(/Model preferences are unavailable/).textContent).toContain('Open Settings');
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchHive).toHaveBeenCalledOnce();
     expect(view.launchedTuples()?.[0]).toEqual({ cli: 'antigravity', model: 'gemini-4-carbon-high', flags: [] });
@@ -395,6 +398,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     await previous.promise;
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchedTuples()).toEqual(fixtureTuples());
+    expect(view.preferenceState()).toBe('file');
   });
 });
 

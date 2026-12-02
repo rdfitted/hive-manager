@@ -555,3 +555,15 @@
       grid-template-columns: 1fr;
     }
   }
+
+.preference-notice[data-launch-owned] {
+    margin: 10px 0 0;
+    padding: 8px 12px;
+    border-radius: var(--control-radius);
+    background: color-mix(in srgb, var(--status-warning) 10%, transparent);
+    color: var(--status-warning);
+    font-size: 12px;
+  }
+@media (forced-colors: active) {
+  .preference-notice[data-launch-owned] { border: 1px solid CanvasText; color: CanvasText; }
+}

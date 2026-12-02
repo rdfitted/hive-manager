@@ -214,5 +214,5 @@
   .chat-composer > :global(.composer-wrap:first-child) { margin-top: 2px; }
   .feed-error { margin: 0 10px 8px; padding: var(--space-2) var(--space-3); border-radius: var(--control-radius); background: rgba(236,221,165,.10); color: var(--chat-text); font-size: var(--text-small); }
   .empty-chat { margin: 0; color: var(--ink-dim); }
-  @media (forced-colors: active) { .user-message, .message[data-sender] { border: 1px solid CanvasText; } .chat-pane :global(.markdown-blocks), .live-activity, .sender-label { color: CanvasText; } }
+  @media (forced-colors: active) { .user-message, .message[data-sender], .message[aria-label='Approval decision'], .message[aria-label='Agent error'], .feed-error { border: 1px solid CanvasText; } .chat-pane :global(.markdown-blocks), .live-activity, .sender-label { color: CanvasText; } }
 </style>

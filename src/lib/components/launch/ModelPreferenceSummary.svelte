@@ -121,8 +121,9 @@
   </ol>
 
   <!-- Notes are informational (resolution details, effort annotations). They
-       stay in the API response for diagnostics but are not shown on the launch
-       screen: only warnings, which need the operator to act, are rendered. -->
+       stay in the API response for diagnostics but are not shown here: only
+       warnings, which need the operator to act, are rendered. The launch screen
+       shows a one-line notice pointing here when any exist. -->
   {#if effectivePreferences && effectivePreferences.warnings.length > 0}
     <ul class="preference-warnings lattice-forced-colors-boundary" aria-label="Model preference warnings">
       {#each effectivePreferences.warnings as warning}

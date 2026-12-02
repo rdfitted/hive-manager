@@ -317,6 +317,10 @@
     background: color-mix(in srgb, var(--status-success) 5%, transparent);
   }
 
+  .criterion-item.passed.disagreement {
+    background: color-mix(in srgb, var(--status-warning) 8%, transparent);
+  }
+
   .criterion-results {
     display: flex;
     flex-wrap: wrap;

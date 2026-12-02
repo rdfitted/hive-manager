@@ -493,6 +493,13 @@
     outline: none;
   }
 
+  /* Borderless: the card no longer lights an edge on focus, so keyboard focus
+     draws the shared focus outline around the composer card. */
+  .composer-wrap:has(.composer:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
   .has-toolbar .composer {
     min-height: 22px;
   }

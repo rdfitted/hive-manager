@@ -885,7 +885,7 @@
     min-height: 0;
   }
   .terminal-item:global(.lattice-panel--active) {
-    background: var(--well);
+    background: color-mix(in srgb, var(--accent) 6%, var(--well));
     border-color: var(--line-strong);
   }
   .terminal-item.attention-column {

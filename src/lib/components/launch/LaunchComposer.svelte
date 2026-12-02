@@ -210,6 +210,8 @@
   textarea:focus { border: 0; outline: none; box-shadow: none; }
   textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .landing textarea:focus-visible { outline: none; }
+  /* Borderless: on the landing card the focus outline wraps the card, not the bare textarea. */
+  .landing .composer-input:has(textarea:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
   .composer-send { flex-shrink: 0; min-height: 32px; border: 1px solid transparent; border-radius: var(--control-radius); background: var(--accent); color: var(--on-accent); }
   .composer-send:hover:enabled { background: var(--accent); }
   .landing .composer-send { width: 28px; min-height: 28px; height: 28px; padding: 0; border-radius: var(--radius-full); color: var(--accent-ink); }
@@ -244,9 +246,9 @@
   .landing .launch-chip { flex-direction: row; align-items: center; gap: 2px; }
   .landing .launch-chip > span { color: var(--ink-dim); font-size: 11.5px; }
   .landing .launch-chip select { height: 26px; min-height: 26px; padding: 0 20px 0 6px; border-color: transparent; border-radius: 13px; background-color: transparent; color: var(--ink-muted); font-size: 11.5px; }
-  .landing .launch-chip select:hover:enabled { border-color: var(--line-strong); color: var(--ink); }
+  .landing .launch-chip select:hover:enabled { background-color: var(--wash-strong); color: var(--ink); }
   .landing .preset-chip { flex: 0 1 15rem; }
-  .landing .qa-chip { min-height: 26px; padding: 0 10px; border-radius: 13px; --lattice-btn-ring: var(--line-strong); background: transparent; color: var(--ink-muted); font-size: 11.5px; }
+  .landing .qa-chip { min-height: 26px; padding: 0 10px; border-radius: 13px; --lattice-btn-ring: transparent; background: var(--wash-strong); color: var(--ink-muted); font-size: 11.5px; }
   .landing .qa-chip[aria-pressed='true'] { --lattice-btn-ring: transparent; background: var(--accent-bg); color: var(--accent); }
   @container launch-composer (max-width: 26rem) {
     .mode-pills { display: none; }
@@ -261,7 +263,7 @@
   .landing .composer-actions { justify-content: flex-end; gap: 6px; margin-top: -2px; }
   .project-pill { min-width: 0; max-width: 16rem; min-height: 28px; height: 28px; margin-right: auto; margin-left: -6px; padding: 0 12px 0 10px; gap: 7px; border-radius: 14px; color: var(--ink-muted); font-size: 12.5px; }
   .project-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .landing .smoke { min-height: 28px; padding: 0 12px; border-radius: 14px; --lattice-btn-ring: var(--line-strong); background: transparent; font-size: 12.5px; }
+  .landing .smoke { min-height: 28px; padding: 0 12px; border-radius: 14px; --lattice-btn-ring: transparent; background: var(--wash-strong); font-size: 12.5px; }
   .hint { margin: 0; color: var(--ink-muted); font-size: var(--text-small); }
   /* Kept for assistive technology and the control tooltips, off the landing surface. */
   .landing .quiet-hint, .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

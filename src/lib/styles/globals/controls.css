@@ -94,7 +94,7 @@
 .lattice-btn--success {
   --lattice-btn-tone: var(--status-success);
   --lattice-btn-tone-rgb: var(--rgb-success);
-  --lattice-btn-ring: color-mix(in srgb, var(--status-success) 32%, transparent);
+  --lattice-btn-ring: transparent;
   color: var(--status-success);
   background-color: rgba(var(--rgb-success), 0.1);
 }
@@ -107,7 +107,7 @@
 .lattice-btn--warning {
   --lattice-btn-tone: var(--status-warning);
   --lattice-btn-tone-rgb: var(--rgb-warning);
-  --lattice-btn-ring: color-mix(in srgb, var(--status-warning) 32%, transparent);
+  --lattice-btn-ring: transparent;
   color: var(--status-warning);
   background-color: rgba(var(--rgb-warning), 0.1);
 }
@@ -132,7 +132,7 @@
 .lattice-btn.lattice-btn--dashed {
   --lattice-btn-ring: transparent;
   border: 1px dashed var(--edge-control-hover);
-  background-color: transparent;
+  background-color: var(--wash-strong);
 }
 
 .lattice-btn--compact {
@@ -290,6 +290,7 @@
 
 .lattice-selectable:hover:where(:not(:disabled):not(:has(:disabled)):not([aria-disabled="true"]):not([aria-busy="true"])) {
   border-color: var(--edge-control-hover);
+  background-color: var(--wash-strong);
 }
 
 .lattice-selectable.lattice-selectable--selected,
@@ -311,7 +312,8 @@
   font-size: var(--text-small);
   min-height: var(--control-height);
   box-sizing: border-box;
-  background-color: var(--input);
+  /* Borderless: a field parts from the canvas by fill, not an edge. */
+  background-color: var(--surface-raised);
   color: var(--text-primary);
   border: 1px solid var(--edge-control);
   border-radius: var(--control-radius);
