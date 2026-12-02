@@ -191,9 +191,10 @@ describe('soft control edges', () => {
     expect(tokens['--edge-control']).toBe('var(--line)');
     expect(tokens['--edge-control-hover']).toBe('var(--line-strong)');
   });
-  it.each(palettes)('keeps the $name hairlines translucent', ({ tokens: palette }) => {
-    expect(palette['--line']).toMatch(/,\s*\.1\)$/);
-    expect(palette['--line-strong']).toMatch(/,\s*\.2\)$/);
+  // Borderless (0.78): every palette parts surfaces by tone, not a hairline.
+  it.each(palettes)('keeps the $name hairlines transparent', ({ tokens: palette }) => {
+    expect(palette['--line']).toBe('transparent');
+    expect(palette['--line-strong']).toBe('transparent');
   });
   it('keeps the keyboard focus outline on shared controls', () => {
     const controls = readFileSync('src/lib/styles/globals/controls.css', 'utf8');

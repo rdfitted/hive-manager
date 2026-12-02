@@ -7,7 +7,6 @@
   import { createEventDispatcher, onDestroy } from 'svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { fetchCliHealth, type CliHealthMap } from './AgentConfigEditor.svelte';
-  import ModelPreferenceSummary from './launch/ModelPreferenceSummary.svelte';
   import { routeFusionTemplateCells } from './templates/templateLaunch';
   import LaunchComposer from './launch/LaunchComposer.svelte';
   import type { AgentConfig, DebateDebaterConfig, DebateLaunchConfig, DelegationMode, FusionLaunchConfig, FusionVariantConfig, HiveLaunchConfig, QaWorkerConfig, ResearchLaunchConfig, SoloLaunchConfig, WorkerRole } from '$lib/stores/sessions';
@@ -737,7 +736,7 @@
 </script>
 
 {#snippet content()}
-  <div data-launch-owned class="launch-content">
+  <div data-launch-owned class="launch-content" data-model-preferences={modelPreferencesLoading ? 'loading' : modelPreferencesError ? 'offline' : modelPreferences ? modelPreferences.source.kind : 'idle'}>
     {#if presentation === 'inline'}
       <div data-launch-owned class="launch-lockup">
         <span data-launch-owned aria-hidden="true"><HiveMark title="Hive" size={58} /></span>
@@ -809,9 +808,6 @@
           onsmoke={handleSmokeTest}
           oncancel={presentation === 'inline' ? undefined : handleClose}
         />
-    {/if}
-    {#if mode === 'hive'}
-      <ModelPreferenceSummary preferences={modelPreferences} loading={modelPreferencesLoading} error={modelPreferencesError} />
     {/if}
   </div>
 {/snippet}

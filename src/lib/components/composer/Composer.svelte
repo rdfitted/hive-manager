@@ -474,9 +474,6 @@
     transition: border-color var(--motion-ui);
   }
 
-  .composer-wrap:focus-within {
-    border-color: var(--accent);
-  }
 
   .composer-toolbar {
     padding-top: 6px;

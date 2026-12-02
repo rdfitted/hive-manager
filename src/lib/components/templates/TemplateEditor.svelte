@@ -259,14 +259,12 @@
         background: var(--accent-tint);
         padding: 6px 10px;
         border-radius: var(--radius-sm);
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
     }
 
     .error-banner {
         padding: 10px 12px;
         border-radius: var(--radius-sm);
         background: color-mix(in srgb, var(--status-error) 12%, transparent);
-        box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-error) 35%, transparent);
         color: var(--status-error);
         font-size: 12px;
     }

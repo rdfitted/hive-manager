@@ -282,7 +282,6 @@
 
   .preference-warnings {
     padding: 6px 8px;
-    border: 1px solid color-mix(in srgb, var(--status-warning) 38%, var(--line));
     border-radius: var(--radius-sm);
     background: color-mix(in srgb, var(--status-warning) 10%, transparent);
     color: var(--status-warning);

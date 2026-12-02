@@ -70,7 +70,7 @@
 .lattice-btn--danger {
   --lattice-btn-tone: var(--status-error);
   --lattice-btn-tone-rgb: var(--rgb-error);
-  --lattice-btn-ring: color-mix(in srgb, var(--status-error) 32%, transparent);
+  --lattice-btn-ring: transparent;
   color: var(--status-error);
   background-color: var(--danger-tint);
 }

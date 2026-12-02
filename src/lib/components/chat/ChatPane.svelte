@@ -191,9 +191,9 @@
   .message :global(p) { max-width: 68ch; }
   .user-message { align-self: flex-end; width: fit-content; max-width: 85%; padding: 8px 13px; border: 1px solid var(--line); border-radius: 13px 13px 3px 13px; background: var(--glass-strong); }
   /* A Queen directive is a ruling-style card in the one accent. */
-  .message[data-sender='queen'] { align-self: flex-start; max-width: min(100%, 560px); padding: 9px 13px 10px; border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); border-radius: var(--radius-lg); background: var(--accent-bg); }
+  .message[data-sender='queen'] { align-self: flex-start; max-width: min(100%, 560px); padding: 9px 13px 10px; border-radius: var(--radius-lg); background: var(--accent-bg); }
   .sender-label { display: block; margin-bottom: 3px; color: var(--accent); font: 500 15px/1.25 var(--font-display); }
-  .message[aria-label='Approval decision'], .message[aria-label='Agent error'] { padding: 9px 13px 10px; border: 1px solid var(--status-warning); border-radius: var(--radius-lg); background: rgba(236,221,165,.10); }
+  .message[aria-label='Approval decision'], .message[aria-label='Agent error'] { padding: 9px 13px 10px; border-radius: var(--radius-lg); background: rgba(236,221,165,.10); }
   .message[aria-label='Approval decision'] strong, .message[aria-label='Agent error'] strong { display: block; margin-bottom: 3px; color: var(--status-warning); font: 500 15px/1.25 var(--font-display); }
   .message p { margin: 0; white-space: pre-wrap; }
   .message .clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; line-clamp: 6; overflow: hidden; }
@@ -212,7 +212,7 @@
   .chat-composer { flex: 0 0 auto; }
   .chat-composer > :global(.composer-wrap) { margin: 0 10px 10px; }
   .chat-composer > :global(.composer-wrap:first-child) { margin-top: 2px; }
-  .feed-error { margin: 0 10px 8px; padding: var(--space-2) var(--space-3); border: 1px solid var(--status-warning); border-radius: var(--control-radius); background: rgba(236,221,165,.10); color: var(--chat-text); font-size: var(--text-small); }
+  .feed-error { margin: 0 10px 8px; padding: var(--space-2) var(--space-3); border-radius: var(--control-radius); background: rgba(236,221,165,.10); color: var(--chat-text); font-size: var(--text-small); }
   .empty-chat { margin: 0; color: var(--ink-dim); }
   @media (forced-colors: active) { .user-message, .message[data-sender] { border: 1px solid CanvasText; } .chat-pane :global(.markdown-blocks), .live-activity, .sender-label { color: CanvasText; } }
 </style>

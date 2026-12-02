@@ -123,6 +123,19 @@ describe('TitleBar', () => {
     expect(get(shell).startAction!.id).toBeGreaterThan(before);
   });
 
+  it('opens model preferences in a settings popup from the gear, not on the launch screen', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'offline' }), { status: 503 })));
+    const view = render(TitleBar);
+    expect(view.queryByRole('region', { name: 'Model preferences' })).toBeNull();
+    await fireEvent.click(view.getByRole('button', { name: 'Open settings' }));
+    const dialog = await view.findByRole('dialog', { name: 'Settings' });
+    const summary = within(dialog).getByRole('region', { name: 'Model preferences' });
+    await waitFor(() => expect(summary.getAttribute('aria-busy')).toBe('false'));
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Close settings' }));
+    await waitFor(() => expect(view.queryByRole('dialog', { name: 'Settings' })).toBeNull());
+    vi.unstubAllGlobals();
+  });
+
   it('keeps drag targets on passive surfaces and off every interactive descendant', () => {
     const view = render(TitleBar);
     const bar = view.getByRole('banner');
