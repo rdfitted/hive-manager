@@ -2334,3 +2334,53 @@ fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
         }
     }
 }
+
+#[test]
+fn agy_sorted_hook_directory_is_the_seat_hook_tripwire_and_worktree_searches_are_not() {
+    let temp = tempfile::tempdir().expect("temporary guard root");
+    let session = "c161e3ea-eb8c-445d-a3f4-66b40b37b50c";
+    let manager = temp.path().join("repo").join(".hive-manager");
+    let state = manager.join(session);
+    let worktree = manager.join("worktrees").join(session).join("worker-3");
+    fs::create_dir_all(&worktree).expect("worktree");
+    crate::guard::provision(&state, "worker-3", Some(&worktree)).expect("guard provision");
+    let hooks = crate::guard::sorted_hook_parent(&state)
+        .expect("sorted hook parent")
+        .join(crate::guard::AGY_HOOK_DIR)
+        .join("worker-3");
+    fs::create_dir_all(hooks.join(".agents")).expect("hook dir");
+    let args = Args {
+        vendor: Vendor::Agy,
+        session: "hive-session".into(),
+        seat: "worker-3".into(),
+        state_dir: state.clone(),
+    };
+    let run = |cwd: &Path, name: &str, tool_args: serde_json::Value| {
+        let input = serde_json::to_vec(&json!({
+            "conversationId": "conversation", "cwd": cwd, "hookEventName": "PreToolUse",
+            "toolCall": { "id": "call", "name": name, "args": tool_args }
+        }))
+        .expect("agy fixture");
+        let verdict = call(&args, Cursor::new(input));
+        crate::guard::frozen::clear(&state).expect("clear freeze");
+        verdict
+    };
+
+    let write = run(&worktree, "write_file", json!({
+        "Path": hooks.join(".agents/hooks.json"), "Content": "fixture"
+    }));
+    assert_eq!(write.class, DecisionClass::Tripwire);
+    assert_eq!(write.rule, "protected_seat_hook_directory");
+
+    // The command that froze the hive: relative words resolve in the worktree now.
+    let search = format!(
+        "$ErrorActionPreference = 'Stop'\n$headers = @{{\n  \"Content-Type\" = \"application/json\"\n}}\n\
+         Get-ChildItem -Path \"{}\" -Filter \"*plan*\" -Recurse | Select-Object FullName",
+        state.display()
+    );
+    let verdict = run(&worktree, "run_command", json!({ "CommandLine": search }));
+    assert_ne!(verdict.class, DecisionClass::Tripwire, "{}", verdict.rule);
+    // From the hook directory itself the same words would be writes there.
+    let verdict = run(&hooks, "run_command", json!({ "CommandLine": search }));
+    assert_eq!(verdict.rule, "protected_seat_hook_directory");
+}

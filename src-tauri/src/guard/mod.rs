@@ -28,6 +28,20 @@ pub use ledger::{DecisionClass, DecisionRow, DecisionScope, GuardDecision};
 pub const DEFAULT_POLICY: &str = include_str!("policy.default.toml");
 pub const POLICY_FILE: &str = "guard-policy.toml";
 pub const HOOK_DIR: &str = "guard-hooks";
+/// agy runs every shell command in its alphabetically first workspace (agy 1.5.x,
+/// checked 2026-12-02), and a guarded agy seat has two: its cwd and its hook
+/// directory. Under the session state dir the hook directory sorts first (a hex
+/// session id sorts before `worktrees`), so every hive seat ran its commands in
+/// its own protected hook directory. Beside the session's worktrees, this name
+/// sorts after every seat worktree.
+pub const AGY_HOOK_DIR: &str = "zz-guard-hooks";
+
+/// `<project>/.hive-manager/worktrees/<session>` for the session state dir
+/// `<project>/.hive-manager/<session>`: the parent of [`AGY_HOOK_DIR`].
+pub fn sorted_hook_parent(state_dir: &Path) -> Option<PathBuf> {
+    let session = state_dir.file_name()?;
+    Some(state_dir.parent()?.join("worktrees").join(session))
+}
 const SEAT_DIR: &str = "guard-seats";
 const SOLO_MILESTONE_SEAT: &str = "solo-milestone-seat";
 const MODE_ENV: &str = "HIVE_TOOL_GUARD";

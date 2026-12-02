@@ -804,6 +804,19 @@ mod tests {
             assert_eq!(settings["trustedWorkspaces"], serde_json::json!(expected));
             let hook = Path::new(&flags[3]).join(".agents/hooks.json");
             assert!(hook.is_file());
+            let expected_root = if worktree.is_some() {
+                project.join(".hive-manager").join("worktrees").join(base.session)
+                    .join(crate::guard::AGY_HOOK_DIR).join(seat)
+            } else {
+                state_dir.join(crate::guard::HOOK_DIR).join(seat)
+            };
+            assert_eq!(Path::new(&flags[3]), expected_root);
+            // agy runs shell commands in its alphabetically first workspace, which
+            // must be the seat's cwd, never its protected hook directory.
+            assert!(
+                cwd.to_string_lossy().to_lowercase() < flags[3].to_lowercase(),
+                "{} must sort before {}", cwd.display(), flags[3]
+            );
             #[cfg(windows)]
             {
                 let mut permissions = hook.metadata().unwrap().permissions();

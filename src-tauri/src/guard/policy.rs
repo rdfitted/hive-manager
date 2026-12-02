@@ -607,6 +607,9 @@ impl PathPattern {
             }
             Self::SeatHookDirectory => target.either(|path| {
                 within_protected(path, &context.identity.state_dir.join(super::HOOK_DIR))
+                    || super::sorted_hook_parent(context.identity.state_dir).is_some_and(|parent| {
+                        within_protected(path, &parent.join(super::AGY_HOOK_DIR))
+                    })
             }),
             Self::HookSettings => target.either(|path| hook_settings(path, seat)),
             Self::Credential => target.either(|path| {
