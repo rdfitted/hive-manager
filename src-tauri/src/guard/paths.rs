@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) struct Target {
+    raw: String,
     spelling: PathBuf,
     requested: Option<PathBuf>,
     resolved: Option<PathBuf>,
@@ -26,10 +27,15 @@ impl Target {
         let requested = requested_spelling(&spelling, seat).ok();
         let resolved = physical_path(&candidate).ok();
         Ok(Self {
+            raw: raw.to_owned(),
             spelling,
             requested,
             resolved,
         })
+    }
+
+    pub fn raw(&self) -> &str {
+        &self.raw
     }
 
     pub fn either(&self, predicate: impl Fn(&Path) -> bool) -> bool {
@@ -80,6 +86,7 @@ impl Target {
         let candidate = cwd.join(spelling);
         let spelling = lexical(&candidate).unwrap_or(candidate);
         Self {
+            raw: raw.to_owned(),
             requested: requested_spelling(&spelling, seat).ok(),
             spelling,
             resolved: None,

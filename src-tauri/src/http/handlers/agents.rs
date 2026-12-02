@@ -226,6 +226,7 @@ pub async fn send_agent_input(
     let manager = Arc::clone(&state.injection_manager);
     let injection_session_id = session_id.clone();
     let injection_agent_id = agent_id.clone();
+    let input_text = req.input.clone();
     let injection_result = tokio::task::spawn_blocking(move || {
         manager.read().operator_inject(
             &injection_session_id,
@@ -236,19 +237,44 @@ pub async fn send_agent_input(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let receipt = injection_result.map_err(|error| match error {
-        InjectionError::HiveFrozen => super::inject::frozen_injection_error(),
-        InjectionError::SessionNotFound(id) => {
-            ApiError::not_found(format!("Session {} not found", id))
+    let receipt = match injection_result {
+        Ok(receipt) => receipt,
+        Err(InjectionError::HiveFrozen)
+            if crate::session::tripwire::managed_session_id(&agent_id)
+                == Some(session_id.as_str()) =>
+        {
+            state.enqueue_frozen_delivery(
+                &session_id,
+                crate::http::state::QueuedFrozenDelivery::OperatorInject {
+                    target_agent_id: agent_id.clone(),
+                    message: input_text,
+                    submit: true,
+                },
+            );
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "status": "queued",
+                    "queued": true,
+                    "reason_code": "hive_frozen",
+                    "message": "Hive is frozen; input queued for delivery on resume"
+                })),
+            ));
         }
-        InjectionError::AgentNotFound(id) => {
-            ApiError::not_found(format!("Agent {} not found", id))
+        Err(InjectionError::HiveFrozen) => return Err(super::inject::frozen_injection_error()),
+        Err(InjectionError::SessionNotFound(id)) => {
+            return Err(ApiError::not_found(format!("Session {} not found", id)));
         }
-        InjectionError::NotAuthorized(msg) => ApiError::bad_request(msg),
-        InjectionError::PtyError(msg) | InjectionError::StorageError(msg) => {
-            ApiError::internal(msg)
+        Err(InjectionError::AgentNotFound(id)) => {
+            return Err(ApiError::not_found(format!("Agent {} not found", id)));
         }
-    })?;
+        Err(InjectionError::NotAuthorized(msg)) => return Err(ApiError::bad_request(msg)),
+        Err(InjectionError::PtyError(msg) | InjectionError::StorageError(msg)) => {
+            return Err(ApiError::internal(msg));
+        }
+    };
     super::inject::record_injection_submission(&state, &session_id, &agent_id, &receipt);
     if let Some(delivery) = &receipt.protocol_delivery {
         super::inject::record_delivery(&state, &session_id, &agent_id, &receipt, delivery);

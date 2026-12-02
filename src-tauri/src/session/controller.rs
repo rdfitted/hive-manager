@@ -6186,7 +6186,12 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
             );
         }
 
-        Self::render_named_prompt("roles/evaluator", session_id, None, variables)
+        let mut rendered = Self::render_named_prompt("roles/evaluator", session_id, None, variables);
+        let agy_cwd = Self::agy_run_command_cwd_guidance(&config.cli, execution_workspace);
+        if !agy_cwd.is_empty() {
+            rendered.push_str(&agy_cwd);
+        }
+        rendered
     }
 
     #[allow(dead_code)]
@@ -6259,7 +6264,12 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
             active_secs.as_secs().to_string(),
         );
 
-        Self::render_named_prompt("roles/prince", session_id, None, variables)
+        let mut rendered = Self::render_named_prompt("roles/prince", session_id, None, variables);
+        let agy_cwd = Self::agy_run_command_cwd_guidance(&config.cli, execution_workspace);
+        if !agy_cwd.is_empty() {
+            rendered.push_str(&agy_cwd);
+        }
+        rendered
     }
 
     #[cfg(test)]
@@ -6347,7 +6357,12 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
 
         auth.apply_prompt_variables(session_id, &mut variables);
 
-        Self::render_named_prompt(template_name, session_id, None, variables)
+        let mut rendered = Self::render_named_prompt(template_name, session_id, None, variables);
+        let agy_cwd = Self::agy_run_command_cwd_guidance(&config.cli, execution_workspace);
+        if !agy_cwd.is_empty() {
+            rendered.push_str(&agy_cwd);
+        }
+        rendered
     }
 
     fn qa_worker_label(specialization: &str) -> &'static str {
@@ -6396,6 +6411,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
         let session_root_prompt = Self::prompt_path(&session_root);
         let (project_root, project_dna_path, project_learnings_path) =
             Self::project_knowledge_prompt_paths(cli, project_path);
+        let agy_cwd_guidance = Self::agy_run_command_cwd_guidance(cli, &project_root);
         let variant_count = variants.len();
         let mut variant_table = String::new();
         for (i, v) in variants.iter().enumerate() {
@@ -6484,7 +6500,8 @@ You are the **Master Planner** for a Fusion session. Your job is to analyze the 
 - **Session ID**: {session_id}
 - **Mode**: Fusion (competing variants)
 - **Plan Output**: `{session_root_prompt}/plan.md`
-- **Runtime CWD**: `{project_root}`
+- **Reports Folder**: `{session_root_prompt}/reports/`
+- **Runtime CWD**: `{project_root}`{agy_cwd_guidance}
 - **Worktree topology**: Runtime CWD may be an isolated git worktree; the main checkout is `{project_root}`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 
 ## Project Knowledge Intake
@@ -6558,6 +6575,7 @@ Leading bracket tokens are optional and restricted to `[CRITICAL]`, `[HIGH]`, `[
             planning_deferral_protocol = Self::planning_deferral_protocol(),
             phase0 = phase0,
             project_root = project_root,
+            agy_cwd_guidance = agy_cwd_guidance,
             project_dna_path = project_dna_path,
             project_learnings_path = project_learnings_path,
         )
@@ -6911,9 +6929,13 @@ The Queen resolves pending deferrals after launch. Only a managed principal on a
         } else {
             user_prompt.trim()
         };
-        let plan_path =
-            Self::prompt_path(&Self::session_root_path(project_path, session_id).join("plan.md"));
+        let session_root = Self::session_root_path(project_path, session_id);
+        let session_root_prompt = Self::prompt_path(&session_root);
+        let plan_path = Self::prompt_path(&session_root.join("plan.md"));
+        let reports_dir = Self::prompt_path(&session_root.join("reports"));
         let planner_workspace_path = Self::prompt_path(planner_workspace_path);
+        let agy_cwd_guidance =
+            Self::agy_run_command_cwd_guidance(&planner_config.cli, &planner_workspace_path);
         let (project_root, project_dna_path, project_learnings_path) =
             Self::project_knowledge_prompt_paths(&planner_config.cli, project_path);
         let deliverables = [
@@ -7003,7 +7025,8 @@ The Queen resolves pending deferrals after launch. Only a managed principal on a
 
 - Session ID: `{session_id}`
 - Plan output: `{plan_path}`
-- Runtime CWD: `{planner_workspace_path}`
+- Reports folder: `{reports_dir}` (sanctioned folder for Queen/Master Planner reports such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`)
+- Runtime CWD: `{planner_workspace_path}`{agy_cwd_guidance}
 - Worktree topology: Runtime CWD may be an isolated git worktree; the main checkout is `{project_root}`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 - Queen delegation policy: {policy_label}
 
@@ -7034,6 +7057,7 @@ This roster is available implementation capacity, not a required task count. Des
   `- [ ] T1: Stable root task (tier: medium) (inputs: input) (outputs: output) (acceptance: observable criterion) -> P1`
   `- [ ] T2: Stable dependent task (deps: T1) (tier: medium) (inputs: T1 output) (outputs: result) (acceptance: observable criterion) -> P2`
   Name files inside `(inputs: ...)` and `(outputs: ...)` as `file:<repo-relative path>` entries, one path per entry and without line ranges; put line references in `(acceptance: ...)` or the evidence section.
+  For Queen/Master Planner session reports (such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`), route outputs to `file:{reports_dir}/<name>.md` (never directly under `{session_root_prompt}/`, which is guarded session state). Worker task deliverables must target paths inside the worktree, never under `{session_root_prompt}/`.
   Use unique stable `T<number>:` ids. Omit `(deps: ...)` for roots; otherwise list comma-separated prerequisite ids. `source` prerequisites run before the task. Keep inputs, outputs, and acceptance on the same line. The `deps:` declarations are the executable dependency source.
   Leading bracket tokens are optional and restricted to `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, `[MED]`, `[LOW]`, `[P1]`, `[P2]`, and `[P3]`; put free-form labels after `->`.
   Tier rubric: annotate effort with `(tier: low|medium|high|critical)`.
@@ -7056,7 +7080,10 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
             workspace = workspace,
             assignment = assignment,
             session_id = session_id,
+            session_root_prompt = session_root_prompt,
             plan_path = plan_path,
+            reports_dir = reports_dir,
+            agy_cwd_guidance = agy_cwd_guidance,
             planning_deferral_protocol = Self::planning_deferral_protocol(),
             planner_workspace_path = planner_workspace_path,
             project_root = project_root,
@@ -7080,6 +7107,7 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
         let session_root_prompt = Self::prompt_path(&session_root);
         let (project_root, project_dna_path, project_learnings_path) =
             Self::project_knowledge_prompt_paths(cli, project_path);
+        let agy_cwd_guidance = Self::agy_run_command_cwd_guidance(cli, &project_root);
         let workers_per = workers_per_planner.len();
         let total_workers = planner_count as usize * workers_per;
         let tier_ladder = crate::cli::tier_ladder::embedded_resolved_tier_ladder();
@@ -7203,7 +7231,8 @@ You are the **Master Planner** orchestrating a Swarm investigation to create a d
 - **Session ID**: {session_id}
 - **Mode**: Swarm (hierarchical)
 - **Plan Output**: `{session_root_prompt}/plan.md`
-- **Runtime CWD**: `{project_root}`
+- **Reports Folder**: `{session_root_prompt}/reports/` (sanctioned folder for Queen/Master Planner session reports such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`; never route outputs directly under `{session_root_prompt}/`, and keep worker deliverables inside their worktree)
+- **Runtime CWD**: `{project_root}`{agy_cwd_guidance}
 - **Worktree topology**: Runtime CWD may be an isolated git worktree; the main checkout is `{project_root}`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 
 ## Project Knowledge Intake
@@ -7348,6 +7377,7 @@ Priority brackets express scheduling urgency; tier controls effort/model routing
             codex_medium_model = codex_medium.model,
             codex_medium_flags = codex_medium_flags,
             project_root = project_root,
+            agy_cwd_guidance = agy_cwd_guidance,
             project_dna_path = project_dna_path,
             project_learnings_path = project_learnings_path,
         )
@@ -8129,9 +8159,12 @@ This tests that:
 
         let session_root = Self::session_prompt_root(project_path, session_id, &queen_config.cli);
         let plan_path = path_for_cli(&session_root.join("plan.md"));
+        let reports_dir = path_for_cli(&session_root.join("reports"));
         let tools_dir = path_for_cli(&session_root.join("tools"));
         let coordination_log_path = path_for_cli(&session_root.join("coordination.log"));
         let queen_workspace = path_for_cli(queen_workspace_path);
+        let agy_cwd_guidance =
+            Self::agy_run_command_cwd_guidance(&queen_config.cli, &queen_workspace);
         let queen_conversation =
             path_for_cli(&session_root.join("conversations").join("queen.md"));
         let shared_conversation =
@@ -8299,10 +8332,11 @@ This tests that:
 ## Session
 
 - Session ID: {session_id}
-- Runtime CWD: {queen_workspace}
+- Runtime CWD: {queen_workspace}{agy_cwd_guidance}
 - Harness: {cli}
 - Model: {model}
 - Session tools: {tools_dir}
+- Session reports: {reports_dir} (writable by Queen and Master Planner for reports such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`; workers write deliverables in their worktree, not in session state)
 - Queen conversation: {queen_conversation}
 - Shared conversation: {shared_conversation}
 
@@ -8383,9 +8417,11 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
             assignment = assignment,
             session_id = session_id,
             queen_workspace = queen_workspace,
+            agy_cwd_guidance = agy_cwd_guidance,
             cli = queen_config.cli,
             model = queen_config.model.as_deref().unwrap_or("harness default"),
             tools_dir = tools_dir,
+            reports_dir = reports_dir,
             queen_conversation = queen_conversation,
             shared_conversation = shared_conversation,
             required_protocol = required_protocol,
@@ -8435,6 +8471,16 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
             "\n\nAntigravity: use `invoke_subagent` only in the default native child workspace. Branch and shared child workspace modes are prohibited."
         } else {
             ""
+        }
+    }
+
+    fn agy_run_command_cwd_guidance(cli: &str, workspace_path: &str) -> String {
+        if cli.eq_ignore_ascii_case("antigravity") || cli.eq_ignore_ascii_case("agy") {
+            format!(
+                "\n- Antigravity `run_command`: always pass `Cwd` set to `{workspace_path}` on every `run_command` call (never omit `Cwd`, or agy may default to its protected hook folder)."
+            )
+        } else {
+            String::new()
         }
     }
 
@@ -8580,6 +8626,7 @@ Before declaring done when principals are idle, re-open and re-examine any `LANE
         let (project_root, project_dna_path, _) =
             Self::project_knowledge_prompt_paths(&config.cli, project_path);
         let workspace_path = Self::prompt_path_for_cli(workspace_path, &config.cli);
+        let agy_cwd_guidance = Self::agy_run_command_cwd_guidance(&config.cli, &workspace_path);
         let task_file_path = if execution_policy.workspace_strategy == WorkspaceStrategy::None {
             Self::session_task_file_path(project_path, session_id, index as usize)
         } else {
@@ -8877,7 +8924,7 @@ Before marking the task COMPLETED, POST one durable learning record to /api/sess
 - Queen: {queen_id}
 - Harness: {cli}
 - Model: {model}
-- Runtime CWD: {workspace_path}
+- Runtime CWD: {workspace_path}{agy_cwd_guidance}
 - Worktree topology: Runtime CWD may be an isolated git worktree; the main checkout is `{project_root}`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 - Authoritative task file: {task_file}
 
@@ -8927,6 +8974,7 @@ treated as stuck and requeued.
             cli = config.cli,
             model = config.model.as_deref().unwrap_or("harness default"),
             workspace_path = workspace_path,
+            agy_cwd_guidance = agy_cwd_guidance,
             project_root = project_root,
             task_file = task_file,
             scope_block = scope_block,
@@ -9120,6 +9168,7 @@ Awaiting task assignment from the Queen."#,
         let session_root_prompt = Self::prompt_path(&session_root);
         let (project_root, project_dna_path, project_learnings_path) =
             Self::project_knowledge_prompt_paths(queen_cli, project_path);
+        let agy_cwd_guidance = Self::agy_run_command_cwd_guidance(queen_cli, &project_root);
         let required_protocol = Self::queen_required_protocol(&session_root, has_evaluator);
         let post_workers_protocol = Self::queen_post_workers_protocol(
             session_id,
@@ -9188,7 +9237,8 @@ You are the **Queen** orchestrating a multi-agent Swarm session. You spawn and c
 - **Mode**: Swarm (hierarchical with sequential spawning)
 - **Prompts Directory**: `{session_root_prompt}/prompts/`
 - **Tools Directory**: `{session_root_prompt}/tools/`
-- **Runtime CWD**: `{project_root}`
+- **Reports Folder**: `{session_root_prompt}/reports/` (writable by Queen and Master Planner for session reports; workers write deliverables in their worktree)
+- **Runtime CWD**: `{project_root}`{agy_cwd_guidance}
 - **Worktree topology**: Runtime CWD may be an isolated git worktree; the main checkout is `{project_root}`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 
 ## Project Knowledge Intake
@@ -9348,6 +9398,7 @@ Log each iteration to `{session_root_prompt}/coordination.log`:
             planner_count = planner_count,
             judge_tool_row = judge_tool_row,
             project_root = project_root,
+            agy_cwd_guidance = agy_cwd_guidance,
             project_dna_path = project_dna_path,
             project_learnings_path = project_learnings_path,
             qa_milestone_handoff = qa_milestone_handoff,
@@ -9539,6 +9590,12 @@ Log each iteration to `{session_root_prompt}/coordination.log`:
         model_preferences: Option<&crate::cli::model_preferences::ModelPreferencesSnapshot>,
     ) -> Result<(), String> {
         // Shared session docs are consumed by the Queen; other roles have CLI-specific inline commands.
+        let reports_dir = project_path
+            .join(".hive-manager")
+            .join(session_id)
+            .join("reports");
+        std::fs::create_dir_all(&reports_dir)
+            .map_err(|e| format!("Failed to create reports directory: {}", e))?;
         let session_root = Self::session_prompt_root(project_path, session_id, executor_cli);
         let session_root_prompt = Self::prompt_path(&session_root);
         // Shared/isolated worker task examples stay relative to their execution worktrees.
@@ -22841,6 +22898,7 @@ Do not commit, branch, push, stash, reset, or clean.
 
 - Session ID: `golden-session`
 - Plan output: `/repo/.hive-manager/golden-session/plan.md`
+- Reports folder: `/repo/.hive-manager/golden-session/reports` (sanctioned folder for Queen/Master Planner reports such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`)
 - Runtime CWD: `/repo/.hive-manager/worktrees/golden-session/primary`
 - Worktree topology: Runtime CWD may be an isolated git worktree; the main checkout is `/repo`. Read project knowledge from the absolute main-checkout paths below, even when they are outside Runtime CWD. Write code only inside Runtime CWD.
 - Queen delegation policy: auto
@@ -22874,6 +22932,7 @@ The Queen resolves pending deferrals after launch. Only a managed principal on a
   `- [ ] T1: Stable root task (tier: medium) (inputs: input) (outputs: output) (acceptance: observable criterion) -> P1`
   `- [ ] T2: Stable dependent task (deps: T1) (tier: medium) (inputs: T1 output) (outputs: result) (acceptance: observable criterion) -> P2`
   Name files inside `(inputs: ...)` and `(outputs: ...)` as `file:<repo-relative path>` entries, one path per entry and without line ranges; put line references in `(acceptance: ...)` or the evidence section.
+  For Queen/Master Planner session reports (such as `baseline.md`, `review-*.md`, `gates.md`, `pr.md`), route outputs to `file:/repo/.hive-manager/golden-session/reports/<name>.md` (never directly under `/repo/.hive-manager/golden-session/`, which is guarded session state). Worker task deliverables must target paths inside the worktree, never under `/repo/.hive-manager/golden-session/`.
   Use unique stable `T<number>:` ids. Omit `(deps: ...)` for roots; otherwise list comma-separated prerequisite ids. `source` prerequisites run before the task. Keep inputs, outputs, and acceptance on the same line. The `deps:` declarations are the executable dependency source.
   Leading bracket tokens are optional and restricted to `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, `[MED]`, `[LOW]`, `[P1]`, `[P2]`, and `[P3]`; put free-form labels after `->`.
   Tier rubric: annotate effort with `(tier: low|medium|high|critical)`.
@@ -26310,6 +26369,46 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
                     assert!(!prompt.contains("for file in"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn issue_522_agy_prompts_require_cwd_and_planner_queen_name_reports_dir() {
+        let agy_prompts = p_prompt_matrix("antigravity");
+        for (name, prompt) in &agy_prompts {
+            if [
+                "master-planner",
+                "swarm-master-planner",
+                "queen",
+                "swarm-queen",
+                "worker",
+                "worker-tier",
+                "evaluator",
+                "prince",
+                "qa-worker",
+            ]
+            .contains(&name.as_ref())
+            {
+                assert!(
+                    prompt.contains("always pass `Cwd` set to `"),
+                    "{name}/antigravity prompt must instruct explicit Cwd on run_command"
+                );
+            }
+            if ["master-planner", "swarm-master-planner", "queen", "swarm-queen"]
+                .contains(&name.as_ref())
+            {
+                assert!(
+                    prompt.contains("/.hive-manager/p-session/reports"),
+                    "{name}/antigravity prompt must advertise the sanctioned reports directory"
+                );
+            }
+        }
+        let claude_prompts = p_prompt_matrix("claude");
+        for (name, prompt) in &claude_prompts {
+            assert!(
+                !prompt.contains("Antigravity `run_command`: always pass `Cwd`"),
+                "{name}/claude prompt should not include Antigravity-only Cwd guidance"
+            );
         }
     }
 

@@ -881,18 +881,33 @@ pub struct EvaluatorInjectRequest {
     pub submit: bool,
 }
 
+fn queued_frozen_response(message: impl Into<String>) -> (axum::http::StatusCode, Json<Value>) {
+    (
+        axum::http::StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "queued",
+            "queued": true,
+            "reason_code": "hive_frozen",
+            "message": message.into(),
+        })),
+    )
+}
+
 pub async fn operator_inject(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<OperatorInjectRequest>,
-) -> Result<Json<Value>, ApiError> {
-    // #499: only a request carrying the operator token reaches a frozen hive.
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    // #499: only a request carrying the operator token reaches a frozen hive immediately.
+    // Non-operator injects for the frozen session are queued and delivered in order on resume (#522).
     let verified = crate::operator_auth::verify(&headers);
     validate_session_id(&id)?;
     validate_agent_id(&payload.target_agent_id)?;
 
     let target_agent_id = payload.target_agent_id.clone();
+    let message_text = payload.message.clone();
+    let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
     let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
@@ -916,31 +931,55 @@ pub async fn operator_inject(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = injection_result.map_err(|error| match error {
-        InjectionError::HiveFrozen => map_injection_error(error),
-        other => ApiError::internal(other.to_string()),
-    })?;
+    let mut receipt = match injection_result {
+        Ok(receipt) => receipt,
+        Err(InjectionError::HiveFrozen)
+            if !verified
+                && crate::session::tripwire::managed_session_id(&target_agent_id)
+                    == Some(id.as_str()) =>
+        {
+            state.enqueue_frozen_delivery(
+                &id,
+                crate::http::state::QueuedFrozenDelivery::OperatorInject {
+                    target_agent_id,
+                    message: message_text,
+                    submit,
+                },
+            );
+            return Ok(queued_frozen_response(format!(
+                "Hive is frozen; injection queued for session {id} and will deliver on resume"
+            )));
+        }
+        Err(InjectionError::HiveFrozen) => return Err(map_injection_error(InjectionError::HiveFrozen)),
+        Err(other) => return Err(ApiError::internal(other.to_string())),
+    };
     inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
     record_injection_submission(&state, &id, &target_agent_id, &receipt);
     let measurement =
         observe_injection_with_retry(&state, &id, &target_agent_id, &receipt, pre_write_baseline).await;
 
-    Ok(Json(measured_response(
-        format!("Operator injection sent to session {}", id),
-        &receipt,
-        &measurement,
-    )))
+    Ok((
+        axum::http::StatusCode::OK,
+        Json(measured_response(
+            format!("Operator injection sent to session {}", id),
+            &receipt,
+            &measurement,
+        )),
+    ))
 }
 
 pub async fn queen_inject(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(payload): Json<QueenInjectRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     validate_session_id(&id)?;
     validate_agent_id(&payload.queen_id)?;
     validate_agent_id(&payload.target_worker_id)?;
+    let queen_id = payload.queen_id.clone();
     let target_worker_id = payload.target_worker_id.clone();
+    let message_text = payload.message.clone();
+    let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_worker_id);
     let _transaction_guard = transaction_lock.lock().await;
     let pre_write_baseline = observe_pre_write_activity(&state, &target_worker_id).await;
@@ -968,28 +1007,54 @@ pub async fn queen_inject(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = injection_result.map_err(map_injection_error)?;
+    let mut receipt = match injection_result {
+        Ok(receipt) => receipt,
+        Err(InjectionError::HiveFrozen)
+            if crate::session::tripwire::managed_session_id(&target_worker_id)
+                == Some(id.as_str()) =>
+        {
+            state.enqueue_frozen_delivery(
+                &id,
+                crate::http::state::QueuedFrozenDelivery::QueenInject {
+                    queen_id,
+                    target_worker_id,
+                    message: message_text,
+                    submit,
+                },
+            );
+            return Ok(queued_frozen_response(format!(
+                "Hive is frozen; Queen injection queued for session {id} and will deliver on resume"
+            )));
+        }
+        Err(error) => return Err(map_injection_error(error)),
+    };
     inherit_pending_nonce(&state, &id, &target_worker_id, &mut receipt);
     record_injection_submission(&state, &id, &target_worker_id, &receipt);
     let measurement =
         observe_injection_with_retry(&state, &id, &target_worker_id, &receipt, pre_write_baseline).await;
 
-    Ok(Json(measured_response(
-        format!("Queen injection sent to session {}", id),
-        &receipt,
-        &measurement,
-    )))
+    Ok((
+        axum::http::StatusCode::OK,
+        Json(measured_response(
+            format!("Queen injection sent to session {}", id),
+            &receipt,
+            &measurement,
+        )),
+    ))
 }
 
 pub async fn evaluator_inject(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(payload): Json<EvaluatorInjectRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     validate_session_id(&id)?;
     validate_agent_id(&payload.evaluator_id)?;
     validate_agent_id(&payload.target_agent_id)?;
+    let evaluator_id = payload.evaluator_id.clone();
     let target_agent_id = payload.target_agent_id.clone();
+    let message_text = payload.message.clone();
+    let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
     let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
@@ -1017,17 +1082,40 @@ pub async fn evaluator_inject(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = injection_result.map_err(map_injection_error)?;
+    let mut receipt = match injection_result {
+        Ok(receipt) => receipt,
+        Err(InjectionError::HiveFrozen)
+            if crate::session::tripwire::managed_session_id(&target_agent_id)
+                == Some(id.as_str()) =>
+        {
+            state.enqueue_frozen_delivery(
+                &id,
+                crate::http::state::QueuedFrozenDelivery::EvaluatorInject {
+                    evaluator_id,
+                    target_agent_id,
+                    message: message_text,
+                    submit,
+                },
+            );
+            return Ok(queued_frozen_response(format!(
+                "Hive is frozen; Evaluator injection queued for session {id} and will deliver on resume"
+            )));
+        }
+        Err(error) => return Err(map_injection_error(error)),
+    };
     inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
     record_injection_submission(&state, &id, &target_agent_id, &receipt);
     let measurement =
         observe_injection_with_retry(&state, &id, &target_agent_id, &receipt, pre_write_baseline).await;
 
-    Ok(Json(measured_response(
-        format!("Evaluator injection sent to session {}", id),
-        &receipt,
-        &measurement,
-    )))
+    Ok((
+        axum::http::StatusCode::OK,
+        Json(measured_response(
+            format!("Evaluator injection sent to session {}", id),
+            &receipt,
+            &measurement,
+        )),
+    ))
 }
 
 fn map_injection_error(error: InjectionError) -> ApiError {

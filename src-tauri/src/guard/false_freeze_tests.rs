@@ -24,6 +24,7 @@ fn scoped_rule(
         ..SeatState::default()
     };
     let call = Call {
+        vendor: super::super::call::Vendor::Claude,
         tool: tool.into(),
         input: Input::Command(command.into()),
         access: Access::Write,
@@ -33,11 +34,13 @@ fn scoped_rule(
         subagent_id: None,
         conversation_id: None,
     };
-    let result = policy.decide_with_scope(&call, &seat, identity)?;
-    if result.rule.action == GuardDecision::Deny {
-        assert_eq!(result.rule.class, DecisionClass::Tripwire, "{command}");
+    let result = policy
+        .decide_with_scope(&call, &seat, identity)
+        .map_err(|error| error.code)?;
+    if result.action == GuardDecision::Deny {
+        assert_eq!(result.class, DecisionClass::Tripwire, "{command}");
     }
-    Ok(result.rule_id.into())
+    Ok(result.rule_id)
 }
 
 #[test]

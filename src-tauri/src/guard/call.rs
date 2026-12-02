@@ -4,7 +4,7 @@ use super::structured::{self, Structured};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Vendor {
     Claude,
     Codex,
@@ -44,6 +44,7 @@ pub(super) enum Input {
 }
 
 pub(super) struct Call {
+    pub vendor: Vendor,
     pub tool: String,
     pub input: Input,
     pub access: Access,
@@ -109,6 +110,7 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
         normalize_action(vendor, tool, args)?
     };
     Ok(Call {
+        vendor,
         tool: tool.into(),
         input,
         access,

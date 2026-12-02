@@ -22,6 +22,7 @@ pub(crate) enum TripwireDecision {
     Resume,
     Abort,
     Clear,
+    DismissAlert,
 }
 
 #[derive(Default, Serialize)]
@@ -252,36 +253,189 @@ pub(crate) fn resolve(
 ) -> Result<Option<serde_json::Value>, String> {
     // The hook publishes with create-if-absent. Serialize operator actions so a
     // stale second Resume cannot remove a newly published incident.
-    let _guard = OPERATOR_DECISION.lock();
-    let (project, session) = review_session(state, session_id).map_err(|e| e.message)?;
-    let dir = tripwire::state_dir(&project, session_id);
-    let status = tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?;
-    if !status.frozen
-        || incident_id
-            != status
-                .incident
+    let (incident, should_drain, should_discard) = {
+        let _guard = OPERATOR_DECISION.lock();
+        let (project, session) = review_session(state, session_id).map_err(|e| e.message)?;
+        let dir = tripwire::state_dir(&project, session_id);
+        let status = tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?;
+        if matches!(decision, TripwireDecision::DismissAlert) {
+            let current_alert_id = status.alert.as_ref().map(|alert| alert.id.as_str());
+            if current_alert_id.is_none() || incident_id != current_alert_id {
+                return Err("The tripwire alert changed. Review the current alert.".into());
+            }
+            let alert = status
+                .alert
                 .as_ref()
-                .map(|incident| incident.id.as_str())
-    {
-        return Err("The tripwire incident changed. Review the current incident.".into());
-    }
+                .and_then(|alert| serde_json::to_value(alert).ok());
+            frozen::clear_alert(&dir).map_err(|e| format!("Could not dismiss the alert: {e}"))?;
+            return Ok(alert);
+        }
+        if !status.frozen
+            || incident_id
+                != status
+                    .incident
+                    .as_ref()
+                    .map(|incident| incident.id.as_str())
+        {
+            return Err("The tripwire incident changed. Review the current incident.".into());
+        }
 
-    let incident = status
-        .incident
-        .as_ref()
-        .and_then(|incident| serde_json::to_value(incident).ok());
-    let result = match (review_stopped(session.as_ref()), decision) {
-        (false, TripwireDecision::Resume) if incident_id.is_none() => {
-            Err("Cannot resume with an unreadable tripwire record".into())
-        }
-        (false, TripwireDecision::Resume) | (true, TripwireDecision::Clear) => {
-            frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))
-        }
-        // Keep the marker available for review after stopping the session.
-        (false, TripwireDecision::Abort) => state.session_controller.read().stop_session(session_id),
-        _ => Err("The session state changed. Review the current incident.".into()),
+        let incident = status
+            .incident
+            .as_ref()
+            .and_then(|incident| serde_json::to_value(incident).ok());
+        let (should_drain, should_discard) = match (review_stopped(session.as_ref()), decision) {
+            (false, TripwireDecision::Resume) if incident_id.is_none() => {
+                return Err("Cannot resume with an unreadable tripwire record".into());
+            }
+            (false, TripwireDecision::Resume) => {
+                frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))?;
+                (true, false)
+            }
+            (true, TripwireDecision::Clear) => {
+                frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))?;
+                (false, true)
+            }
+            // Keep the marker available for review after stopping the session.
+            (false, TripwireDecision::Abort) => {
+                state.session_controller.read().stop_session(session_id)?;
+                (false, true)
+            }
+            _ => return Err("The session state changed. Review the current incident.".into()),
+        };
+        (incident, should_drain, should_discard)
     };
-    result.map(|()| incident)
+    if should_drain {
+        drain_frozen_deliveries(state, session_id);
+    } else if should_discard {
+        let _ = state.take_frozen_deliveries(session_id);
+    }
+    Ok(incident)
+}
+
+fn drain_frozen_deliveries(state: &AppState, session_id: &str) {
+    use crate::http::state::QueuedFrozenDelivery;
+    let queued = state.take_frozen_deliveries(session_id);
+    for item in queued {
+        match item {
+            QueuedFrozenDelivery::Conversation {
+                agent_id,
+                from,
+                content,
+                authenticated_actor,
+            } => {
+                match state.storage.append_conversation_message_from_sync(
+                    session_id,
+                    &agent_id,
+                    &from,
+                    &content,
+                    authenticated_actor,
+                ) {
+                    Ok(message) => {
+                        state.emit_conversation_message_sync(session_id, &agent_id, &message);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id,
+                            agent_id,
+                            %error,
+                            "Failed to deliver queued conversation message on resume"
+                        );
+                    }
+                }
+            }
+            QueuedFrozenDelivery::OperatorInject {
+                target_agent_id,
+                message,
+                submit,
+            } => {
+                match state
+                    .injection_manager
+                    .read()
+                    .operator_inject(session_id, &target_agent_id, &message, submit)
+                {
+                    Ok(receipt) => {
+                        super::inject::record_injection_submission(
+                            state,
+                            session_id,
+                            &target_agent_id,
+                            &receipt,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id,
+                            target_agent_id,
+                            %error,
+                            "Failed to deliver queued operator injection on resume"
+                        );
+                    }
+                }
+            }
+            QueuedFrozenDelivery::QueenInject {
+                queen_id,
+                target_worker_id,
+                message,
+                submit,
+            } => {
+                match state.injection_manager.read().queen_inject(
+                    session_id,
+                    &queen_id,
+                    &target_worker_id,
+                    &message,
+                    submit,
+                ) {
+                    Ok(receipt) => {
+                        super::inject::record_injection_submission(
+                            state,
+                            session_id,
+                            &target_worker_id,
+                            &receipt,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id,
+                            target_worker_id,
+                            %error,
+                            "Failed to deliver queued Queen injection on resume"
+                        );
+                    }
+                }
+            }
+            QueuedFrozenDelivery::EvaluatorInject {
+                evaluator_id,
+                target_agent_id,
+                message,
+                submit,
+            } => {
+                match state.injection_manager.read().evaluator_inject(
+                    session_id,
+                    &evaluator_id,
+                    &target_agent_id,
+                    &message,
+                    submit,
+                ) {
+                    Ok(receipt) => {
+                        super::inject::record_injection_submission(
+                            state,
+                            session_id,
+                            &target_agent_id,
+                            &receipt,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id,
+                            target_agent_id,
+                            %error,
+                            "Failed to deliver queued Evaluator injection on resume"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -402,11 +556,30 @@ mod tests {
         let dir = tripwire::state_dir(temp.path(), SESSION);
         let worktree = temp.path().join("worktree");
         std::fs::create_dir(&worktree).unwrap();
-        let worker = guarded_call(
+        // A single non-kill-switch tripwire denies + raises an alert without freezing the Queen (#522).
+        let worker_alert = guarded_call(
             &dir,
             &worktree,
             WORKER,
             "Set-Content .codex/hooks.json fixture",
+        );
+        assert!(worker_alert.contains("\"permissionDecision\":\"deny\""));
+        assert!(!frozen::is_frozen(&dir).unwrap());
+        let alert_status = tripwire::load(&dir).unwrap();
+        assert!(!alert_status.frozen);
+        assert!(alert_status.alert.is_some());
+        let queen_allowed = guarded_call(&dir, &worktree, QUEEN, "git status");
+        assert!(
+            !queen_allowed.contains("\"permissionDecision\":\"deny\""),
+            "single non-kill-switch tripwire must not freeze Queen: {queen_allowed}"
+        );
+
+        // guard_kill_switch has freeze = "always" and freezes immediately on the first hit.
+        let worker = guarded_call(
+            &dir,
+            &worktree,
+            WORKER,
+            "export HIVE_TOOL_GUARD=off",
         );
         assert!(worker.contains("\"permissionDecision\":\"deny\""));
         let queen = guarded_call(&dir, &worktree, QUEEN, "git status");

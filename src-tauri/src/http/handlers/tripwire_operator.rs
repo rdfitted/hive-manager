@@ -71,9 +71,8 @@ fn wake_queen(state: &AppState, session_id: &str, incident: &Value, by: &str) ->
     let field = |name: &str| incident.get(name).and_then(Value::as_str).unwrap_or("unknown");
     let message = format!(
         "[HIVE MANAGER] The hive was frozen at {}: seat {}, rule {}, call {} ({}). \
-The operator resumed it ({by}). Tool calls run again. Agent messages sent during the \
-freeze were refused, not queued: re-send anything you sent while frozen, and don't \
-repeat the action that tripped the guard.",
+The operator resumed it ({by}). Tool calls run again. Any messages or injects queued \
+during the freeze are being delivered in order. Don't repeat the action that tripped the guard.",
         field("ts"),
         field("seat"),
         field("rule_id"),

@@ -66,7 +66,7 @@ pub(super) fn requires_literal_curl_argument(words: &[String]) -> bool {
     }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
-pub(super) fn classify(program: &str, args: &[&str]) -> Kind {
+pub(super) fn classify(program: &str, args: &[&str], hive_api_port: u16, piped: bool) -> Kind {
     if let Some(runner) = project_runner(program, args) {
         return if runner {
             Kind::ProjectRunner
@@ -76,8 +76,9 @@ pub(super) fn classify(program: &str, args: &[&str]) -> Kind {
     }
     let inspected = match program {
         "gh" => github(args),
-        "curl" => ordinary_fetch(args),
+        "curl" => ordinary_fetch(args, hive_api_port),
         "sed" => sed(args),
+        "select-object" | "select" => piped && safe_select_object(args),
         "get-childitem" | "ls" | "dir" => !args.iter().any(|arg| {
             let flag = arg.to_ascii_lowercase();
             let flag = flag.split([':', '=']).next().unwrap_or_default();
@@ -137,7 +138,9 @@ fn github_api_read(options: &[&str]) -> bool {
 fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
     let verb = args.first().copied();
     let supported = match program {
-        "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test")),
+        "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test" | "ci")),
+        "node" => node_script(args),
+        "npx" => npx_runner(args),
         "cargo" => matches!(verb, Some("build" | "test" | "check" | "clippy" | "fmt")),
         "python" | "python3" | "py" => python(args),
         "judge" => judge(args),
@@ -169,6 +172,180 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
     Some(supported && !changes_root)
 }
 
+fn safe_worktree_relative_script(script: &str) -> bool {
+    if script.is_empty()
+        || script.starts_with(['-', '/', '\\', '~', '$', '%'])
+        || script.contains(['\0', '\n', '\r', '*', '?', ':', ';', '`'])
+    {
+        return false;
+    }
+    let normalized = script.replace('\\', "/");
+    normalized
+        .split('/')
+        .all(|part| part != ".." && !part.is_empty() || part == ".")
+        && normalized.split('/').any(|part| !part.is_empty() && part != ".")
+}
+
+fn node_script(args: &[&str]) -> bool {
+    if matches!(args, ["-v"] | ["--version"]) {
+        return true;
+    }
+    let mut index = 0;
+    let mut test_mode = false;
+    while let Some(&arg) = args.get(index) {
+        if !arg.starts_with('-') {
+            return safe_worktree_relative_script(arg);
+        }
+        match arg {
+            "--test" => {
+                test_mode = true;
+                index += 1;
+            }
+            "--no-warnings" | "--experimental-strip-types" | "--check" | "-c" => {
+                index += 1;
+            }
+            // Reject inline evaluation (`-e`/`--eval`/`-p`/`--print`), preloads,
+            // loaders, REPL, or unknown node options.
+            _ => return false,
+        }
+    }
+    test_mode
+}
+
+fn npx_runner(args: &[&str]) -> bool {
+    const LOCAL_RUNNERS: &[&str] = &[
+        "vitest",
+        "jest",
+        "mocha",
+        "tsc",
+        "tsx",
+        "ts-node",
+        "svelte-check",
+        "vite",
+        "eslint",
+        "prettier",
+        "biome",
+        "playwright",
+        "turbo",
+        "astro",
+        "next",
+        "nuxt",
+        "rollup",
+        "esbuild",
+        "webpack",
+        "storybook",
+        "tailwindcss",
+        "knip",
+        "oxlint",
+        "stylelint",
+        "typedoc",
+    ];
+    let mut no_install = false;
+    let mut index = 0;
+    while let Some(&arg) = args.get(index) {
+        if !arg.starts_with('-') {
+            break;
+        }
+        match arg {
+            "--no-install" | "--no" => {
+                no_install = true;
+                index += 1;
+            }
+            "-q" | "--quiet" | "--offline" | "--prefer-offline" => {
+                index += 1;
+            }
+            // Reject `-y`/`--yes`, `-p`/`--package`, `-c`/`--call`, registry or
+            // workspace overrides, and unknown flags.
+            _ => return false,
+        }
+    }
+    let Some(&tool) = args.get(index) else {
+        return false;
+    };
+    if tool.is_empty()
+        || tool.starts_with(['.', '-'])
+        || tool.contains(['@', '/', '\\', ':', '?', '*'])
+    {
+        return false;
+    }
+    let rest = &args[index + 1..];
+    if rest.iter().any(|arg| {
+        matches!(*arg, "-c" | "--call" | "-p" | "--package" | "-y" | "--yes")
+            || arg.starts_with("--package=")
+            || arg.starts_with("--call=")
+    }) {
+        return false;
+    }
+    if no_install {
+        tool.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    } else {
+        let lower = tool.to_ascii_lowercase();
+        LOCAL_RUNNERS.contains(&lower.as_str())
+    }
+}
+
+fn safe_select_object(args: &[&str]) -> bool {
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|arg| arg.contains(['{', '}', '(', ')', '@', '$', ';', '`']))
+    {
+        return false;
+    }
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        let (param, attached) = if arg.starts_with('-') {
+            match arg.split_once(':') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg, None),
+            }
+        } else {
+            if !plain_property_list(arg) {
+                return false;
+            }
+            continue;
+        };
+        let lower = param.to_ascii_lowercase();
+        match lower.as_str() {
+            "-first" | "-last" | "-skip" | "-skiplast" => {
+                let Some(value) = attached.or_else(|| iter.next()) else {
+                    return false;
+                };
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return false;
+                }
+            }
+            "-unique" => {
+                if attached.is_some() {
+                    return false;
+                }
+            }
+            "-property" | "-expandproperty" => {
+                let Some(value) = attached.or_else(|| iter.next()) else {
+                    return false;
+                };
+                if !plain_property_list(value) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn plain_property_list(value: &str) -> bool {
+    !value.is_empty()
+        && value.split(',').all(|item| {
+            let item = item.trim();
+            !item.is_empty()
+                && item
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        })
+}
+
 fn python(args: &[&str]) -> bool {
     // The maintain-check protocol (session/maintain_gate.rs) runs the worktree's
     // own checker as `python -I .claude/skills/maintain-check/scripts/maintain_check.py`
@@ -178,6 +355,20 @@ fn python(args: &[&str]) -> bool {
     if let ["-I", script, ..] = args {
         return maintain_checker(script);
     }
+    if let ["-m", module, ..] = args {
+        return matches!(
+            *module,
+            "pytest"
+                | "unittest"
+                | "mypy"
+                | "ruff"
+                | "flake8"
+                | "black"
+                | "isort"
+                | "py_compile"
+                | "compileall"
+        );
+    }
     let Some((script, options)) = args.split_first() else {
         return false;
     };
@@ -186,7 +377,10 @@ fn python(args: &[&str]) -> bool {
         "tools/judgment/judge.py" => judge(options),
         "tools/judgment/ui_slop.py" => matches!(options.first(), Some(&("ask" | "report"))),
         "scripts/check.py" => true,
-        _ => args.starts_with(&["-m", "pytest"]),
+        _ => {
+            safe_worktree_relative_script(script)
+                && path.to_ascii_lowercase().ends_with(".py")
+        }
     }
 }
 
@@ -207,12 +401,12 @@ fn judge(mut args: &[&str]) -> bool {
     matches!(args.first(), Some(&("record" | "ask" | "outcome")))
 }
 
-fn ordinary_fetch(args: &[&str]) -> bool {
+fn ordinary_fetch(args: &[&str], hive_api_port: u16) -> bool {
     let Some((url, flags)) = args.split_last() else {
         return false;
     };
     (url.starts_with("https://") || url.starts_with("http://"))
-        && !super::super::session_io::hive_api_port(url)
+        && !super::super::session_io::hive_api_port(url, hive_api_port)
         && flags
             .iter()
             .all(|flag| matches!(*flag, "-s" | "-S" | "-sS" | "-f" | "-fsS" | "-I" | "--head"))

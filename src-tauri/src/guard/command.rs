@@ -57,7 +57,12 @@ impl Segment {
     }
 
     pub fn parse(command: &str) -> Result<Vec<Self>, &'static str> {
-        Self::parse_for(command, false, None)
+        Self::parse_for(
+            command,
+            false,
+            None,
+            super::session_io::DEFAULT_HIVE_API_PORT,
+        )
     }
 
     /// `powershell` is true only when the harness says the command runs in
@@ -68,6 +73,7 @@ impl Segment {
         command: &str,
         powershell: bool,
         identity: Option<&SeatContext<'_>>,
+        hive_api_port: u16,
     ) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
         let mut expanded = Vec::new();
@@ -75,18 +81,18 @@ impl Segment {
             segment.powershell_source = powershell;
             segment.expand(0, &mut expanded, identity)?;
         }
-        Self::mark_powershell_http_helpers(&mut expanded);
+        Self::mark_powershell_http_helpers(&mut expanded, hive_api_port);
         Ok(expanded)
     }
 
-    fn mark_powershell_http_helpers(segments: &mut [Self]) {
+    fn mark_powershell_http_helpers(segments: &mut [Self], hive_api_port: u16) {
         for index in 0..segments.len() {
             let (before, rest) = segments.split_at_mut(index);
             let (current, after) = rest.split_first_mut().expect("index is in bounds");
             if !current.is_powershell_http() || !current.powershell_source {
                 continue;
             }
-            let Some(request) = current.local_http_request() else {
+            let Some(request) = current.local_http_request(hive_api_port) else {
                 continue;
             };
             if let (Some(variable), Some(previous)) = (
@@ -355,8 +361,18 @@ impl Segment {
     }
 
     pub fn directory_operand(&self) -> Option<&str> {
-        options::without_redirections(self.args())
-            .find(|arg| !arg.starts_with('-') && !arg.eq_ignore_ascii_case("/d"))
+        options::without_redirections(self.args()).find_map(|arg| {
+            if arg.eq_ignore_ascii_case("/d") {
+                return None;
+            }
+            if let Some((flag, Some(value))) = Some(option_value(arg)).filter(|(f, _)| f.starts_with('-')) {
+                if ps_parameter(flag, "path") || ps_parameter(flag, "literalpath") {
+                    return (!value.is_empty()).then_some(value);
+                }
+                return None;
+            }
+            (!arg.starts_with('-')).then_some(arg)
+        })
     }
 
     pub fn search_sources(&self) -> Option<Result<Vec<&str>, ()>> {
@@ -450,21 +466,21 @@ impl Segment {
         )
     }
 
-    fn local_http_request(&self) -> Option<LocalRequest<'_>> {
+    fn local_http_request(&self, hive_api_port: u16) -> Option<LocalRequest<'_>> {
         if self.program_index() != Some(0) || self.has_program_path() || self.ambiguous() {
             return None;
         }
         if self.program() == "curl" {
-            LocalRequest::curl(&self.args().collect::<Vec<_>>())
+            LocalRequest::curl(&self.args().collect::<Vec<_>>(), hive_api_port)
         } else if self.is_powershell_http() && self.powershell_source {
             // Under another shell these names can be any program or alias.
-            LocalRequest::powershell(&self.args().collect::<Vec<_>>())
+            LocalRequest::powershell(&self.args().collect::<Vec<_>>(), hive_api_port)
         } else {
             None
         }
     }
 
-    pub fn upload(&self) -> bool {
+    pub fn upload(&self, hive_api_port: u16) -> bool {
         let program = self.program();
         match program {
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" | "wget" => {
@@ -475,15 +491,24 @@ impl Segment {
                 // Shell redirections are NOT skipped here: the tokenizer drops
                 // quotes, so a quoted '<' or '>' would be indistinguishable from
                 // a real redirect and could hide an off-machine URL after it.
-                self.local_http_request().is_none()
-                    && !super::session_io::only_local_hive_destinations(program, &args)
+                self.local_http_request(hive_api_port).is_none()
+                    && !super::session_io::only_local_hive_destinations(
+                        program,
+                        &args,
+                        hive_api_port,
+                    )
                     && options::upload(program, &args)
             }
             _ => false,
         }
     }
 
-    pub fn kind(&self, identity: &SeatContext<'_>, git: Option<&GitCommand<'_>>) -> Kind {
+    pub fn kind(
+        &self,
+        identity: &SeatContext<'_>,
+        git: Option<&GitCommand<'_>>,
+        hive_api_port: u16,
+    ) -> Kind {
         let Some(executable) = self.words.first() else {
             return Kind::Opaque;
         };
@@ -505,16 +530,18 @@ impl Segment {
             return git.kind(self.command_args());
         }
         if self.local_http_helper
-            || self.local_http_request().is_some_and(|request| {
-                // PowerShell passes a bare star to curl.exe. An unknown shell may
-                // expand it to multiple argv entries before curl ever sees it.
-                (!request.bare_noproxy || self.powershell_source)
-                    && identity.local_request(&request)
-            })
+            || self
+                .local_http_request(hive_api_port)
+                .is_some_and(|request| {
+                    // PowerShell passes a bare star to curl.exe. An unknown shell may
+                    // expand it to multiple argv entries before curl ever sees it.
+                    (!request.bare_noproxy || self.powershell_source)
+                        && identity.local_request(&request)
+                })
         {
             return Kind::Inspected;
         }
-        let kind = admission::classify(self.program(), &args);
+        let kind = admission::classify(self.program(), &args, hive_api_port, self.piped);
         if self.piped && kind == Kind::ProjectRunner {
             Kind::Opaque
         } else {
@@ -568,6 +595,8 @@ impl Segment {
                     | "rg"
                     | "grep"
                     | "select-string"
+                    | "select-object"
+                    | "select"
                     | "get-childitem"
                     | "ls"
                     | "dir"

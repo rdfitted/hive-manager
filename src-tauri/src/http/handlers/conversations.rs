@@ -257,6 +257,27 @@ pub async fn append_conversation(
         &state, &session_id, &from, crate::coordination::role_contract::Channel::Conversation, &content, false,
     ).await;
 
+    if state.is_session_frozen(&session_id) {
+        state.enqueue_frozen_delivery(
+            &session_id,
+            crate::http::state::QueuedFrozenDelivery::Conversation {
+                agent_id,
+                from,
+                content,
+                authenticated_actor,
+            },
+        );
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "queued",
+                "queued": true,
+                "reason_code": "hive_frozen",
+                "message": "Hive is frozen; conversation message queued for delivery on resume"
+            })),
+        ));
+    }
+
     let message = state
         .storage
         .append_conversation_message_from(&session_id, &agent_id, &from, &content, authenticated_actor)

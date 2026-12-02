@@ -588,6 +588,7 @@ impl SessionStorage {
         // Create all subdirectories
         fs::create_dir_all(&session_dir)?;
         fs::create_dir_all(session_dir.join("state"))?;
+        fs::create_dir_all(session_dir.join("reports"))?;
         fs::create_dir_all(session_dir.join("coordination"))?;
         fs::create_dir_all(session_dir.join("prompts"))?;
         fs::create_dir_all(session_dir.join("logs"))?;

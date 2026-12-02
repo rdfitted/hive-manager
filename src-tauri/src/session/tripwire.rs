@@ -3,7 +3,7 @@
 use crate::adapters::{self, GuardAttachment, GuardSpawn};
 use crate::cli::{agent_store, folder_trust};
 use crate::cred_broker;
-use crate::guard::frozen::{self, FreezeRecord, FLAG_FILE};
+use crate::guard::frozen::{self, FreezeRecord, TripwireAlert, ALERT_FILE, FLAG_FILE};
 use crate::http::state::AppState;
 use crate::session::SessionState;
 use crate::tauri_shim::Emitter;
@@ -26,10 +26,19 @@ pub(crate) struct Incident {
     record: FreezeRecord,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct Alert {
+    pub id: String,
+    #[serde(flatten)]
+    alert: TripwireAlert,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Status {
     pub frozen: bool,
     pub incident: Option<Incident>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<Alert>,
 }
 
 pub(crate) fn state_dir(project: &Path, session_id: &str) -> PathBuf {
@@ -176,16 +185,29 @@ pub(crate) fn ensure_unfrozen(dir: &Path) -> Result<(), AdmissionError> {
 }
 
 pub(crate) fn load(dir: &Path) -> io::Result<Status> {
+    let alert = load_alert(&dir.join(ALERT_FILE))?;
     let path = dir.join(FLAG_FILE);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Status::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Status {
+                frozen: false,
+                incident: None,
+                alert,
+            })
+        }
         Err(error) => return Err(error),
     };
     let incident = if metadata.is_file() {
         match read_incident(&path) {
             Ok(incident) => incident,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Status::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Status {
+                    frozen: false,
+                    incident: None,
+                    alert,
+                })
+            }
             Err(_) => None,
         }
     } else {
@@ -194,7 +216,34 @@ pub(crate) fn load(dir: &Path) -> io::Result<Status> {
     Ok(Status {
         frozen: true,
         incident,
+        alert,
     })
+}
+
+fn load_alert(path: &Path) -> io::Result<Option<Alert>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => {
+            file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes).ok().map(|alert| Alert {
+        id: format!("{:x}", Sha256::digest(&bytes)),
+        alert,
+    }))
 }
 
 fn read_incident(path: &Path) -> io::Result<Option<Incident>> {
@@ -211,12 +260,19 @@ fn read_incident(path: &Path) -> io::Result<Option<Incident>> {
     }))
 }
 
-/// The first scan reports persisted freezes, including those written before app startup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WatchMarker {
+    frozen: bool,
+    incident_id: Option<String>,
+    alert_id: Option<String>,
+}
+
+/// The first scan reports persisted freezes and tripwire alerts, including those written before app startup.
 pub(crate) async fn watch(state: Arc<AppState>) {
     let Some(app) = state.app_handle.as_ref() else {
         return;
     };
-    let mut seen = HashMap::new();
+    let mut seen: HashMap<String, WatchMarker> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -232,11 +288,23 @@ pub(crate) async fn watch(state: Arc<AppState>) {
                     }
                     let dir = state_dir(&session.project_path, &session.id);
                     match load(&dir) {
-                        Ok(status) if !status.frozen => None,
-                        Ok(status) => {
-                            Some((session.id, status.incident.map(|incident| incident.id)))
-                        }
-                        Err(_) => Some((session.id, None)),
+                        Ok(status) if !status.frozen && status.alert.is_none() => None,
+                        Ok(status) => Some((
+                            session.id,
+                            WatchMarker {
+                                frozen: status.frozen,
+                                incident_id: status.incident.map(|incident| incident.id),
+                                alert_id: status.alert.map(|alert| alert.id),
+                            },
+                        )),
+                        Err(_) => Some((
+                            session.id,
+                            WatchMarker {
+                                frozen: true,
+                                incident_id: None,
+                                alert_id: None,
+                            },
+                        )),
                     }
                 })
                 .collect::<HashMap<_, _>>()
@@ -253,9 +321,9 @@ pub(crate) async fn watch(state: Arc<AppState>) {
     }
 }
 
-fn changed_sessions<'a>(
-    previous: &'a HashMap<String, Option<String>>,
-    current: &'a HashMap<String, Option<String>>,
+fn changed_sessions<'a, T: PartialEq>(
+    previous: &'a HashMap<String, T>,
+    current: &'a HashMap<String, T>,
 ) -> impl Iterator<Item = &'a str> {
     current
         .iter()
@@ -273,9 +341,11 @@ mod tests {
 
     #[test]
     fn tripwire_announces_persisted_incidents_on_first_scan_and_replacements_once() {
-        let initial = HashMap::new();
-        let first = HashMap::from([("fixture".into(), Some("first".into()))]);
-        let replacement = HashMap::from([("fixture".into(), Some("second".into()))]);
+        let initial: HashMap<String, Option<String>> = HashMap::new();
+        let first: HashMap<String, Option<String>> =
+            HashMap::from([("fixture".into(), Some("first".into()))]);
+        let replacement: HashMap<String, Option<String>> =
+            HashMap::from([("fixture".into(), Some("second".into()))]);
         assert_eq!(
             changed_sessions(&initial, &first).collect::<Vec<_>>(),
             ["fixture"]

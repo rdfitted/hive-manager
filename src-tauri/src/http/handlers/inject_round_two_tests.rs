@@ -1,5 +1,5 @@
 #[tokio::test]
-async fn review_round_two_frozen_injection_returns_conflict_without_a_record() {
+async fn review_round_two_frozen_injection_queues_and_delivers_in_order_on_resume() {
     let (temp, app, state) = setup_test_app();
     const SESSION: &str = "df486e5b-92d7-43b1-8afa-de00e80ca519";
     let worker = format!("{SESSION}-worker-1");
@@ -16,7 +16,19 @@ async fn review_round_two_frozen_injection_returns_conflict_without_a_record() {
         ),
     );
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(crate::guard::frozen::FLAG_FILE), b"{}").unwrap();
+    crate::guard::frozen::freeze(
+        &dir,
+        &crate::guard::frozen::FreezeRecord {
+            ts: "2026-12-02T20:00:00Z".into(),
+            seat: worker.clone(),
+            vendor: "codex".into(),
+            tool: "Bash".into(),
+            reason_code: "policy_denied".into(),
+            rule_id: "guard_kill_switch".into(),
+            input_summary: "shell command".into(),
+        },
+    )
+    .unwrap();
     {
         let manager = state.pty_manager.read();
         for (id, role) in [
@@ -38,22 +50,35 @@ async fn review_round_two_frozen_injection_returns_conflict_without_a_record() {
         }));
         manager.attach_managed_guard();
     }
+    let app = app.merge(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/conversations/{agent}/append",
+                post(crate::http::handlers::conversations::append_conversation),
+            )
+            .with_state(Arc::clone(&state)),
+    );
+    // Same-session injects and conversation appends queue while frozen (#522).
     for (path, body) in [
         (
             "inject".to_owned(),
-            json!({"target_agent_id":worker,"message":"operator"}),
+            json!({"target_agent_id":worker,"message":"first-operator"}),
         ),
         (
             "inject/queen".to_owned(),
-            json!({"queen_id":queen,"target_worker_id":worker,"message":"queen"}),
+            json!({"queen_id":queen,"target_worker_id":worker,"message":"second-queen"}),
         ),
         (
             "inject/evaluator".to_owned(),
-            json!({"evaluator_id":evaluator,"target_agent_id":queen,"message":"evaluator"}),
+            json!({"evaluator_id":evaluator,"target_agent_id":queen,"message":"third-evaluator"}),
         ),
         (
             format!("agents/{worker}/input"),
-            json!({"input":"operator"}),
+            json!({"input":"fourth-input"}),
+        ),
+        (
+            format!("conversations/{queen}/append"),
+            json!({"from":worker,"content":"fifth-conversation"}),
         ),
     ] {
         let (status, response) = post_inject(
@@ -62,18 +87,30 @@ async fn review_round_two_frozen_injection_returns_conflict_without_a_record() {
             body,
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{path}: {response}");
-        assert!(response["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("hive_frozen:"));
-        assert_eq!(response["reason_code"], "hive_frozen");
-        assert!(state
-            .storage
-            .read_coordination_log(SESSION, None)
-            .unwrap()
-            .is_empty());
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {response}");
+        assert_eq!(response["status"], "queued", "{path}: {response}");
+        assert_eq!(response["queued"], true, "{path}: {response}");
+        assert_eq!(response["reason_code"], "hive_frozen", "{path}: {response}");
     }
+    // Nothing written to PTY or logs while frozen.
+    assert!(state
+        .storage
+        .read_coordination_log(SESSION, None)
+        .unwrap()
+        .is_empty());
+    assert!(state
+        .storage
+        .read_conversation(SESSION, &queen, None)
+        .await
+        .unwrap()
+        .is_empty());
+    {
+        let manager = state.pty_manager.read();
+        assert!(manager.write_records_for_test(&worker).unwrap().is_empty());
+        assert!(manager.write_records_for_test(&queen).unwrap().is_empty());
+    }
+
+    // Cross-session injection and branch-switch shell commands stay refused.
     let (cross_status, cross_body) = post_inject(
         app,
         &format!("/api/sessions/{SESSION_ID}/inject"),
@@ -81,25 +118,54 @@ async fn review_round_two_frozen_injection_returns_conflict_without_a_record() {
     )
     .await;
     assert_eq!(cross_status, StatusCode::CONFLICT, "{cross_body}");
-    assert!(state
-        .storage
-        .read_coordination_log(SESSION_ID, None)
-        .unwrap()
-        .is_empty());
     let denied =
         state
             .injection_manager
             .read()
             .queen_switch_branch(SESSION, &queen, &[], "fixture");
     assert!(denied.unwrap_err().to_string().starts_with("hive_frozen:"));
-    assert!(state
-        .storage
-        .read_coordination_log(SESSION, None)
+
+    // On resume, all queued injects and conversation messages deliver in order.
+    let incident = crate::session::tripwire::load(&dir)
         .unwrap()
-        .is_empty());
-    let manager = state.pty_manager.read();
-    assert!(manager.write_records_for_test(&worker).unwrap().is_empty());
-    assert!(manager.write_records_for_test(&queen).unwrap().is_empty());
+        .incident
+        .unwrap()
+        .id;
+    crate::http::handlers::tripwire::resolve(
+        &state,
+        SESSION,
+        Some(&incident),
+        crate::http::handlers::tripwire::TripwireDecision::Resume,
+    )
+    .unwrap();
+    let worker_writes: String = state
+        .pty_manager
+        .read()
+        .write_records_for_test(&worker)
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    let pos1 = worker_writes.find("first-operator").expect("first delivered");
+    let pos2 = worker_writes.find("second-queen").expect("second delivered");
+    let pos4 = worker_writes.find("fourth-input").expect("fourth delivered");
+    assert!(pos1 < pos2 && pos2 < pos4, "FIFO order broken: {worker_writes}");
+    let queen_writes: String = state
+        .pty_manager
+        .read()
+        .write_records_for_test(&queen)
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    assert!(queen_writes.contains("third-evaluator"), "{queen_writes}");
+    let conv = state
+        .storage
+        .read_conversation(SESSION, &queen, None)
+        .await
+        .unwrap();
+    assert_eq!(conv.len(), 1);
+    assert_eq!(conv[0].content, "fifth-conversation");
 }
 
 async fn post_with_operator(app: Router, path: &str, body: Value, token: Option<&str>) -> (StatusCode, Value) {
@@ -165,12 +231,13 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     let token = Some(crate::operator_auth::TEST_TOKEN);
     let inject = format!("/api/sessions/{SESSION}/inject");
 
-    // No token, or the wrong one: refused like any agent.
+    // No token, or the wrong one: queued while frozen (not written to PTY until resume).
     for bad in [None, Some("0123")] {
         let (status, body) = post_with_operator(
-            app.clone(), &inject, json!({"target_agent_id":worker,"message":"hold"}), bad,
+            app.clone(), &inject, json!({"target_agent_id":worker,"message":"hold-queued"}), bad,
         ).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "queued", "{body}");
     }
     assert!(state.pty_manager.read().write_records_for_test(&worker).unwrap().is_empty());
 
@@ -197,14 +264,15 @@ async fn operator_token_reaches_a_frozen_hive_and_resumes_it() {
     let log = state.storage.read_coordination_log(SESSION, None).unwrap();
     assert!(log.iter().any(|entry| format!("{entry:?}").contains("[OPERATOR, hive frozen] hold")), "{log:?}");
 
-    // The token doesn't open the agent routes, or another session's agents.
+    // The token doesn't deliver agent routes immediately (they queue) or open another session's agents.
     let (status, body) = post_with_operator(
         app.clone(),
         &format!("/api/sessions/{SESSION}/inject/queen"),
         json!({"queen_id":queen,"target_worker_id":worker,"message":"go"}),
         token,
     ).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "queued", "{body}");
     let (status, body) = post_with_operator(
         app.clone(), &inject, json!({"target_agent_id":AGENT_ID,"message":"cross"}), token,
     ).await;

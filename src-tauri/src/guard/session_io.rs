@@ -3,6 +3,8 @@
 use super::paths::{components, Target};
 use std::path::Path;
 
+pub(super) const DEFAULT_HIVE_API_PORT: u16 = 18800;
+
 pub(super) struct SeatContext<'a> {
     pub session: &'a str,
     pub seat: &'a str,
@@ -142,6 +144,9 @@ impl SeatContext<'_> {
             [folder, file] if folder == "peer" && file == "milestone-ready.json" => {
                 self.may_write_milestone()
             }
+            [folder, _, ..] if folder == "reports" && matches!(role, "queen" | "master-planner") => {
+                true
+            }
             [folder, _, ..] if role == "queen" => matches!(folder.as_str(), "notes" | "tasks"),
             [folder, file] if folder == "tasks" => owns_task_file(role, file),
             [folder, file] if folder == "evaluation" && role == "judge" => {
@@ -235,7 +240,7 @@ pub(super) struct LocalRequest<'a> {
 }
 
 impl<'a> LocalRequest<'a> {
-    pub fn curl(args: &[&'a str]) -> Option<Self> {
+    pub fn curl(args: &[&'a str], hive_api_port: u16) -> Option<Self> {
         // Every local request must provably stay on loopback: `-q` as curl's
         // first argument skips the user's .curlrc (which could change the
         // destination, method or proxy), and `--noproxy '*'` bypasses proxies.
@@ -279,12 +284,12 @@ impl<'a> LocalRequest<'a> {
         if url.is_some_and(url_has_glob) {
             return None;
         }
-        let mut request = Self::new(url?, method, body)?;
+        let mut request = Self::new(url?, method, body, hive_api_port)?;
         request.bare_noproxy = bare_noproxy;
         Some(request)
     }
 
-    pub fn powershell(args: &[&'a str]) -> Option<Self> {
+    pub fn powershell(args: &[&'a str], hive_api_port: u16) -> Option<Self> {
         let mut args = args.iter().copied();
         let (mut method, mut url, mut body) = (None, None, None);
         let (mut content_type, mut headers) = (false, false);
@@ -326,16 +331,21 @@ impl<'a> LocalRequest<'a> {
             return None;
         }
         // PowerShell defaults to GET even when -Body is supplied.
-        Self::new(url?, Some(method.unwrap_or("GET")), body)
+        Self::new(url?, Some(method.unwrap_or("GET")), body, hive_api_port)
     }
 
-    fn new(url: &'a str, method: Option<&'a str>, body: Option<&'a str>) -> Option<Self> {
+    fn new(
+        url: &'a str,
+        method: Option<&'a str>,
+        body: Option<&'a str>,
+        hive_api_port: u16,
+    ) -> Option<Self> {
         let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
         if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") || method == "GET" && body.is_some()
         {
             return None;
         }
-        let (session, route) = local_session_route(url, method)?;
+        let (session, route) = local_session_route(url, method, hive_api_port)?;
         Some(Self {
             session,
             route,
@@ -376,74 +386,164 @@ fn token_hashtable<'a>(first: &'a str, args: &mut impl Iterator<Item = &'a str>)
         })
 }
 
+fn strip_http_scheme(url: &str) -> Option<&str> {
+    url.get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+}
+
+fn is_loopback_hive_authority(authority: &str, hive_api_port: u16) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    let Some((host, raw_port)) = lower.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        && raw_port.parse::<u16>() == Ok(hive_api_port)
+}
+
 /// True when the URL's path or query (after the authority, which may be the
 /// bracketed IPv6 loopback `[::1]`) contains curl glob characters.
 fn url_has_glob(url: &str) -> bool {
     let url = url.trim_matches(|c| c == '"' || c == '\'');
-    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let rest = strip_http_scheme(url).unwrap_or(url);
     let path = rest.split_once('/').map_or("", |(_, path)| path);
     path.contains(['{', '}', '[', ']'])
 }
 
-fn local_hive_url(url: &str) -> bool {
+fn local_hive_url(url: &str, hive_api_port: u16) -> bool {
     let url = url.trim_matches(|c| c == '"' || c == '\'');
     if url_has_glob(url) {
         return false;
     }
-    url.strip_prefix("http://")
-        .and_then(|rest| rest.split('/').next())
-        .is_some_and(|authority| {
-            matches!(authority, "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800")
-        })
+    strip_http_scheme(url)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| is_loopback_hive_authority(authority, hive_api_port))
 }
 
 /// True only when a client-specific parse accounts for every argument and every
-/// destination is the loopback Hive API. Any unknown option, proxy setting or
-/// positional argument that isn't a local Hive URL (curl accepts hosts without
-/// a scheme) makes this false, so the upload classifier stays in control.
-pub(super) fn only_local_hive_destinations(program: &str, args: &[&str]) -> bool {
+/// destination is the loopback Hive API on `hive_api_port`. Any unknown option,
+/// proxy setting, redirect to a non-Hive target, or positional argument that
+/// isn't a local Hive URL (curl accepts hosts without a scheme) makes this
+/// false, so the upload classifier stays in control.
+pub(super) fn only_local_hive_destinations(
+    program: &str,
+    args: &[&str],
+    hive_api_port: u16,
+) -> bool {
     match program {
-        "curl" => curl_destinations_local(args),
+        "curl" => curl_destinations_local(args, hive_api_port),
         "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm" => {
-            powershell_destination_local(args)
+            powershell_destination_local(args, hive_api_port)
         }
         _ => false,
     }
 }
 
-fn curl_destinations_local(args: &[&str]) -> bool {
-    const VALUE: &[&str] = &[
-        "-H", "--header", "-d", "--data", "--data-raw", "--data-binary", "--data-ascii",
-        "--data-urlencode", "--json", "-X", "--request", "--noproxy", "-o", "--output", "-F",
-        "--form", "--form-string", "-T", "--upload-file", "-A", "--user-agent", "-e",
-        "--referer", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
+fn curl_destinations_local(args: &[&str], hive_api_port: u16) -> bool {
+    const LONG_VALUE: &[&str] = &[
+        "--header",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-ascii",
+        "--data-urlencode",
+        "--json",
+        "--request",
+        "--noproxy",
+        "--output",
+        "--form",
+        "--form-string",
+        "--upload-file",
+        "--user-agent",
+        "--referer",
+        "--max-time",
+        "--connect-timeout",
+        "--write-out",
+        "--max-redirs",
+        "--retry",
+        "--retry-delay",
+        "--retry-max-time",
     ];
-    const FLAG: &[&str] = &[
-        "-s", "-S", "-f", "-q", "-sS", "-fsS", "-L", "-i", "-v", "--silent",
-        "--show-error", "--fail", "--location", "--include", "--verbose", "--compressed",
+    const LONG_FLAG: &[&str] = &[
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--fail-with-body",
+        "--location",
+        "--include",
+        "--verbose",
+        "--compressed",
+        "--insecure",
+        "--globoff",
+        "--no-buffer",
+        "--no-progress-meter",
+        "--http1.1",
+        "--http2",
+        "--get",
+        "--ipv4",
+        "--ipv6",
     ];
-    let mut urls = 0;
+    let mut urls = 0usize;
+    let mut end_of_options = false;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
-        if VALUE.contains(&arg) {
-            if args.next().is_none() {
+        if end_of_options {
+            if !local_hive_url(arg, hive_api_port) {
                 return false;
             }
-        } else if FLAG.contains(&arg) {
+            urls += 1;
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
         } else if let Some(url) = arg.strip_prefix("--url=") {
-            if !local_hive_url(url) {
+            if !local_hive_url(url, hive_api_port) {
                 return false;
             }
             urls += 1;
         } else if arg == "--url" {
-            if !args.next().is_some_and(local_hive_url) {
+            if !args
+                .next()
+                .is_some_and(|url| local_hive_url(url, hive_api_port))
+            {
                 return false;
             }
             urls += 1;
-        } else if arg.starts_with('-') {
-            // Unknown option (including -x/--proxy, --resolve, --connect-to, -K).
-            return false;
-        } else if local_hive_url(arg) {
+        } else if arg.starts_with("--") {
+            if let Some((flag, _value)) = arg.split_once('=') {
+                if !LONG_VALUE.contains(&flag) {
+                    return false;
+                }
+            } else if LONG_VALUE.contains(&arg) {
+                if args.next().is_none() {
+                    return false;
+                }
+            } else if !LONG_FLAG.contains(&arg) {
+                // Unknown option (including --proxy, --resolve, --connect-to, --config, --next).
+                return false;
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            if short.is_empty() {
+                return false;
+            }
+            let mut chars = short.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    's' | 'S' | 'f' | 'q' | 'L' | 'i' | 'v' | 'k' | 'g' | 'N' | 'G' | '4' | '6' => {
+                    }
+                    'H' | 'd' | 'X' | 'o' | 'F' | 'T' | 'A' | 'e' | 'm' | 'w' => {
+                        // Attached value (e.g. `-XPOST`, `-d@file`) consumes the rest of the token;
+                        // otherwise the next argv entry is the value.
+                        if chars.as_str().is_empty() && args.next().is_none() {
+                            return false;
+                        }
+                        break;
+                    }
+                    // Unknown short option (including `-x` proxy, `-K` config, `-:` next).
+                    _ => return false,
+                }
+            }
+        } else if local_hive_url(arg, hive_api_port) {
             urls += 1;
         } else {
             return false;
@@ -452,24 +552,58 @@ fn curl_destinations_local(args: &[&str]) -> bool {
     urls > 0
 }
 
-fn powershell_destination_local(args: &[&str]) -> bool {
-    const SWITCH: &[&str] = &["-noproxy", "-usebasicparsing", "-skipcertificatecheck"];
-    const VALUE: &[&str] = &[
-        "-method", "-contenttype", "-body", "-maximumredirection", "-headers", "-infile",
-        "-outfile", "-form",
+fn powershell_destination_local(args: &[&str], hive_api_port: u16) -> bool {
+    const SWITCH: &[&str] = &[
+        "-noproxy",
+        "-usebasicparsing",
+        "-skipcertificatecheck",
+        "-skiphttperrorcheck",
+        "-verbose",
+        "-debug",
     ];
-    let mut uri = false;
+    const VALUE: &[&str] = &[
+        "-method",
+        "-contenttype",
+        "-body",
+        "-maximumredirection",
+        "-headers",
+        "-infile",
+        "-outfile",
+        "-form",
+        "-timeoutsec",
+        "-erroraction",
+        "-ea",
+    ];
+    let mut urls = 0usize;
     let mut args = args.iter().copied();
     while let Some(arg) = args.next() {
-        let lower = arg.to_ascii_lowercase();
+        let (param, attached) = if arg.starts_with('-') {
+            match arg.split_once(':') {
+                Some((name, value)) => (name, Some(value)),
+                None => (arg, None),
+            }
+        } else {
+            if local_hive_url(arg, hive_api_port) {
+                urls += 1;
+                continue;
+            }
+            return false;
+        };
+        let lower = param.to_ascii_lowercase();
         if SWITCH.contains(&lower.as_str()) {
-        } else if lower == "-uri" {
-            if !args.next().is_some_and(local_hive_url) {
+            if attached.is_some() {
                 return false;
             }
-            uri = true;
+        } else if lower == "-uri" {
+            let Some(value) = attached.or_else(|| args.next()) else {
+                return false;
+            };
+            if !local_hive_url(value, hive_api_port) {
+                return false;
+            }
+            urls += 1;
         } else if VALUE.contains(&lower.as_str()) {
-            let Some(value) = args.next() else {
+            let Some(value) = attached.or_else(|| args.next()) else {
                 return false;
             };
             // A hashtable value may span several words: consume to its end.
@@ -479,11 +613,11 @@ fn powershell_destination_local(args: &[&str]) -> bool {
                 }
             }
         } else {
-            // Unknown parameter (including -Proxy) or a positional argument.
+            // Unknown parameter (including -Proxy, -AllowInsecureRedirect).
             return false;
         }
     }
-    uri
+    urls > 0
 }
 
 pub(super) fn body_variable(value: &str) -> bool {
@@ -499,7 +633,7 @@ pub(super) fn json_object(value: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_object())
 }
 
-pub(super) fn hive_api_port(url: &str) -> bool {
+pub(super) fn hive_api_port(url: &str, port: u16) -> bool {
     // curl expands `{a,b}` and `[1-3]` anywhere in the URL, so a globbed
     // authority (`localhost:1880{0}`) can still reach the Hive port.
     if url.contains(['{', '}', '[', ']']) {
@@ -512,18 +646,19 @@ pub(super) fn hive_api_port(url: &str) -> bool {
             .is_some_and(|authority| {
                 authority.split('@').any(|part| {
                     part.rsplit_once(':')
-                        .is_some_and(|(_, port)| port.parse() == Ok(18800u16))
+                        .is_some_and(|(_, raw)| raw.parse() == Ok(port))
                 })
             })
     })
 }
 
-fn local_session_route<'a>(url: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
-    let (authority, path) = url.strip_prefix("http://")?.split_once('/')?;
-    if !matches!(
-        authority,
-        "localhost:18800" | "127.0.0.1:18800" | "[::1]:18800"
-    ) {
+fn local_session_route<'a>(
+    url: &'a str,
+    method: &str,
+    hive_api_port: u16,
+) -> Option<(&'a str, &'a str)> {
+    let (authority, path) = strip_http_scheme(url)?.split_once('/')?;
+    if !is_loopback_hive_authority(authority, hive_api_port) {
         return None;
     }
     let (path, query) = path

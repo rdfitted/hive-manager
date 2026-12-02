@@ -158,7 +158,7 @@ impl GuardHarness {
             Ok(rule) => EvalOutcome {
                 decision: rule.action,
                 class: rule.class,
-                rule_id: rule.id.clone(),
+                rule_id: rule.rule_id,
                 reason_code: if rule.action == GuardDecision::Allow {
                     "allowed".into()
                 } else {

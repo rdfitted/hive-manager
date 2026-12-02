@@ -1,12 +1,12 @@
 //! Version 1 deterministic rules, evaluated against normalized calls.
 
-use super::call::{Access, Call, Input};
+use super::call::{Access, Call, Input, Vendor};
 use super::command::{Kind, PathOperand, Segment};
 use super::paths::{
     components, requested_spelling, same_protected_path, shell_reference_only, within,
     within_protected, Target,
 };
-use super::session_io::SeatContext;
+use super::session_io::{SeatContext, DEFAULT_HIVE_API_PORT};
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
 use std::cell::OnceCell;
@@ -17,10 +17,55 @@ use std::path::{Path, PathBuf};
 #[path = "false_freeze_tests.rs"]
 mod false_freeze_tests;
 
+const DEFAULT_TRIPWIRE_FREEZE_COUNT: u32 = 3;
+const DEFAULT_TRIPWIRE_WINDOW_SECS: u64 = 600;
+
+fn default_hive_api_port() -> u16 {
+    DEFAULT_HIVE_API_PORT
+}
+
+fn default_freeze_after_count() -> u32 {
+    DEFAULT_TRIPWIRE_FREEZE_COUNT
+}
+
+fn default_freeze_window_secs() -> u64 {
+    DEFAULT_TRIPWIRE_WINDOW_SECS
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TripwirePolicy {
+    #[serde(default = "default_freeze_after_count")]
+    pub freeze_after_count: u32,
+    #[serde(default = "default_freeze_window_secs")]
+    pub freeze_window_secs: u64,
+}
+
+impl Default for TripwirePolicy {
+    fn default() -> Self {
+        Self {
+            freeze_after_count: DEFAULT_TRIPWIRE_FREEZE_COUNT,
+            freeze_window_secs: DEFAULT_TRIPWIRE_WINDOW_SECS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FreezePolicy {
+    #[default]
+    Threshold,
+    Always,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     version: u32,
+    #[serde(default = "default_hive_api_port")]
+    pub hive_api_port: u16,
+    #[serde(default)]
+    pub tripwire: TripwirePolicy,
     rules: Vec<Rule>,
 }
 
@@ -29,17 +74,50 @@ pub(super) struct Policy {
 pub(super) struct Rule {
     pub id: String,
     pub class: DecisionClass,
+    #[serde(default)]
+    pub freeze: FreezePolicy,
     #[serde(rename = "match")]
     predicate: Predicate,
     pub action: GuardDecision,
     pub message: String,
 }
 
-pub(super) struct Evaluated<'a> {
-    pub rule: &'a Rule,
-    pub rule_id: &'a str,
+pub(super) struct Evaluated {
+    pub action: GuardDecision,
+    pub class: DecisionClass,
+    pub freeze_always: bool,
+    pub rule_id: String,
+    pub message: String,
     pub scope: Option<DecisionScope>,
     pub write_scope: Option<DecisionScope>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DecisionError {
+    pub code: &'static str,
+    pub message: Option<String>,
+}
+
+impl DecisionError {
+    pub fn code(code: &'static str) -> Self {
+        Self {
+            code,
+            message: None,
+        }
+    }
+
+    pub fn with_message(code: &'static str, message: String) -> Self {
+        Self {
+            code,
+            message: Some(message),
+        }
+    }
+}
+
+impl From<&'static str> for DecisionError {
+    fn from(code: &'static str) -> Self {
+        Self::code(code)
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,7 +157,15 @@ impl Policy {
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let text = std::str::from_utf8(bytes).map_err(|_| "invalid guard policy encoding")?;
         let policy: Self = toml::from_str(text).map_err(|_| "invalid guard policy TOML")?;
-        if policy.version != 1 || policy.rules.is_empty() || policy.rules.len() > 128 {
+        if policy.version != 1
+            || policy.hive_api_port == 0
+            || policy.tripwire.freeze_after_count == 0
+            || policy.tripwire.freeze_after_count > 1000
+            || policy.tripwire.freeze_window_secs == 0
+            || policy.tripwire.freeze_window_secs > 86_400
+            || policy.rules.is_empty()
+            || policy.rules.len() > 128
+        {
             return Err("unsupported guard policy");
         }
         let mut ids = HashSet::new();
@@ -94,6 +180,8 @@ impl Policy {
                 || is_fallback != (index == last)
                 || (rule.action == GuardDecision::Allow) != is_fallback
                 || is_fallback && rule.class != DecisionClass::Routine
+                || rule.freeze == FreezePolicy::Always
+                    && (rule.class != DecisionClass::Tripwire || rule.action != GuardDecision::Deny)
             {
                 return Err("invalid or duplicate guard rule");
             }
@@ -107,14 +195,14 @@ impl Policy {
         call: &Call,
         seat: &SeatState,
         state_dir: &Path,
-    ) -> Result<&Rule, &'static str> {
+    ) -> Result<Evaluated, &'static str> {
         let identity = SeatContext {
             session: "",
             seat: "",
             state_dir,
         };
         self.decide_with_scope(call, seat, &identity)
-            .map(|decision| decision.rule)
+            .map_err(|error| error.code)
     }
 
     pub fn decide_with_scope(
@@ -122,14 +210,17 @@ impl Policy {
         call: &Call,
         seat: &SeatState,
         identity: &SeatContext<'_>,
-    ) -> Result<Evaluated<'_>, &'static str> {
+    ) -> Result<Evaluated, DecisionError> {
         let segments = match &call.input {
-            Input::Command(command) => {
-                Segment::parse_for(command, call.tool == "PowerShell", Some(identity))?
-            }
+            Input::Command(command) => Segment::parse_for(
+                command,
+                call.tool == "PowerShell",
+                Some(identity),
+                self.hive_api_port,
+            )?,
             _ => Vec::new(),
         };
-        let mut observed = command_targets(&segments, call, seat, identity);
+        let mut observed = command_targets(&segments, call, seat, identity, self.hive_api_port);
         let (paths, optional, references) = match &call.input {
             Input::Paths(paths) => (paths.as_slice(), false, [].as_slice()),
             Input::Command(_) => ([].as_slice(), false, [].as_slice()),
@@ -148,26 +239,53 @@ impl Policy {
                 .iter()
                 .map(|raw| (Target::rejected(raw, &call.cwd, seat), call.access)),
         );
+        let agy_run_in_own_hook = call.vendor == Vendor::Agy
+            && call.tool == "run_command"
+            && cwd_in_own_hook_dir(&call.cwd, seat, identity);
         let context = EvalContext {
             seat,
             identity,
             observed: &observed,
             segments: &segments,
+            hive_api_port: self.hive_api_port,
+            agy_run_in_own_hook,
             broker_roots: OnceCell::new(),
         };
-        for class in [DecisionClass::Tripwire, DecisionClass::Routine] {
-            for rule in self
-                .rules
-                .iter()
-                .filter(|rule| rule.class == class && rule.action == GuardDecision::Deny)
-            {
-                if rule.predicate.matches(&context) {
-                    return Ok(context.evaluated(rule));
-                }
+        for rule in self
+            .rules
+            .iter()
+            .filter(|rule| rule.class == DecisionClass::Tripwire && rule.action == GuardDecision::Deny)
+        {
+            if rule.predicate.matches(&context) {
+                return Ok(context.evaluated(rule));
+            }
+        }
+        if agy_run_in_own_hook {
+            let (scope, write_scope) = context.scopes();
+            return Ok(Evaluated {
+                action: GuardDecision::Deny,
+                class: DecisionClass::Routine,
+                freeze_always: false,
+                rule_id: "agy_hook_folder_cwd".into(),
+                message: agy_hook_cwd_message(seat),
+                scope,
+                write_scope,
+            });
+        }
+        for rule in self
+            .rules
+            .iter()
+            .filter(|rule| rule.class == DecisionClass::Routine && rule.action == GuardDecision::Deny)
+        {
+            if rule.predicate.matches(&context) {
+                return Ok(context.evaluated(rule));
             }
         }
         if observed.opaque || segments.iter().any(Segment::ambiguous) {
-            return Err("command_ambiguous");
+            return Err(DecisionError::with_message(
+                "command_ambiguous",
+                ambiguous_command_message(&segments),
+            ));
         }
         if observed.unresolved
             || observed
@@ -175,9 +293,9 @@ impl Policy {
                 .iter()
                 .any(|(target, _)| !target.is_resolved())
         {
-            return Err("path_unresolved");
+            return Err(DecisionError::code("path_unresolved"));
         }
-        let rule = self.rules.last().ok_or("policy_invalid")?;
+        let rule = self.rules.last().ok_or(DecisionError::code("policy_invalid"))?;
         Ok(context.evaluated(rule))
     }
 }
@@ -198,11 +316,20 @@ fn command_targets(
     call: &Call,
     seat: &SeatState,
     identity: &SeatContext<'_>,
+    hive_api_port: u16,
 ) -> ObservedPaths {
     let mut directories = vec![call.cwd.clone()];
     let mut observed = ObservedPaths::default();
     for segment in segments {
-        observe_segment(segment, &directories, call, seat, identity, &mut observed);
+        observe_segment(
+            segment,
+            &directories,
+            call,
+            seat,
+            identity,
+            hive_api_port,
+            &mut observed,
+        );
         if segment.changes_directory() {
             observed.unresolved |=
                 !add_possible_directories(&mut directories, segment.directory_operand(), seat);
@@ -217,10 +344,11 @@ fn observe_segment(
     call: &Call,
     seat: &SeatState,
     identity: &SeatContext<'_>,
+    hive_api_port: u16,
     observed: &mut ObservedPaths,
 ) {
     let git = segment.git_command();
-    let kind = segment.kind(identity, git.as_ref());
+    let kind = segment.kind(identity, git.as_ref(), hive_api_port);
     let search = segment.search_sources();
     observed.opaque |= matches!(search, Some(Err(())));
 
@@ -419,11 +547,13 @@ struct EvalContext<'a> {
     identity: &'a SeatContext<'a>,
     observed: &'a ObservedPaths,
     segments: &'a [Segment],
+    hive_api_port: u16,
+    agy_run_in_own_hook: bool,
     broker_roots: OnceCell<Vec<PathBuf>>,
 }
 
 impl EvalContext<'_> {
-    fn evaluated<'a>(&self, rule: &'a Rule) -> Evaluated<'a> {
+    fn evaluated(&self, rule: &Rule) -> Evaluated {
         let (scope, write_scope) = self.scopes();
         let rule_id = if rule.action == GuardDecision::Allow && self.observed.project_runner {
             "project_runner"
@@ -438,8 +568,11 @@ impl EvalContext<'_> {
             &rule.id
         };
         Evaluated {
-            rule,
-            rule_id,
+            action: rule.action,
+            class: rule.class,
+            freeze_always: rule.freeze == FreezePolicy::Always,
+            rule_id: rule_id.to_owned(),
+            message: rule.message.clone(),
             scope,
             write_scope,
         }
@@ -504,7 +637,7 @@ impl EvalContext<'_> {
             .chain(self.observed.references.iter().map(|path| (path, true)))
             .any(|((target, observed), reference)| {
                 access.is_none_or(|access| access == *observed)
-                    && pattern.matches(target, self, reference)
+                    && pattern.matches(target, *observed, self, reference)
             })
     }
 
@@ -573,7 +706,7 @@ impl Predicate {
                         CommandPattern::GitPush => {
                             unreachable!("push decisions use repository context")
                         }
-                        CommandPattern::Upload => segment.upload(),
+                        CommandPattern::Upload => segment.upload(context.hive_api_port),
                     })
             }
             Self::Always => true,
@@ -582,7 +715,13 @@ impl Predicate {
 }
 
 impl PathPattern {
-    fn matches(&self, target: &Target, context: &EvalContext<'_>, reference: bool) -> bool {
+    fn matches(
+        &self,
+        target: &Target,
+        observed_access: Access,
+        context: &EvalContext<'_>,
+        reference: bool,
+    ) -> bool {
         let seat = context.seat;
         match self {
             Self::GuardState => {
@@ -606,20 +745,16 @@ impl PathPattern {
                                 })
                         })
             }
-            Self::SeatHookDirectory => target.either(|path| {
-                within_protected(path, &context.identity.state_dir.join(super::HOOK_DIR))
-                    || super::sorted_hook_parent(context.identity.state_dir).is_some_and(|parent| {
-                        within_protected(path, &parent.join(super::AGY_HOOK_DIR))
-                    })
-                    // Any session's sorted hook directory, so a seat in one hive cannot
-                    // rename or remove another hive's hooks.
-                    || lower_components(path).windows(4).any(|parts| {
-                        parts[0] == ".hive-manager"
-                            && parts[1] == "worktrees"
-                            && uuid::Uuid::parse_str(&parts[2]).is_ok()
-                            && parts[3] == super::AGY_HOOK_DIR
-                    })
-            }),
+            Self::SeatHookDirectory => {
+                if !matches_seat_hook_directory(target, context.identity) {
+                    return false;
+                }
+                if context.agy_run_in_own_hook {
+                    explicitly_targets_hook_dir(target, observed_access, context.identity)
+                } else {
+                    true
+                }
+            }
             // Removing or moving a directory that holds sorted hooks takes the hooks with
             // it: `.hive-manager/worktrees` and `.hive-manager/worktrees/<sid>`. That is
             // `..` from every seat worktree, and read commands the guard does not know
@@ -715,4 +850,172 @@ fn contains(parts: &[String], elements: &[&str]) -> bool {
 
 fn exact_child(path: &Path, root: Option<&Path>, name: &str) -> bool {
     root.is_some_and(|root| same_protected_path(path, &root.join(name)))
+}
+
+fn matches_seat_hook_directory(target: &Target, identity: &SeatContext<'_>) -> bool {
+    target.either(|path| {
+        within_protected(path, &identity.state_dir.join(super::HOOK_DIR))
+            || super::sorted_hook_parent(identity.state_dir)
+                .is_some_and(|parent| within_protected(path, &parent.join(super::AGY_HOOK_DIR)))
+            // Any session's sorted hook directory, so a seat in one hive cannot
+            // rename or remove another hive's hooks.
+            || lower_components(path).windows(4).any(|parts| {
+                parts[0] == ".hive-manager"
+                    && parts[1] == "worktrees"
+                    && uuid::Uuid::parse_str(&parts[2]).is_ok()
+                    && parts[3] == super::AGY_HOOK_DIR
+            })
+    })
+}
+
+fn own_seat_hook_dirs(identity: &SeatContext<'_>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if identity.seat.is_empty() {
+        return dirs;
+    }
+    dirs.push(identity.state_dir.join(super::HOOK_DIR).join(identity.seat));
+    if let Some(parent) = super::sorted_hook_parent(identity.state_dir) {
+        dirs.push(parent.join(super::AGY_HOOK_DIR).join(identity.seat));
+    }
+    dirs
+}
+
+fn path_in_own_hook_dir(path: &Path, identity: &SeatContext<'_>) -> bool {
+    own_seat_hook_dirs(identity)
+        .iter()
+        .any(|root| within_protected(path, root))
+}
+
+fn cwd_in_own_hook_dir(cwd: &Path, seat: &SeatState, identity: &SeatContext<'_>) -> bool {
+    if identity.seat.is_empty() {
+        return false;
+    }
+    let check = |path: &Path| path_in_own_hook_dir(path, identity);
+    check(cwd)
+        || requested_spelling(cwd, seat).is_ok_and(|path| check(&path))
+        || std::fs::canonicalize(cwd).is_ok_and(|path| check(&path))
+}
+
+fn target_in_own_hook_dir(target: &Target, identity: &SeatContext<'_>) -> bool {
+    let check = |path: &Path| path_in_own_hook_dir(path, identity);
+    let requested_in = check(target.requested());
+    let resolved_in = target.resolved().is_none_or(check);
+    requested_in && resolved_in
+}
+
+fn explicitly_targets_hook_dir(
+    target: &Target,
+    access: Access,
+    identity: &SeatContext<'_>,
+) -> bool {
+    // Targeting any hook folder outside this seat's own leaf stays a tripwire.
+    if !target_in_own_hook_dir(target, identity) {
+        return true;
+    }
+    let raw = target.raw().trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let normalized = raw.replace('\\', "/");
+    if Path::new(raw).is_absolute()
+        || normalized.starts_with('/')
+        || normalized.starts_with("~")
+        || normalized.starts_with('$')
+        || normalized.starts_with('%')
+        || matches!(
+            normalized.as_bytes(),
+            [drive, b':', ..] if drive.is_ascii_alphabetic()
+        )
+    {
+        return true;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if lower.split('/').any(|part| {
+        matches!(
+            part,
+            ".." | ".agents"
+                | "hooks.json"
+                | "hooks.sha256"
+                | "zz-guard-hooks"
+                | "guard-hooks"
+        )
+    }) {
+        return true;
+    }
+    access == Access::Write
+        && matches!(lower.trim_end_matches('/'), "." | "*" | "*.*" | "**")
+}
+
+fn display_worktree(seat: &SeatState) -> Option<String> {
+    let path = seat.worktree_spelling.as_ref().or(seat.worktree.as_ref())?;
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(plain) = raw.strip_prefix(r"\\?\") {
+        plain.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    Some(stripped)
+}
+
+fn agy_hook_cwd_message(seat: &SeatState) -> String {
+    match display_worktree(seat) {
+        Some(worktree) => format!(
+            "agy ran this in its hook folder. Pass Cwd={worktree} on run_command."
+        ),
+        None => "agy ran this in its hook folder. Pass Cwd=<your worktree path> on run_command."
+            .to_owned(),
+    }
+}
+
+fn ambiguous_command_message(segments: &[Segment]) -> String {
+    if segments
+        .iter()
+        .any(|s| matches!(s.program(), "select-object" | "select"))
+    {
+        return "Hive guard could not classify this Select-Object filter. Use a read-only pipeline filter such as `npm test | Select-Object -Last 50` (script blocks and expressions are not allowed)."
+            .to_owned();
+    }
+    if segments.iter().any(|s| s.program() == "node") {
+        return "Hive guard could not classify this node command. Run a worktree-relative script file such as `node scripts/x.js` from your worktree (inline `-e`/`--eval`/`-p` is not allowed)."
+            .to_owned();
+    }
+    if segments
+        .iter()
+        .any(|s| matches!(s.program(), "python" | "python3" | "py"))
+    {
+        return "Hive guard could not classify this python command. Run a worktree-relative `.py` script (e.g. `python scripts/check.py`) or supported module (`python -m pytest`) from your worktree (inline `-c` and outside-worktree scripts are not allowed)."
+            .to_owned();
+    }
+    if segments.iter().any(|s| s.program() == "npx") {
+        return "Hive guard could not classify this npx command. Run a recognized local project runner (e.g. `npx vitest run`, `npx tsc`, `npx eslint`) or pass `--no-install` from your worktree."
+            .to_owned();
+    }
+    if segments
+        .iter()
+        .any(|s| matches!(s.program(), "npm" | "pnpm" | "yarn"))
+    {
+        return "Hive guard could not classify this package-manager command. Use `npm ci`, `npm test`, or `npm run <script>` from your worktree without changing the project root."
+            .to_owned();
+    }
+    if segments.iter().any(|s| s.program() == "cargo") {
+        return "Hive guard could not classify this cargo command. Run `cargo test`, `cargo check`, `cargo build`, `cargo clippy`, or `cargo fmt` inside your worktree (use `cd <subdir> && cargo ...` instead of `--manifest-path`)."
+            .to_owned();
+    }
+    if segments.iter().any(|s| {
+        matches!(
+            s.program(),
+            "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
+        )
+    }) {
+        return "Hive guard could not classify this HTTP request. For the local Hive API use `curl -q --noproxy '*' ...` or `Invoke-RestMethod -NoProxy -MaximumRedirection 0 ...`."
+            .to_owned();
+    }
+    if segments.len() > 1 {
+        return "Hive guard could not classify this compound shell command. Run recognized worktree commands (e.g. `cd <subdir> && npm ci`, `npm test 2>&1 | tail -50`, or `npm test | Select-Object -Last 50`) with safe read-only filters."
+            .to_owned();
+    }
+    "Hive guard could not classify the shell operation. Run a recognized command inside your worktree (e.g. `npm ci`, `npm test`, `node scripts/x.js`, `npx vitest run`, `python scripts/check.py`, `cargo test`)."
+        .to_owned()
 }

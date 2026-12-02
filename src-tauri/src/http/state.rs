@@ -10,11 +10,40 @@ use crate::events::EventBus;
 use crate::pty::PtyManager;
 use crate::session::SessionController;
 use crate::storage::ConversationMessage;
-use crate::storage::{AppConfig, ApplicationStateDb, SessionStorage};
+use crate::storage::{AppConfig, ApplicationStateDb, ConversationAuthor, SessionStorage};
+
+/// A message or injection received while a session is frozen, queued for
+/// ordered FIFO delivery when an operator resumes the hive (#522).
+pub(crate) enum QueuedFrozenDelivery {
+    Conversation {
+        agent_id: String,
+        from: String,
+        content: String,
+        authenticated_actor: Option<ConversationAuthor>,
+    },
+    OperatorInject {
+        target_agent_id: String,
+        message: String,
+        submit: bool,
+    },
+    QueenInject {
+        queen_id: String,
+        target_worker_id: String,
+        message: String,
+        submit: bool,
+    },
+    EvaluatorInject {
+        evaluator_id: String,
+        target_agent_id: String,
+        message: String,
+        submit: bool,
+    },
+}
 
 #[allow(dead_code)]
 pub struct AppState {
     pub(crate) pending_approvals: parking_lot::Mutex<std::collections::HashMap<String, crate::actions::approval::PendingApproval>>,
+    pub(crate) frozen_message_queue: parking_lot::Mutex<std::collections::HashMap<String, std::collections::VecDeque<QueuedFrozenDelivery>>>,
     pub config: Arc<RwLock<AppConfig>>,
     pub pty_manager: Arc<PLRwLock<PtyManager>>,
     pub session_controller: Arc<PLRwLock<SessionController>>,
@@ -49,6 +78,7 @@ impl AppState {
         session_controller.write().set_queue_repo(Arc::clone(queue_manager.repo()));
         let state = Self {
             pending_approvals: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            frozen_message_queue: parking_lot::Mutex::new(std::collections::HashMap::new()),
             config,
             pty_manager,
             session_controller,
@@ -123,5 +153,77 @@ impl AppState {
                 severity: Severity::Info,
             })
             .await
+    }
+
+    pub(crate) fn enqueue_frozen_delivery(&self, session_id: &str, item: QueuedFrozenDelivery) {
+        self.frozen_message_queue
+            .lock()
+            .entry(session_id.to_owned())
+            .or_default()
+            .push_back(item);
+    }
+
+    pub(crate) fn take_frozen_deliveries(
+        &self,
+        session_id: &str,
+    ) -> std::collections::VecDeque<QueuedFrozenDelivery> {
+        self.frozen_message_queue
+            .lock()
+            .remove(session_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_session_frozen(&self, session_id: &str) -> bool {
+        let project = self
+            .session_controller
+            .read()
+            .get_session(session_id)
+            .map(|session| session.project_path)
+            .or_else(|| {
+                self.storage
+                    .load_session(session_id)
+                    .ok()
+                    .map(|session| std::path::PathBuf::from(session.project_path))
+                    .filter(|path| path.is_absolute())
+            });
+        let Some(project) = project else {
+            return false;
+        };
+        crate::guard::frozen::is_frozen(&crate::session::tripwire::state_dir(&project, session_id))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn emit_conversation_message_sync(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        message: &ConversationMessage,
+    ) {
+        let Ok(mut payload) = serde_json::to_value(message) else {
+            return;
+        };
+        if let Some(fields) = payload.as_object_mut() {
+            fields.insert("session_id".into(), serde_json::json!(session_id));
+            fields.insert("agent_id".into(), serde_json::json!(agent_id));
+        }
+        if let Some(app_handle) = self.app_handle.as_ref() {
+            let _ = app_handle.emit("conversation-message", payload.clone());
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let event_bus = Arc::clone(&self.event_bus);
+            let event = Event {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: session_id.to_string(),
+                cell_id: None,
+                agent_id: Some(agent_id.to_string()),
+                event_type: EventType::ConversationMessage,
+                timestamp: message.timestamp,
+                payload,
+                severity: Severity::Info,
+            };
+            handle.spawn(async move {
+                let _ = event_bus.publish(event).await;
+            });
+        }
     }
 }

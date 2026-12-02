@@ -658,12 +658,16 @@ mod tests {
         let caller = ["--settings={\"verbosity\":\"normal\"}", "-i", "prompt"];
         let (args, attached) = antigravity::guard_args(&caller, &spec, &fixture_hook()).unwrap();
         assert_eq!(args, ["-i", "prompt"]);
-        assert_eq!([attached[0].as_str(), attached[2].as_str()], ["--settings", "--add-dir"]);
+        assert_eq!(
+            [attached[0].as_str(), attached[2].as_str(), attached[4].as_str()],
+            ["--settings", "--add-dir", "--add-dir"]
+        );
+        assert_eq!(Path::new(&attached[3]), cwd);
         let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&attached[1]).unwrap()).unwrap();
         assert_eq!(settings["orchestrator"], extra["orchestrator"]);
         assert_eq!(settings["verbosity"], "normal");
-        assert_eq!(settings["trustedWorkspaces"], serde_json::json!([attached[3], cwd]));
-        let hook_path = Path::new(&attached[3]).join(".agents").join("hooks.json");
+        assert_eq!(settings["trustedWorkspaces"], serde_json::json!([cwd, attached[5]]));
+        let hook_path = Path::new(&attached[5]).join(".agents").join("hooks.json");
         let ownership_path = hook_path.with_file_name("hooks.sha256");
         let metadata = hook_path.metadata().unwrap();
         assert!(metadata.permissions().readonly());
@@ -827,15 +831,19 @@ mod tests {
             let (_, flags) = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap();
             assert_eq!(flags.iter().filter(|arg| *arg == "--settings").count(), 1);
             assert_eq!(flags[2], "--add-dir");
+            assert_eq!(Path::new(&flags[3]), cwd);
+            assert_eq!(flags[4], "--add-dir");
+            let hook_dir = &flags[5];
             let settings: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&flags[1]).unwrap()).unwrap();
             assert_eq!(settings["orchestrator"], extra["orchestrator"]);
-            let mut expected = vec![serde_json::json!(flags[3])];
+            let mut expected = Vec::new();
             if let Some(worktree) = worktree {
                 expected.push(serde_json::json!(worktree));
             }
+            expected.push(serde_json::json!(hook_dir));
             assert_eq!(settings["trustedWorkspaces"], serde_json::json!(expected));
-            let hook = Path::new(&flags[3]).join(".agents/hooks.json");
+            let hook = Path::new(hook_dir).join(".agents/hooks.json");
             assert!(hook.is_file());
             let expected_root = if worktree.is_some() {
                 project.join(".hive-manager").join("worktrees").join(base.session)
@@ -843,13 +851,7 @@ mod tests {
             } else {
                 state_dir.join(crate::guard::HOOK_DIR).join(seat)
             };
-            assert_eq!(Path::new(&flags[3]), expected_root);
-            // agy runs shell commands in its alphabetically first workspace, which
-            // must be the seat's cwd, never its protected hook directory.
-            assert!(
-                cwd.to_string_lossy().to_lowercase() < flags[3].to_lowercase(),
-                "{} must sort before {}", cwd.display(), flags[3]
-            );
+            assert_eq!(Path::new(hook_dir), expected_root);
             #[cfg(windows)]
             {
                 let mut permissions = hook.metadata().unwrap().permissions();
