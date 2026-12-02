@@ -436,11 +436,35 @@ pub fn cleanup_session_worktrees(session: &Session) -> Result<(), String> {
         cleanup_errors.push(format!("worktree prune: {}", err.message));
     }
 
+    for prefix in &session_prefixes {
+        if let Err(err) = remove_agy_hook_dir(prefix) {
+            cleanup_errors.push(err);
+        }
+    }
+
     if cleanup_errors.is_empty() {
         Ok(())
     } else {
         Err(cleanup_errors.join(" | "))
     }
+}
+
+/// Remove the session's sorted agy hook directory (see `crate::guard::AGY_HOOK_DIR`),
+/// which lives beside the seat worktrees but is not a git worktree itself. A
+/// symlink or junction in its place is unlinked, never followed.
+fn remove_agy_hook_dir(session_worktrees: &Path) -> Result<(), String> {
+    let hooks = session_worktrees.join(crate::guard::AGY_HOOK_DIR);
+    let metadata = match std::fs::symlink_metadata(&hooks) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {}", hooks.display(), err)),
+    };
+    let result = if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        std::fs::remove_dir(&hooks).or_else(|_| std::fs::remove_file(&hooks))
+    } else {
+        std::fs::remove_dir_all(&hooks)
+    };
+    result.map_err(|err| format!("{}: {}", hooks.display(), err))
 }
 
 /// Run a git command in the specified directory.
@@ -671,6 +695,25 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(hive.join(".eslintrc.json")).unwrap())
                 .unwrap();
         assert_eq!(parsed, serde_json::json!({ "root": true }));
+    }
+
+    #[test]
+    fn remove_agy_hook_dir_clears_sorted_hooks_and_tolerates_absence() {
+        let temp = TempDir::new().unwrap();
+        let session = temp.path().join("worktrees").join("sid");
+        let seat_hooks = session
+            .join(crate::guard::AGY_HOOK_DIR)
+            .join("worker-1")
+            .join(".agents");
+        std::fs::create_dir_all(&seat_hooks).unwrap();
+        std::fs::write(seat_hooks.join("hooks.json"), "{}").unwrap();
+        let worktree = session.join("worker-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        remove_agy_hook_dir(&session).unwrap();
+        assert!(!session.join(crate::guard::AGY_HOOK_DIR).exists());
+        assert!(worktree.is_dir(), "seat worktrees are git's to remove");
+        remove_agy_hook_dir(&session).unwrap();
     }
 
     #[test]
