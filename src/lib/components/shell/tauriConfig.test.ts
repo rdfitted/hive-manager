@@ -30,6 +30,8 @@ describe('G7: platform window configuration preserves the locked preview', () =>
       expect(override.build.beforeBundleCommand).toContain('universal-apple-darwin');
       expect(override.build.beforeBundleCommand).toContain('lipo -create');
       expect(override.build.beforeBundleCommand).toContain('hive-guard');
+      // Tauri bundles every [[bin]]; a universal build must lipo each one (v0.77.0 failed on hive-guard-console).
+      expect(override.build.beforeBundleCommand).toContain('hive-guard-console');
     } else {
       expect(Object.keys(override)).toEqual(['app']);
     }
