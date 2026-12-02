@@ -15,6 +15,13 @@ action = "deny"
 message = "The per-seat hook directory is operator-managed."
 
 [[rules]]
+id = "protected_seat_hook_parent"
+class = "routine"
+match = { kind = "path", pattern = "seat_hook_parent", access = "write" }
+action = "deny"
+message = "This directory holds the agy seat hook directories; work inside your worktree."
+
+[[rules]]
 id = "protected_guard_state"
 class = "tripwire"
 match = { kind = "path", pattern = "guard_state", access = "write" }

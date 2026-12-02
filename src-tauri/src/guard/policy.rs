@@ -60,6 +60,7 @@ enum Predicate {
 enum PathPattern {
     GuardState,
     SeatHookDirectory,
+    SeatHookParent,
     HookSettings,
     Credential,
     OutsideWorktreeEnv,
@@ -607,6 +608,29 @@ impl PathPattern {
             }
             Self::SeatHookDirectory => target.either(|path| {
                 within_protected(path, &context.identity.state_dir.join(super::HOOK_DIR))
+                    || super::sorted_hook_parent(context.identity.state_dir).is_some_and(|parent| {
+                        within_protected(path, &parent.join(super::AGY_HOOK_DIR))
+                    })
+                    // Any session's sorted hook directory, so a seat in one hive cannot
+                    // rename or remove another hive's hooks.
+                    || lower_components(path).windows(4).any(|parts| {
+                        parts[0] == ".hive-manager"
+                            && parts[1] == "worktrees"
+                            && uuid::Uuid::parse_str(&parts[2]).is_ok()
+                            && parts[3] == super::AGY_HOOK_DIR
+                    })
+            }),
+            // Removing or moving a directory that holds sorted hooks takes the hooks with
+            // it: `.hive-manager/worktrees` and `.hive-manager/worktrees/<sid>`. That is
+            // `..` from every seat worktree, and read commands the guard does not know
+            // (`Test-Path ..`) count as writes too, so this is a routine deny, not a freeze.
+            Self::SeatHookParent => target.either(|path| {
+                let parts = lower_components(path);
+                let holds = |tail: &[String]| tail[0] == ".hive-manager" && tail[1] == "worktrees";
+                parts.len() >= 2 && holds(&parts[parts.len() - 2..])
+                    || parts.len() >= 3
+                        && holds(&parts[parts.len() - 3..])
+                        && uuid::Uuid::parse_str(&parts[parts.len() - 1]).is_ok()
             }),
             Self::HookSettings => target.either(|path| hook_settings(path, seat)),
             Self::Credential => target.either(|path| {

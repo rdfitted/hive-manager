@@ -771,6 +771,39 @@ mod tests {
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), wrapped);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn guard_agy_refuses_a_junctioned_session_worktrees_directory() {
+        use std::os::windows::process::CommandExt;
+        let temp = tempfile::tempdir().unwrap();
+        let base = guard_spec(temp.path(), &|_| None);
+        let (project, cwd) = crate::cli::folder_trust::managed_worktree_fixture(
+            temp.path(), "repo", base.session, "worker-1",
+        );
+        let state_dir = project.join(".hive-manager").join(base.session);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // Move the session's worktrees elsewhere and leave a junction in their place.
+        let session_worktrees = cwd.parent().unwrap().to_path_buf();
+        let moved = temp.path().join("elsewhere");
+        std::fs::rename(&session_worktrees, &moved).unwrap();
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J", &session_worktrees.to_string_lossy(), &moved.to_string_lossy()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        let recorded = |id: &str| (id == base.session).then(|| project.clone());
+        let spec = GuardSpawn {
+            cwd: &cwd, worktree: Some(&cwd), state_dir: &state_dir, project_of: &recorded, ..base
+        };
+        let error = antigravity::guard_args(&["-i", "prompt"], &spec, &fixture_hook()).unwrap_err();
+        assert!(error.contains("redirected"), "{error}");
+        assert!(!moved.join(crate::guard::AGY_HOOK_DIR).exists());
+    }
+
     #[test]
     fn guard_agy_trusts_verified_shared_primary_and_keeps_project_root_consent() {
         let temp = tempfile::tempdir().unwrap();
@@ -804,6 +837,19 @@ mod tests {
             assert_eq!(settings["trustedWorkspaces"], serde_json::json!(expected));
             let hook = Path::new(&flags[3]).join(".agents/hooks.json");
             assert!(hook.is_file());
+            let expected_root = if worktree.is_some() {
+                project.join(".hive-manager").join("worktrees").join(base.session)
+                    .join(crate::guard::AGY_HOOK_DIR).join(seat)
+            } else {
+                state_dir.join(crate::guard::HOOK_DIR).join(seat)
+            };
+            assert_eq!(Path::new(&flags[3]), expected_root);
+            // agy runs shell commands in its alphabetically first workspace, which
+            // must be the seat's cwd, never its protected hook directory.
+            assert!(
+                cwd.to_string_lossy().to_lowercase() < flags[3].to_lowercase(),
+                "{} must sort before {}", cwd.display(), flags[3]
+            );
             #[cfg(windows)]
             {
                 let mut permissions = hook.metadata().unwrap().permissions();

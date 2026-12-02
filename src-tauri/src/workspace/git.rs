@@ -436,11 +436,56 @@ pub fn cleanup_session_worktrees(session: &Session) -> Result<(), String> {
         cleanup_errors.push(format!("worktree prune: {}", err.message));
     }
 
+    if !matches!(session.session_type, SessionType::Fusion { .. } | SessionType::Debate { .. }) {
+        let manager = session.project_path.join(".hive-manager");
+        if let Err(err) = remove_agy_hook_dir(&manager, &session.id) {
+            cleanup_errors.push(err);
+        }
+    }
+
     if cleanup_errors.is_empty() {
         Ok(())
     } else {
         Err(cleanup_errors.join(" | "))
     }
+}
+
+/// Remove the session's sorted agy hook directory (see `crate::guard::AGY_HOOK_DIR`),
+/// `<manager>/worktrees/<session>/zz-guard-hooks`, which is not a git worktree. The
+/// manager directory is resolved once and `worktrees` and `<session>` must be real
+/// directories under it, so a junction on the way is never followed; a link in
+/// place of the hook directory itself is unlinked, not followed.
+fn remove_agy_hook_dir(manager: &Path, session_id: &str) -> Result<(), String> {
+    let mut parent = match manager.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {}", manager.display(), err)),
+    };
+    for part in ["worktrees", session_id] {
+        parent.push(part);
+        match parent.canonicalize() {
+            Ok(resolved) if resolved == parent => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {
+                return Err(format!(
+                    "{}: redirected; agy hook directory left in place",
+                    parent.display()
+                ))
+            }
+        }
+    }
+    let hooks = parent.join(crate::guard::AGY_HOOK_DIR);
+    let metadata = match std::fs::symlink_metadata(&hooks) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("{}: {}", hooks.display(), err)),
+    };
+    let result = if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        std::fs::remove_dir(&hooks).or_else(|_| std::fs::remove_file(&hooks))
+    } else {
+        std::fs::remove_dir_all(&hooks)
+    };
+    result.map_err(|err| format!("{}: {}", hooks.display(), err))
 }
 
 /// Run a git command in the specified directory.
@@ -671,6 +716,59 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(hive.join(".eslintrc.json")).unwrap())
                 .unwrap();
         assert_eq!(parsed, serde_json::json!({ "root": true }));
+    }
+
+    #[test]
+    fn remove_agy_hook_dir_clears_sorted_hooks_and_tolerates_absence() {
+        let temp = TempDir::new().unwrap();
+        let manager = temp.path().join(".hive-manager");
+        let session = manager.join("worktrees").join("sid");
+        let seat_hooks = session
+            .join(crate::guard::AGY_HOOK_DIR)
+            .join("worker-1")
+            .join(".agents");
+        std::fs::create_dir_all(&seat_hooks).unwrap();
+        let hook_file = seat_hooks.join("hooks.json");
+        std::fs::write(&hook_file, "{}").unwrap();
+        // Provisioning marks the hook files read-only; cleanup must still remove them.
+        let mut permissions = std::fs::metadata(&hook_file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&hook_file, permissions).unwrap();
+        let worktree = session.join("worker-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        remove_agy_hook_dir(&manager, "sid").unwrap();
+        assert!(!session.join(crate::guard::AGY_HOOK_DIR).exists());
+        assert!(worktree.is_dir(), "seat worktrees are git's to remove");
+        remove_agy_hook_dir(&manager, "sid").unwrap();
+        remove_agy_hook_dir(&temp.path().join("absent"), "sid").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_agy_hook_dir_never_follows_a_redirected_parent() {
+        use std::os::windows::process::CommandExt;
+        let temp = TempDir::new().unwrap();
+        let manager = temp.path().join(".hive-manager");
+        let outside = temp.path().join("outside");
+        let victim = outside.join("sid").join(crate::guard::AGY_HOOK_DIR).join("keep.txt");
+        std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::create_dir_all(&manager).unwrap();
+        let link = manager.join("worktrees");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J", &link.to_string_lossy(), &outside.to_string_lossy()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+
+        let error = remove_agy_hook_dir(&manager, "sid").unwrap_err();
+        assert!(error.contains("redirected"), "{error}");
+        assert!(victim.is_file(), "the junction target must survive cleanup");
     }
 
     #[test]

@@ -31,7 +31,8 @@ pub(super) fn guard_args<'a>(
     if overlay.contains_key("hooks") {
         return Err("agy --settings does not accept a hooks key".into());
     }
-    let root = spec.state_dir.join(crate::guard::HOOK_DIR).join(spec.seat);
+    let location = hook_location(spec);
+    let root = location.base.join(location.name).join(spec.seat);
     let root_arg = root.to_str().ok_or("agy guard hook directory is not UTF-8")?;
     let mut trust = crate::cli::folder_trust::guarded_agy_trust_args(
         spec.seat, spec.cwd, spec.project_of, spec.store_dir, &overlay, &root,
@@ -39,14 +40,63 @@ pub(super) fn guard_args<'a>(
     if trust.is_empty() {
         return Err("agy requires a trusted hook directory".into());
     }
-    provision_hook_file(spec, hook)?;
+    provision_hook_file(spec, hook, &location)?;
     trust.extend(["--add-dir".to_string(), root_arg.to_string()]);
     Ok((caller, trust))
 }
 
-fn provision_hook_file(spec: &super::GuardSpawn<'_>, hook: &super::GuardHook<'_>) -> Result<(), String> {
-    let parent = spec.state_dir.canonicalize()
+/// Where a seat's hook directory goes: beside the session's worktrees when the seat
+/// runs in one of them, so agy picks the worktree as its command directory (see
+/// [`crate::guard::AGY_HOOK_DIR`]); otherwise under the session state dir, where
+/// the cwd (the project root, or a fusion or debate cell) already sorts first.
+fn hook_location(spec: &super::GuardSpawn<'_>) -> HookLocation {
+    let same = |left: &Path, right: &Path| {
+        left.canonicalize().ok().zip(right.canonicalize().ok()).is_some_and(|(left, right)| left == right)
+    };
+    let sorted = crate::guard::sorted_hook_parent(spec.state_dir).zip(spec.cwd.parent());
+    match (sorted, spec.state_dir.parent(), spec.state_dir.file_name()) {
+        (Some((parent, cwd_parent)), Some(manager), Some(session)) if same(cwd_parent, &parent) => {
+            HookLocation {
+                // Spelled like the cwd, so the two workspaces share a prefix and sort
+                // on the components that differ.
+                base: cwd_parent.to_path_buf(),
+                anchor: manager.to_path_buf(),
+                between: vec!["worktrees".into(), session.to_os_string()],
+                name: crate::guard::AGY_HOOK_DIR,
+            }
+        }
+        _ => HookLocation {
+            base: spec.state_dir.to_path_buf(),
+            anchor: spec.state_dir.to_path_buf(),
+            between: Vec::new(),
+            name: crate::guard::HOOK_DIR,
+        },
+    }
+}
+
+/// A seat's hook directory is `base/name/<seat>`. Provisioning resolves `anchor`
+/// once and then requires every component of `between`, `name`, the seat and
+/// `.agents` to be a real directory, so no junction on the way is followed.
+struct HookLocation {
+    base: std::path::PathBuf,
+    anchor: std::path::PathBuf,
+    between: Vec<std::ffi::OsString>,
+    name: &'static str,
+}
+
+fn provision_hook_file(
+    spec: &super::GuardSpawn<'_>,
+    hook: &super::GuardHook<'_>,
+    location: &HookLocation,
+) -> Result<(), String> {
+    let mut parent = location.anchor.canonicalize()
         .map_err(|error| format!("could not verify agy hook state directory: {error}"))?;
+    for part in &location.between {
+        parent.push(part);
+        if parent.canonicalize().ok().as_ref() != Some(&parent) {
+            return Err("could not verify agy hook state directory: redirected or missing".into());
+        }
+    }
     if let Some(worktree) = spec.worktree {
         let worktree = worktree.canonicalize()
             .map_err(|error| format!("could not verify the agy worktree: {error}"))?;
@@ -62,8 +112,8 @@ fn provision_hook_file(spec: &super::GuardSpawn<'_>, hook: &super::GuardHook<'_>
     });
     let setup = || -> std::io::Result<()> {
         let mut expected = parent;
-        for name in [crate::guard::HOOK_DIR, spec.seat, ".agents"] {
-            expected.push(name);
+        for part in [location.name, spec.seat, ".agents"] {
+            expected.push(part);
             std::fs::create_dir_all(&expected)?;
             if expected.canonicalize()? != expected {
                 return Err(std::io::Error::other("redirected agy hook directory"));

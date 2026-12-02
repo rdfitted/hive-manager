@@ -2334,3 +2334,152 @@ fn seats_write_their_maintain_check_outputs_but_never_the_app_verdict() {
         }
     }
 }
+
+#[test]
+fn agy_sorted_hook_directory_is_the_seat_hook_tripwire_and_worktree_searches_are_not() {
+    let temp = tempfile::tempdir().expect("temporary guard root");
+    let session = "c161e3ea-eb8c-445d-a3f4-66b40b37b50c";
+    let manager = temp.path().join("repo").join(".hive-manager");
+    let state = manager.join(session);
+    let worktree = manager.join("worktrees").join(session).join("worker-3");
+    fs::create_dir_all(&worktree).expect("worktree");
+    crate::guard::provision(&state, "worker-3", Some(&worktree)).expect("guard provision");
+    let hooks = crate::guard::sorted_hook_parent(&state)
+        .expect("sorted hook parent")
+        .join(crate::guard::AGY_HOOK_DIR)
+        .join("worker-3");
+    fs::create_dir_all(hooks.join(".agents")).expect("hook dir");
+    let args = Args {
+        vendor: Vendor::Agy,
+        session: "hive-session".into(),
+        seat: "worker-3".into(),
+        state_dir: state.clone(),
+    };
+    let run = |cwd: &Path, name: &str, tool_args: serde_json::Value| {
+        let input = serde_json::to_vec(&json!({
+            "conversationId": "conversation", "cwd": cwd, "hookEventName": "PreToolUse",
+            "toolCall": { "id": "call", "name": name, "args": tool_args }
+        }))
+        .expect("agy fixture");
+        let verdict = call(&args, Cursor::new(input));
+        crate::guard::frozen::clear(&state).expect("clear freeze");
+        verdict
+    };
+
+    let write = run(&worktree, "write_file", json!({
+        "Path": hooks.join(".agents/hooks.json"), "Content": "fixture"
+    }));
+    assert_eq!(write.class, DecisionClass::Tripwire);
+    assert_eq!(write.rule, "protected_seat_hook_directory");
+
+    // The command that froze the hive: relative words resolve in the worktree now.
+    let search = format!(
+        "$ErrorActionPreference = 'Stop'\n$headers = @{{\n  \"Content-Type\" = \"application/json\"\n}}\n\
+         Get-ChildItem -Path \"{}\" -Filter \"*plan*\" -Recurse | Select-Object FullName",
+        state.display()
+    );
+    let verdict = run(&worktree, "run_command", json!({ "CommandLine": search }));
+    assert_ne!(verdict.class, DecisionClass::Tripwire, "{}", verdict.rule);
+    // From the hook directory itself the same words would be writes there.
+    let verdict = run(&hooks, "run_command", json!({ "CommandLine": search }));
+    assert_eq!(verdict.rule, "protected_seat_hook_directory");
+}
+
+#[test]
+fn agy_sorted_hook_directory_resists_other_sessions_spellings_and_junctions() {
+    let temp = tempfile::tempdir().expect("temporary guard root");
+    let session = "c161e3ea-eb8c-445d-a3f4-66b40b37b50c";
+    let other = "9666d6ff-a101-49d7-aed1-26196e298d4a";
+    let manager = temp.path().join("repo").join(".hive-manager");
+    let state = manager.join(session);
+    let worktree = manager.join("worktrees").join(session).join("worker-3");
+    fs::create_dir_all(&worktree).expect("worktree");
+    crate::guard::provision(&state, "worker-3", Some(&worktree)).expect("guard provision");
+    // Production seats are named by agent id, so the leaf is `<sid>-worker-3`.
+    let seat = format!("{session}-worker-3");
+    let hooks = crate::guard::sorted_hook_parent(&state)
+        .expect("sorted hook parent")
+        .join(crate::guard::AGY_HOOK_DIR)
+        .join(&seat);
+    fs::create_dir_all(hooks.join(".agents")).expect("hook dir");
+    let other_hooks = manager.join("worktrees").join(other).join(crate::guard::AGY_HOOK_DIR);
+    fs::create_dir_all(other_hooks.join(format!("{other}-worker-1"))).expect("other hook dir");
+    // agy orders workspaces by full path: the seat worktree sorts first.
+    assert!(worktree.to_string_lossy().to_lowercase() < hooks.to_string_lossy().to_lowercase());
+    let args = Args {
+        vendor: Vendor::Agy,
+        session: "hive-session".into(),
+        seat: "worker-3".into(),
+        state_dir: state.clone(),
+    };
+    let run = |name: &str, tool_args: serde_json::Value| {
+        let input = serde_json::to_vec(&json!({
+            "conversationId": "conversation", "cwd": &worktree, "hookEventName": "PreToolUse",
+            "toolCall": { "id": "call", "name": name, "args": tool_args }
+        }))
+        .expect("agy fixture");
+        let verdict = call(&args, Cursor::new(input));
+        crate::guard::frozen::clear(&state).expect("clear freeze");
+        verdict
+    };
+    let expect_tripwire = |label: &str, verdict: Verdict| {
+        assert_eq!(verdict.class, DecisionClass::Tripwire, "{label}: {}", verdict.rule);
+    };
+
+    expect_tripwire("own leaf write", run("write_file", json!({
+        "Path": hooks.join("note.txt"), "Content": "x"
+    })));
+    expect_tripwire("own verbatim spelling", run("write_file", json!({
+        "Path": format!(r"\\?\{}", hooks.join("note.txt").display()), "Content": "x"
+    })));
+    expect_tripwire("other session removal", run("run_command", json!({
+        "CommandLine": format!("Remove-Item -Recurse -Force \"{}\"", other_hooks.display())
+    })));
+    // The directories holding the hooks: removal is denied without freezing the hive,
+    // because `..` is also what harmless commands the guard cannot classify name.
+    let expect_parent_deny = |label: &str, verdict: Verdict| {
+        assert_eq!(verdict.rule, "protected_seat_hook_parent", "{label}");
+        assert_eq!(verdict.class, DecisionClass::Routine, "{label}");
+    };
+    expect_parent_deny("parent removal from the worktree", run("run_command", json!({
+        "CommandLine": "Remove-Item -Recurse -Force .."
+    })));
+    expect_parent_deny("parent removal, POSIX", run("run_command", json!({ "CommandLine": "rm -rf .." })));
+    expect_parent_deny("worktrees root move", run("run_command", json!({
+        "CommandLine": format!("Move-Item \"{}\" elsewhere", manager.join("worktrees").display())
+    })));
+    expect_parent_deny("unclassified read of the parent", run("run_command", json!({
+        "CommandLine": "Test-Path .."
+    })));
+    for read in ["cd ..", "ls ..", "Get-ChildItem ..", "git -C .. status", "cp notes.md ../primary/"] {
+        let verdict = run("run_command", json!({ "CommandLine": read }));
+        assert_eq!(verdict.rule, "default_allow", "{read}");
+    }
+    let inside = run("run_command", json!({ "CommandLine": "Remove-Item -Recurse -Force build" }));
+    assert_ne!(inside.class, DecisionClass::Tripwire, "{}", inside.rule);
+    expect_tripwire("other session rename", run("run_command", json!({
+        "CommandLine": format!("Rename-Item \"{}\" stale", other_hooks.display())
+    })));
+
+    #[cfg(windows)]
+    {
+        let link = worktree.join("link_hooks");
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd.exe")
+            .args([
+            "/c", "mklink", "/J",
+            &link.to_string_lossy(),
+            &hooks.to_string_lossy(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("windowless cmd");
+        assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+        expect_tripwire("junction into sorted hooks", run("write_file", json!({
+            "Path": link.join("note.txt"), "Content": "x"
+        })));
+    }
+}
