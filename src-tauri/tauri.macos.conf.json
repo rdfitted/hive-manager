@@ -1,6 +1,6 @@
 {
   "build": {
-    "beforeBundleCommand": "if [ \"$TAURI_ENV_TARGET_TRIPLE\" = universal-apple-darwin ]; then set -e; profile=release; if [ \"$TAURI_ENV_DEBUG\" = true ]; then profile=debug; fi; target_dir=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | node -p 'JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")).target_directory'); lipo -create \"$target_dir/aarch64-apple-darwin/$profile/hive-guard\" \"$target_dir/x86_64-apple-darwin/$profile/hive-guard\" -output \"$target_dir/universal-apple-darwin/$profile/hive-guard\"; fi"
+    "beforeBundleCommand": "if [ \"$TAURI_ENV_TARGET_TRIPLE\" = universal-apple-darwin ]; then set -e; profile=release; if [ \"$TAURI_ENV_DEBUG\" = true ]; then profile=debug; fi; target_dir=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | node -p 'JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")).target_directory'); for bin in hive-guard hive-guard-console; do lipo -create \"$target_dir/aarch64-apple-darwin/$profile/$bin\" \"$target_dir/x86_64-apple-darwin/$profile/$bin\" -output \"$target_dir/universal-apple-darwin/$profile/$bin\"; done; fi"
   },
   "app": {
     "windows": [
