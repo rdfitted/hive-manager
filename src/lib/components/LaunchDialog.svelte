@@ -812,7 +812,7 @@
     {#if mode === 'hive' && !modelPreferencesLoading && (modelPreferencesError || (modelPreferences?.warnings.length ?? 0) > 0)}
       <p data-launch-owned class="preference-notice" role="status">
         {modelPreferencesError
-          ? 'Model preferences are unavailable, so this hive uses the built-in lineup.'
+          ? 'Model preferences are unavailable.'
           : `Model preferences have ${modelPreferences?.warnings.length === 1 ? 'a warning' : `${modelPreferences?.warnings.length} warnings`}.`}
         Open Settings (the gear, top right) for details.
       </p>

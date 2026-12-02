@@ -898,9 +898,9 @@ export async function runChatContrastAssertions({ page, session, manifest, repor
         ['meta', meta, css => css.color === ink.accent, { color: 'rgb(7,22,40)' }],
         ['font', body, css => css.font === '13.5px' && Math.abs(parseFloat(css.line) - 20.925) < .01, { 'font-size': '12px' }],
         ['line', body, css => Math.abs(parseFloat(css.line) - 20.925) < .01, { 'line-height': '1' }],
-        // The card edge is the accent mixed to 55% alpha; Chromium serialises that as color(srgb … / 0.55).
-        ['queen', queen, css => css.text.includes(manifest.chat.queenDirective) && css.background === ink.tint && /\/ 0\.55\)$/.test(css.border) && css.outline && css.label === 'Queen', { 'border-top-width': '0px' }],
-        ['warn', chat.locator('.message[aria-label="Agent error"]'), css => css.background === 'rgba(236, 221, 165, 0.1)' && css.border === 'rgb(236, 221, 165)' && css.outline && css.label === 'Error', { 'border-top-width': '0px' }],
+        // Borderless (0.78): the Queen and agent-error cards are told apart by their tint, not an edge.
+        ['queen', queen, css => css.text.includes(manifest.chat.queenDirective) && css.background === ink.tint && css.label === 'Queen', { 'background-color': 'rgb(244,247,251)' }],
+        ['warn', chat.locator('.message[aria-label="Agent error"]'), css => css.background === 'rgba(236, 221, 165, 0.1)' && css.label === 'Error', { 'background-color': 'rgb(244,247,251)' }],
         ['operator', operator, css => css.text.includes(manifest.chat.operatorMessage) && css.background === ink.bubble && css.borderWidth === '1px' && parseFloat(css.radius) > 0, { 'border-left-width': '0px' }],
       ];
       for (const [part, locator, accepts, mutation] of cases) {
