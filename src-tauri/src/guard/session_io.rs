@@ -260,7 +260,7 @@ impl<'a> LocalRequest<'a> {
                 }
                 "-X" | "--request" if method.is_none() => method = Some(args.next()?),
                 "-H" | "--header" if allowed_header(args.next()?) => {}
-                "-d" | "--data" | "--data-raw" | "--data-binary" if body.is_none() => {
+                "-d" | "--data" | "--data-raw" | "--data-binary" | "--json" if body.is_none() => {
                     let value = args.next()?;
                     if !(json_object(value) || value == "@-" && arg != "--data-raw") {
                         return None;
@@ -414,7 +414,7 @@ pub(super) fn only_local_hive_destinations(program: &str, args: &[&str]) -> bool
 fn curl_destinations_local(args: &[&str]) -> bool {
     const VALUE: &[&str] = &[
         "-H", "--header", "-d", "--data", "--data-raw", "--data-binary", "--data-ascii",
-        "--data-urlencode", "-X", "--request", "--noproxy", "-o", "--output", "-F",
+        "--data-urlencode", "--json", "-X", "--request", "--noproxy", "-o", "--output", "-F",
         "--form", "--form-string", "-T", "--upload-file", "-A", "--user-agent", "-e",
         "--referer", "-m", "--max-time", "--connect-timeout", "-w", "--write-out",
     ];

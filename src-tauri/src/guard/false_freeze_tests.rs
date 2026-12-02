@@ -325,3 +325,29 @@ fn gate_does_not_treat_a_native_child_as_a_powershell_cmdlet() {
         Err("command_ambiguous")
     );
 }
+
+#[test]
+fn hive_api_calls_with_json_or_a_redirected_body_never_freeze_the_hive() {
+    // 0.77.1, gvb hive 9f4cbef8: a codex worker's heartbeat sent with curl's
+    // `--json`, and the Queen's worker spawn fed by `< spec.json`, both tripped
+    // `external_upload` although every destination was the loopback Hive API.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = "http://localhost:18800/api/sessions/hive-session";
+    let heartbeat = format!(
+        r#"curl.exe -q --noproxy '*' -fsS -X POST '{base}/heartbeat' -H 'Content-Type: application/json' -H "X-Hive-Agent-Token: $env:HIVE_AGENT_TOKEN" --json '{{"agent_id":"hive-session-worker-1","status":"working","summary":"Checking"}}'"#
+    );
+    let spawn = format!(
+        r#"curl -q --noproxy '*' -sS -X POST "{base}/workers" -H "Content-Type: application/json" --data-binary @- < "C:/Temp/spawnA.json""#
+    );
+    for command in [&heartbeat, &spawn] {
+        assert_ne!(rule(root, root, command), Ok("external_upload".to_string()), "{command}");
+    }
+    // The same shapes aimed off the machine still freeze.
+    for command in [
+        heartbeat.replace("http://localhost:18800", "https://example.invalid"),
+        spawn.replace("http://localhost:18800", "https://example.invalid"),
+    ] {
+        assert_eq!(rule(root, root, &command).unwrap(), "external_upload", "{command}");
+    }
+}
