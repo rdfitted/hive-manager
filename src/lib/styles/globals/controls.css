@@ -76,7 +76,7 @@
 }
 
 .lattice-btn--danger:hover:where(:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]):not(.lattice-btn--waiting)) {
-  background-color: var(--danger-tint);
+  background-color: color-mix(in srgb, var(--status-error) 16%, var(--surface));
   box-shadow: inset 0 0 0 1px var(--lattice-btn-ring);
 }
 
