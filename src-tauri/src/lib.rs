@@ -129,7 +129,8 @@ pub fn run() {
         config.api.enabled = true;
         config.api.port = settings.port;
     }
-    if !instance::is_isolated() && (!config.api.enabled || config.api.port == 0) {
+    // Saved API settings may differ from those of a running older release.
+    if !instance::is_isolated() {
         match transport::process::other_hive_manager_running() {
             Ok(false) => {}
             Ok(true) => {

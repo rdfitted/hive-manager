@@ -697,17 +697,24 @@ impl SessionStorage {
             errors: BTreeMap::new(),
         };
         let sessions_dir = self.sessions_dir();
-        if !sessions_dir.exists() {
-            return Ok(report);
-        }
-        for entry in fs::read_dir(sessions_dir)? {
+        let entries = match fs::read_dir(sessions_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    report.errors.insert(id, error.to_string());
+                    continue;
+                }
+            }
             // Resume and metadata updates use the shared controller. Hold it
             // exclusively from the roster check through the metadata write.
             let controller = controller.write();

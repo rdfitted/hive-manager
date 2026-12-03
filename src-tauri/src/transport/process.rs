@@ -23,8 +23,8 @@ fn is_hive_manager_executable(command: &str) -> bool {
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
-/// Fallback for a shared store whose API has no fixed socket to reserve. Older
-/// desktop releases do not take the session-store lock.
+/// Check for a desktop peer regardless of the API address it used at launch.
+/// Older releases do not take the session-store lock.
 pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
     let own_pid = std::process::id();
     #[cfg(windows)]

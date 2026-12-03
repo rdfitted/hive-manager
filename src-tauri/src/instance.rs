@@ -777,6 +777,11 @@ mod tests {
         );
         assert!(source.contains("config.api.enabled = true;"));
         assert!(source.contains("config.api.port = settings.port;"));
+        let peer_check = source
+            .find("if !instance::is_isolated() {\n        match transport::process::other_hive_manager_running()")
+            .expect("desktop startup must check for legacy peers independently of saved API settings");
+        assert!(peer_check < source.find("http::reserve_api_listener(").unwrap());
+        assert!(peer_check < source.find("storage.reconcile_sessions(").unwrap());
         let bind_error = source
             .split_once("tracing::error!(\"HTTP server error: {}\", e);")
             .unwrap()
