@@ -519,13 +519,21 @@ impl Action for StopSession {
                 .map_err(ActionError::conflict)?;
         }
         {
-            let controller = ctx.state.session_controller.read();
-            controller
-                .stop_session(&parsed.id)
-                .map_err(ActionError::from)?;
+            // #522 F4: hold the frozen-queue lock across the state transition and
+            // the discard, as tripwire Abort does, so a gated queued write that
+            // already passed its stopped check finishes before stop, and none
+            // starts after it.
+            let queue_lock = ctx.state.frozen_session_lock(&parsed.id);
+            let _queue_guard = queue_lock.lock();
+            {
+                let controller = ctx.state.session_controller.read();
+                controller
+                    .stop_session(&parsed.id)
+                    .map_err(ActionError::from)?;
+            }
+            ctx.state
+                .discard_frozen_deliveries_locked(&parsed.id, None, "session_stop");
         }
-        ctx.state
-            .discard_frozen_deliveries(&parsed.id, None, "session_stop");
         Ok(json!({ "message": format!("Session {} stopped", parsed.id) }))
     }
 }
@@ -558,17 +566,22 @@ impl Action for CloseSession {
                 .map_err(ActionError::conflict)?;
         }
         {
-            let controller = ctx.state.session_controller.read();
-            controller.close_session(&parsed.id).map_err(|e| {
-                if e.starts_with("Session not found") {
-                    ActionError::not_found(e)
-                } else {
-                    ActionError::internal(e)
-                }
-            })?;
+            // #522 F4: same ordering as session.stop.
+            let queue_lock = ctx.state.frozen_session_lock(&parsed.id);
+            let _queue_guard = queue_lock.lock();
+            {
+                let controller = ctx.state.session_controller.read();
+                controller.close_session(&parsed.id).map_err(|e| {
+                    if e.starts_with("Session not found") {
+                        ActionError::not_found(e)
+                    } else {
+                        ActionError::internal(e)
+                    }
+                })?;
+            }
+            ctx.state
+                .discard_frozen_deliveries_locked(&parsed.id, None, "session_close");
         }
-        ctx.state
-            .discard_frozen_deliveries(&parsed.id, None, "session_close");
         Ok(json!({ "message": format!("Session {} closed", parsed.id) }))
     }
 }

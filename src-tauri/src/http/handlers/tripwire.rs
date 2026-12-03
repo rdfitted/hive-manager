@@ -340,7 +340,15 @@ pub(crate) async fn resolve_async(
     .await
     .map_err(|_| "Tripwire update failed".to_owned())??;
     if should_drain {
-        drain_frozen_deliveries_async(state, session_id).await;
+        // #522 F4: run the drain as its own task so dropping this future (for
+        // example a client disconnect) cannot stop it between a write and its
+        // commit, which would replay that delivery on the next resume.
+        let drain_state = Arc::clone(state);
+        let drain_session = session_id.to_owned();
+        let _ = tokio::spawn(async move {
+            drain_frozen_deliveries_async(&drain_state, &drain_session).await;
+        })
+        .await;
     }
     Ok(incident)
 }
