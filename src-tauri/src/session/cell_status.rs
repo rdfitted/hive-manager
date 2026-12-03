@@ -73,6 +73,7 @@ pub(crate) fn session_state_to_cell_status(state: &SessionState) -> CellStatus {
         SessionState::Completed | SessionState::Closed => CellStatus::Completed,
         SessionState::QaFailed { .. }
         | SessionState::QaMaxRetriesExceeded
+        | SessionState::Interrupted
         | SessionState::Failed(_) => CellStatus::Failed,
         SessionState::Closing => CellStatus::Summarizing,
     }
@@ -374,6 +375,7 @@ mod tests {
             SessionState::Running,
             SessionState::Paused,
             SessionState::Completed,
+            SessionState::Interrupted,
             SessionState::Closing,
             SessionState::Closed,
             SessionState::Failed("test failure".to_string()),
@@ -383,6 +385,7 @@ mod tests {
             let expected = match state.kind() {
                 SessionStateKind::QaMaxRetriesExceeded
                 | SessionStateKind::Completed
+                | SessionStateKind::Interrupted
                 | SessionStateKind::Closed
                 | SessionStateKind::Failed => (true, true),
                 SessionStateKind::QaPassed | SessionStateKind::QaFailed => (false, true),
