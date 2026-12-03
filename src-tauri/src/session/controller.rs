@@ -16792,7 +16792,7 @@ The backend composed and persisted the following authoritative skeleton before l
             TaskGraph, WorkGraphOmission, WorkGraphOmissionReason,
         };
 
-        let (project_path, inventory_root, ceiling_percent) = {
+        let (project_path, inventory_root, tier_ceiling_enabled, ceiling_percent) = {
             let sessions = self.sessions.read();
             let session = sessions
                 .get(session_id)
@@ -16815,6 +16815,7 @@ The backend composed and persisted the following authoritative skeleton before l
             (
                 session.project_path.clone(),
                 inventory_root,
+                session.execution_policy.tier_policy.enabled,
                 session
                     .execution_policy
                     .tier_policy
@@ -16940,7 +16941,10 @@ The backend composed and persisted the following authoritative skeleton before l
         use crate::orchestrator::work_graph::validate::{PlanReadyError, PlanReadyPolicy};
         match crate::orchestrator::work_graph::validate::validate_plan_ready(
             &graph,
-            PlanReadyPolicy { ceiling_percent },
+            PlanReadyPolicy {
+                enabled: tier_ceiling_enabled,
+                ceiling_percent,
+            },
         ) {
             Ok(validation) => {
                 for warning in validation.warnings {
@@ -21198,6 +21202,8 @@ mod tests {
         let mut tier_session =
             test_completion_session(TIER_SESSION_ID, SessionState::Planning, Utc::now(), false);
         tier_session.session_type = SessionType::Hive { worker_count: 0 };
+        // #516/R7: tier ceiling validation runs only when tier_policy.enabled is true.
+        tier_session.execution_policy.tier_policy.enabled = true;
         tier_session.project_path = project_path;
         tier_session.worktree_path = Some(managed_worktree.to_string_lossy().into_owned());
         controller.insert_test_session(tier_session);
@@ -28207,6 +28213,73 @@ When the plan is ready, end with `PLAN READY FOR REVIEW`. Produce no second plan
                 );
             }
         }
+    }
+
+    #[test]
+    fn mark_plan_ready_skips_tier_ceiling_when_disabled_and_rejects_when_enabled() {
+        let project = tempfile::tempdir().unwrap();
+        let storage_dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            crate::storage::SessionStorage::new_with_base(storage_dir.path().to_path_buf())
+                .unwrap(),
+        );
+        let pty_manager = Arc::new(RwLock::new(PtyManager::new()));
+        let mut controller = SessionController::new(pty_manager);
+        controller.set_storage(storage);
+
+        let plan_markdown = "\
+# Plan
+
+## Tasks
+- [ ] T1: High task one (tier: high)
+- [ ] T2: High task two (tier: high)
+";
+        for (session_id, enabled) in [("plan-disabled", false), ("plan-enabled", true)] {
+            let plan_dir = project.path().join(".hive-manager").join(session_id);
+            std::fs::create_dir_all(&plan_dir).unwrap();
+            std::fs::write(plan_dir.join("plan.md"), plan_markdown).unwrap();
+
+            let now = chrono::Utc::now();
+            let mut execution_policy = crate::domain::HiveExecutionPolicy::default();
+            execution_policy.tier_policy.enabled = enabled;
+            controller.insert_test_session(Session {
+                id: session_id.to_string(),
+                name: None,
+                color: None,
+                session_type: SessionType::Hive { worker_count: 1 },
+                project_path: project.path().to_path_buf(),
+                state: SessionState::Planning,
+                created_at: now,
+                last_activity_at: now,
+                agents: Vec::new(),
+                default_cli: "claude".to_string(),
+                default_model: None,
+                default_principal_cli: None,
+                default_principal_model: None,
+                default_principal_flags: Vec::new(),
+                execution_policy,
+                qa_workers: Vec::new(),
+                max_qa_iterations: 3,
+                qa_timeout_secs: 300,
+                qa_inconclusive_at: None,
+                auth_strategy: AuthStrategy::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                no_git: true,
+                agent_resume_report: Vec::new(),
+                resume_report: None,
+            });
+        }
+
+        assert!(controller.mark_plan_ready_checked("plan-disabled").is_ok());
+
+        let err = controller
+            .mark_plan_ready_checked("plan-enabled")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "PlanReady rejected: 2 of 2 planner-rated nodes exceed medium, above the inclusive 34% ceiling: T1, T2"
+        );
     }
 
 }

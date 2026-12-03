@@ -643,6 +643,8 @@ impl PtySession {
 
             let mut cmd = CommandBuilder::new("cmd.exe");
             cmd.args(&["/c", &batch_path.to_string_lossy()]);
+            #[cfg(windows)]
+            Self::apply_windows_refreshed_path(&mut cmd, command);
             cmd
         } else {
             let mut cmd = CommandBuilder::new(command);
@@ -1007,6 +1009,40 @@ impl PtySession {
     pub(crate) fn mark_reader_spawn_failed(&self) {
         #[cfg(windows)]
         self.needs_drain.store(true, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    fn apply_windows_refreshed_path(cmd: &mut portable_pty::CommandBuilder, command: &str) {
+        let process_path = std::env::var_os("PATH");
+        let pathext = std::env::var_os("PATHEXT");
+        let _ = Self::apply_windows_refreshed_path_with(
+            cmd,
+            command,
+            process_path.as_deref(),
+            pathext.as_deref(),
+            crate::cli::health::refreshed_windows_path_blocking,
+        );
+    }
+
+    #[cfg(windows)]
+    fn apply_windows_refreshed_path_with<F>(
+        cmd: &mut portable_pty::CommandBuilder,
+        command: &str,
+        process_path: Option<&std::ffi::OsStr>,
+        pathext: Option<&std::ffi::OsStr>,
+        refresh_path: F,
+    ) -> Option<std::path::PathBuf>
+    where
+        F: FnOnce() -> Option<std::ffi::OsString>,
+    {
+        let resolved = crate::cli::health::resolve_windows_spawn_on_miss(
+            command,
+            process_path,
+            pathext,
+            refresh_path,
+        )?;
+        cmd.env("PATH", resolved.child_path);
+        Some(resolved.executable)
     }
 
     /// Create batch file content for Windows command execution
@@ -2202,6 +2238,58 @@ while($true){
             "final drain exceeds one pipe buffer"
         );
         eprintln!("terminal_contract input=true resize=103x31 ctrl_c=true exit_code=37 eof_after_close=true drained_bytes={} visible_windows=0", output.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pty_command_env_gets_refreshed_path_only_on_miss() {
+        use std::ffi::OsStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let existing_dir = tempfile::tempdir().unwrap();
+        let refreshed_dir = tempfile::tempdir().unwrap();
+        let existing_cli = existing_dir.path().join("claude.CMD");
+        let new_cli = refreshed_dir.path().join("agy.CMD");
+        std::fs::write(&existing_cli, "@echo off\r\n").unwrap();
+        std::fs::write(&new_cli, "@echo off\r\n").unwrap();
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let refresh_calls = AtomicUsize::new(0);
+
+        let mut hit_cmd = portable_pty::CommandBuilder::new("cmd.exe");
+        hit_cmd.env("PATH", existing_dir.path().as_os_str());
+        let hit_result = super::PtySession::apply_windows_refreshed_path_with(
+            &mut hit_cmd,
+            "claude",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert!(hit_result.is_none());
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(hit_cmd.get_env("PATH"), Some(existing_dir.path().as_os_str()));
+
+        let mut miss_cmd = portable_pty::CommandBuilder::new("cmd.exe");
+        miss_cmd.env("PATH", existing_dir.path().as_os_str());
+        let miss_result = super::PtySession::apply_windows_refreshed_path_with(
+            &mut miss_cmd,
+            "agy",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert_eq!(miss_result, Some(new_cli));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        let child_paths: Vec<_> =
+            std::env::split_paths(miss_cmd.get_env("PATH").expect("child PATH set")).collect();
+        assert_eq!(child_paths.first(), Some(&refreshed_dir.path().to_path_buf()));
+        assert!(child_paths.contains(&existing_dir.path().to_path_buf()));
     }
 
 }

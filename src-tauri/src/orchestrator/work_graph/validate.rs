@@ -22,12 +22,14 @@ pub const DEFAULT_TIER_CEILING_PERCENT: u8 = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanReadyPolicy {
+    pub enabled: bool,
     pub ceiling_percent: u8,
 }
 
 impl Default for PlanReadyPolicy {
     fn default() -> Self {
         Self {
+            enabled: true,
             ceiling_percent: DEFAULT_TIER_CEILING_PERCENT,
         }
     }
@@ -289,7 +291,9 @@ pub fn validate_plan_ready(
     }
 
     validate_review_authority(graph)?;
-    validate_tier_ceiling(graph, policy)?;
+    if policy.enabled {
+        validate_tier_ceiling(graph, policy)?;
+    }
 
     let mut warnings = orphan_warnings(graph);
     warnings.extend(verification_duty_gaps(graph).into_iter().map(|gap| {
@@ -455,5 +459,70 @@ fn orphan_warnings(graph: &TaskGraph) -> Vec<PlanReadyWarning> {
         vec![PlanReadyWarning::OrphanSubtrees {
             task_ids: orphan_ids,
         }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator::work_graph::schema::{
+        BindingRef, NodeContract, NodeStatus, WorkNode,
+    };
+
+    fn high_tier_graph() -> TaskGraph {
+        TaskGraph::new(
+            vec![
+                WorkNode::new(
+                    "T1",
+                    NodeKind::Task,
+                    "High task one",
+                    NodeContract::default(),
+                    BindingRef::Role("P1".to_string()),
+                    NodeStatus::Pending,
+                )
+                .with_tier(TaskTier::High),
+                WorkNode::new(
+                    "T2",
+                    NodeKind::Task,
+                    "High task two",
+                    NodeContract::default(),
+                    BindingRef::Role("P2".to_string()),
+                    NodeStatus::Pending,
+                )
+                .with_tier(TaskTier::High),
+            ],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn disabled_tier_policy_skips_tier_ceiling_and_enabled_rejects_with_existing_message() {
+        let graph = high_tier_graph();
+
+        let disabled = PlanReadyPolicy {
+            enabled: false,
+            ceiling_percent: DEFAULT_TIER_CEILING_PERCENT,
+        };
+        assert!(validate_plan_ready(&graph, disabled).is_ok());
+
+        let enabled = PlanReadyPolicy {
+            enabled: true,
+            ceiling_percent: DEFAULT_TIER_CEILING_PERCENT,
+        };
+        assert_eq!(enabled, PlanReadyPolicy::default());
+        let error = validate_plan_ready(&graph, enabled).unwrap_err();
+        assert_eq!(
+            error,
+            PlanReadyError::TierCeilingExceeded {
+                ceiling_percent: DEFAULT_TIER_CEILING_PERCENT,
+                above_medium: 2,
+                total: 2,
+                task_ids: vec!["T1".to_string(), "T2".to_string()],
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "PlanReady rejected: 2 of 2 planner-rated nodes exceed medium, above the inclusive 34% ceiling: T1, T2"
+        );
     }
 }

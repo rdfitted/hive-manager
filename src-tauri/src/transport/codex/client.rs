@@ -35,39 +35,139 @@ pub(crate) fn remove_parent_and_billing_env(
         .env_remove("CODEX_API_KEY");
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedCommand {
+    pub executable: PathBuf,
+    pub refreshed_path: Option<std::ffi::OsString>,
+}
+
+#[cfg(windows)]
+fn find_codex_in_roots(command: &str, roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    for root in roots {
+        let native = root.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        if native.is_file() {
+            return Some(native);
+        }
+        let native = root.join(command).with_extension("exe");
+        if native.is_file() {
+            return Some(native);
+        }
+        let shim = root.join(command).with_extension("cmd");
+        if shim.is_file() {
+            return Some(shim);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_command_with_refresher<F>(
+    command: &str,
+    process_path: Option<&std::ffi::OsStr>,
+    pathext: Option<&std::ffi::OsStr>,
+    refresh_path: F,
+) -> ResolvedCommand
+where
+    F: FnOnce() -> Option<std::ffi::OsString>,
+{
+    let given = PathBuf::from(command);
+    let is_codex = Path::new(command)
+        .file_stem()
+        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("codex"));
+    if is_codex {
+        if given.is_absolute() {
+            let roots = given.parent().into_iter().map(Path::to_path_buf);
+            let executable = find_codex_in_roots(command, roots).unwrap_or(given);
+            return ResolvedCommand {
+                executable,
+                refreshed_path: None,
+            };
+        }
+        let current_path = process_path.unwrap_or_else(|| std::ffi::OsStr::new(""));
+        if let Some(found) = find_codex_in_roots(command, std::env::split_paths(current_path)) {
+            return ResolvedCommand {
+                executable: found,
+                refreshed_path: None,
+            };
+        }
+        if let Some(found) =
+            crate::cli::health::resolve_executable_in_path(command, current_path, pathext)
+        {
+            return ResolvedCommand {
+                executable: found,
+                refreshed_path: None,
+            };
+        }
+        if let Some(refreshed) = refresh_path() {
+            if refreshed != current_path {
+                if let Some(found) = find_codex_in_roots(command, std::env::split_paths(&refreshed))
+                    .or_else(|| {
+                        crate::cli::health::resolve_from_refreshed_path_in(
+                            command,
+                            current_path,
+                            Some(refreshed.as_os_str()),
+                            pathext,
+                        )
+                    })
+                {
+                    let child_path =
+                        crate::cli::health::merge_windows_paths(&refreshed, current_path);
+                    return ResolvedCommand {
+                        executable: found,
+                        refreshed_path: Some(child_path),
+                    };
+                }
+            }
+        }
+        return ResolvedCommand {
+            executable: given,
+            refreshed_path: None,
+        };
+    }
+
+    if let Some(resolved) = crate::cli::health::resolve_windows_spawn_on_miss(
+        command,
+        process_path,
+        pathext,
+        refresh_path,
+    ) {
+        return ResolvedCommand {
+            executable: resolved.executable,
+            refreshed_path: Some(resolved.child_path),
+        };
+    }
+
+    ResolvedCommand {
+        executable: given,
+        refreshed_path: None,
+    }
+}
+
+pub(crate) fn resolve_command_for_spawn(command: &str) -> ResolvedCommand {
+    #[cfg(windows)]
+    {
+        let process_path = std::env::var_os("PATH");
+        let pathext = std::env::var_os("PATHEXT");
+        resolve_command_with_refresher(
+            command,
+            process_path.as_deref(),
+            pathext.as_deref(),
+            crate::cli::health::refreshed_windows_path_blocking,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        ResolvedCommand {
+            executable: PathBuf::from(command),
+            refreshed_path: None,
+        }
+    }
+}
+
 /// Resolve an npm shim without a shell when its native package is available.
 /// Custom .cmd commands still work through std::process, and are tree-killed.
 pub(crate) fn resolve_executable(command: &str) -> PathBuf {
-    if !Path::new(command)
-        .file_stem()
-        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("codex"))
-    {
-        return command.into();
-    }
-    #[cfg(windows)]
-    {
-        let given = PathBuf::from(command);
-        let roots: Vec<PathBuf> = if given.is_absolute() {
-            given.parent().into_iter().map(Path::to_path_buf).collect()
-        } else {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
-        };
-        for root in roots {
-            let native = root.join("node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
-            if native.is_file() {
-                return native;
-            }
-            let native = root.join(command).with_extension("exe");
-            if native.is_file() {
-                return native;
-            }
-            let shim = root.join(command).with_extension("cmd");
-            if shim.is_file() {
-                return shim;
-            }
-        }
-    }
-    PathBuf::from(command)
+    resolve_command_for_spawn(command).executable
 }
 
 pub(crate) struct RpcClient {
@@ -115,7 +215,8 @@ impl RpcClient {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("Startup cancelled".into());
         }
-        let mut cmd = Command::new(resolve_executable(command));
+        let resolved = resolve_command_for_spawn(command);
+        let mut cmd = Command::new(resolved.executable);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -132,6 +233,9 @@ impl RpcClient {
             }
         }
         remove_parent_and_billing_env(&mut cmd, inherited);
+        if let Some(refreshed_path) = resolved.refreshed_path {
+            cmd.env("PATH", refreshed_path);
+        }
         cmd.envs(env.iter().map(|(k, v)| (k, v)));
         remove_parent_and_billing_env(&mut cmd, env.iter().map(|(k, v)| (k.into(), v.into())));
         for name in removed_env {
@@ -294,5 +398,57 @@ impl RpcClient {
         self.tree.lock().take();
         self.stdin.lock().take();
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn codex_resolution_keeps_existing_binary_without_refreshing_and_resolves_miss_from_fake_path() {
+        let existing_dir = tempfile::tempdir().unwrap();
+        let refreshed_dir = tempfile::tempdir().unwrap();
+        let existing_cmd = existing_dir.path().join("codex.cmd");
+        let refreshed_exe = refreshed_dir.path().join("codex.exe");
+        std::fs::write(&existing_cmd, "@echo off\r\n").unwrap();
+        std::fs::write(&refreshed_exe, b"MZ").unwrap();
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let calls = AtomicUsize::new(0);
+
+        // Already resolvable on process PATH: must keep the process binary and never refresh.
+        let hit = resolve_command_with_refresher(
+            "codex",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert_eq!(hit.executable, existing_cmd);
+        assert!(hit.refreshed_path.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Missing on process PATH: runs fake PATH source once, resolves binary, and merges PATH.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let miss = resolve_command_with_refresher(
+            "codex",
+            Some(empty_dir.path().as_os_str()),
+            pathext,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert_eq!(miss.executable, refreshed_exe);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let merged = miss.refreshed_path.expect("refreshed PATH should be returned");
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(dirs.first(), Some(&refreshed_dir.path().to_path_buf()));
+        assert!(dirs.contains(&empty_dir.path().to_path_buf()));
     }
 }

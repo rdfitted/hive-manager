@@ -112,7 +112,15 @@ impl CliHealthRegistry {
         if let Ok(response) = HEALTH_PORT_PROBE.try_with(|probe| probe(api_port)) {
             return response;
         }
-        let refreshed_path = refreshed_windows_path().await;
+        let any_missing = VALID_CLIS.iter().any(|cli| {
+            !(*cli == "cursor" && CursorAdapter::cursor_unsupported_reason().is_some())
+                && resolve_executable(executable_for_cli(cli)).is_none()
+        });
+        let refreshed_path = if any_missing {
+            refreshed_windows_path().await
+        } else {
+            None
+        };
         let checks = VALID_CLIS
             .iter()
             .copied()
@@ -123,6 +131,25 @@ impl CliHealthRegistry {
     }
 
     async fn check_cli(cli: &str, refreshed_path: Option<&OsStr>, api_port: u16) -> CliHealth {
+        let current_path = std::env::var_os("PATH");
+        let pathext = std::env::var_os("PATHEXT");
+        Self::check_cli_with_env(
+            cli,
+            current_path.as_deref(),
+            pathext.as_deref(),
+            refreshed_path,
+            api_port,
+        )
+        .await
+    }
+
+    async fn check_cli_with_env(
+        cli: &str,
+        current_path: Option<&OsStr>,
+        pathext: Option<&OsStr>,
+        refreshed_path: Option<&OsStr>,
+        api_port: u16,
+    ) -> CliHealth {
         if cli == "cursor" {
             if let Some(reason) = CursorAdapter::cursor_unsupported_reason() {
                 return CliHealth {
@@ -137,17 +164,30 @@ impl CliHealthRegistry {
         }
         let binary = executable_for_cli(cli);
         let binary_label = if cli == "cursor" { "WSL" } else { binary };
-        let Some(bin_path) = resolve_executable(binary) else {
-            let stale_path = resolve_from_refreshed_path(binary, refreshed_path);
-            return unresolved_cli_health(cli, binary_label, stale_path);
-        };
+        let current = current_path.unwrap_or_else(|| OsStr::new(""));
+        let (bin_path, probe_path) =
+            if let Some(bin_path) = resolve_executable_in_path(binary, current, pathext) {
+                (bin_path, None)
+            } else if let Some(bin_path) =
+                resolve_from_refreshed_path_in(binary, current, refreshed_path, pathext)
+            {
+                #[cfg(windows)]
+                let merged_path = refreshed_path.map(|path| merge_windows_paths(path, current));
+                #[cfg(not(windows))]
+                let merged_path: Option<OsString> = None;
+                (bin_path, merged_path)
+            } else {
+                return unresolved_cli_health(cli, binary_label);
+            };
 
         if cli == "cursor" {
-            return check_cursor_health(cli, bin_path, api_port).await;
+            return check_cursor_health(cli, bin_path, probe_path.as_deref(), api_port).await;
         }
 
         let (logged_in, detail) = match cli {
-            "codex" => probe_login(&bin_path, &["login", "status"], "Codex").await,
+            "codex" => {
+                probe_login(&bin_path, &["login", "status"], "Codex", probe_path.as_deref()).await
+            }
             "antigravity" => (
                 LoginStatus::Unknown,
                 "agy is available; Antigravity authentication is managed out of band".to_string(),
@@ -164,21 +204,14 @@ impl CliHealthRegistry {
     }
 }
 
-fn unresolved_cli_health(cli: &str, binary_label: &str, stale_path: Option<PathBuf>) -> CliHealth {
-    let stale_hint = stale_path.is_some();
+fn unresolved_cli_health(cli: &str, binary_label: &str) -> CliHealth {
     CliHealth {
         cli: cli.to_string(),
         resolved: false,
-        bin_path: stale_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
+        bin_path: None,
         logged_in: LoginStatus::Unknown,
-        detail: if stale_hint {
-            format!("{binary_label} is on the updated system PATH; restart Hive Manager to use it")
-        } else {
-            format!("{binary_label} was not found on the current PATH")
-        },
-        stale_hint,
+        detail: format!("{binary_label} was not found on the current PATH"),
+        stale_hint: false,
     }
 }
 
@@ -297,7 +330,12 @@ fn executable_for_cli(cli: &str) -> &str {
     }
 }
 
-async fn check_cursor_health(cli: &str, wsl_path: PathBuf, api_port: u16) -> CliHealth {
+async fn check_cursor_health(
+    cli: &str,
+    wsl_path: PathBuf,
+    path_override: Option<&OsStr>,
+    api_port: u16,
+) -> CliHealth {
     let distro = std::env::var("HIVE_WSL_DISTRO")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -315,10 +353,11 @@ async fn check_cursor_health(cli: &str, wsl_path: PathBuf, api_port: u16) -> Cli
         binary_path.clone(),
     ];
 
-    let probe = run_bounded_command(&wsl_path, &args, CURSOR_PROBE_TIMEOUT).await;
+    let probe = run_bounded_command_with_path(&wsl_path, &args, CURSOR_PROBE_TIMEOUT, path_override).await;
     let health = cursor_health_from_probe(cli, wsl_path.clone(), &distro, &binary_path, probe);
+    let owned_path = path_override.map(OsStr::to_os_string);
     cursor_api_health_with_probe(health, &distro, api_port, |args, timeout| async move {
-        run_bounded_command(&wsl_path, &args, timeout).await
+        run_bounded_command_with_path(&wsl_path, &args, timeout, owned_path.as_deref()).await
     })
     .await
 }
@@ -424,9 +463,14 @@ fn cursor_health_from_probe(
     }
 }
 
-async fn probe_login(program: &Path, args: &[&str], label: &str) -> (LoginStatus, String) {
+async fn probe_login(
+    program: &Path,
+    args: &[&str],
+    label: &str,
+    path_override: Option<&OsStr>,
+) -> (LoginStatus, String) {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
-    let probe = run_bounded_command(program, &args, AUTH_PROBE_TIMEOUT).await;
+    let probe = run_bounded_command_with_path(program, &args, AUTH_PROBE_TIMEOUT, path_override).await;
     classify_login_probe(probe, label)
 }
 
@@ -507,23 +551,38 @@ enum BoundedProcessResult {
     RunError(String),
 }
 
-async fn run_bounded_command(
+async fn run_bounded_command_with_path(
     program: &Path,
     args: &[String],
     timeout: Duration,
+    path_override: Option<&OsStr>,
 ) -> BoundedProcessResult {
-    let (command, _temp_script) = match build_probe_command(program, args) {
+    let (mut command, _temp_script) = match build_probe_command(program, args) {
         Ok(command) => command,
         Err(error) => return BoundedProcessResult::RunError(error),
     };
+    if let Some(path) = path_override {
+        command.env("PATH", path);
+    }
     capture_bounded(command, timeout, PROBE_OUTPUT_CAP).await
 }
 
 async fn capture_bounded(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     per_pipe_cap: usize,
 ) -> BoundedProcessResult {
+    capture_bounded_until(command, tokio::time::sleep(timeout), per_pipe_cap).await
+}
+
+async fn capture_bounded_until<D>(
+    mut command: Command,
+    deadline: D,
+    per_pipe_cap: usize,
+) -> BoundedProcessResult
+where
+    D: std::future::Future<Output = ()>,
+{
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -543,26 +602,29 @@ async fn capture_bounded(
 
     let mut stdout_reader = Some(tokio::spawn(read_capped(stdout, per_pipe_cap)));
     let mut stderr_reader = Some(tokio::spawn(read_capped(stderr, per_pipe_cap)));
-    let completed = tokio::time::timeout(timeout, async {
-        let status = child.wait().await.map_err(|error| error.to_string())?;
-        let stdout = finish_reader(&mut stdout_reader).await?;
-        let stderr = finish_reader(&mut stderr_reader).await?;
-        Ok::<_, String>((status, stdout, stderr))
-    })
-    .await;
+    let completed = tokio::select! {
+        biased;
+        result = async {
+            let status = child.wait().await.map_err(|error| error.to_string())?;
+            let stdout = finish_reader(&mut stdout_reader).await?;
+            let stderr = finish_reader(&mut stderr_reader).await?;
+            Ok::<_, String>((status, stdout, stderr))
+        } => Some(result),
+        _ = deadline => None,
+    };
 
     match completed {
-        Ok(Ok((status, stdout, stderr))) => BoundedProcessResult::Exited {
+        Some(Ok((status, stdout, stderr))) => BoundedProcessResult::Exited {
             status,
             stdout,
             stderr,
         },
-        Ok(Err(error)) => {
+        Some(Err(error)) => {
             terminate_and_reap(&mut child).await;
             abort_readers(&mut stdout_reader, &mut stderr_reader).await;
             BoundedProcessResult::RunError(error)
         }
-        Err(_) => {
+        None => {
             terminate_and_reap(&mut child).await;
             abort_readers(&mut stdout_reader, &mut stderr_reader).await;
             BoundedProcessResult::TimedOut
@@ -705,7 +767,7 @@ fn resolve_executable(executable: &str) -> Option<PathBuf> {
     resolve_executable_in_path(executable, &path, pathext.as_deref())
 }
 
-fn resolve_executable_in_path(
+pub(crate) fn resolve_executable_in_path(
     executable: &str,
     path_value: &OsStr,
     pathext: Option<&OsStr>,
@@ -799,31 +861,130 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-fn resolve_from_refreshed_path(
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsSpawnResolution {
+    pub executable: PathBuf,
+    pub child_path: OsString,
+}
+
+#[cfg(windows)]
+pub(crate) fn merge_windows_paths(refreshed: &OsStr, current: &OsStr) -> OsString {
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for path in std::env::split_paths(refreshed).chain(std::env::split_paths(current)) {
+        let trimmed = trim_windows_path_quotes(path);
+        if trimmed.as_os_str().is_empty() {
+            continue;
+        }
+        let normalized = trimmed
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if seen.insert(normalized) {
+            entries.push(trimmed);
+        }
+    }
+    std::env::join_paths(&entries).unwrap_or_else(|_| {
+        let mut combined = OsString::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            if index > 0 {
+                combined.push(";");
+            }
+            combined.push(entry.as_os_str());
+        }
+        combined
+    })
+}
+
+pub(crate) fn resolve_from_refreshed_path_in(
     executable: &str,
+    current_path: &OsStr,
     refreshed_path: Option<&OsStr>,
+    pathext: Option<&OsStr>,
 ) -> Option<PathBuf> {
     let refreshed_path = refreshed_path?;
-    let current_path = std::env::var_os("PATH").unwrap_or_default();
     if refreshed_path == current_path {
         return None;
     }
-    let pathext = std::env::var_os("PATHEXT");
-    resolve_executable_in_path(executable, &refreshed_path, pathext.as_deref())
+    resolve_executable_in_path(executable, refreshed_path, pathext)
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_windows_spawn_on_miss<F>(
+    executable: &str,
+    process_path: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    refresh_path: F,
+) -> Option<WindowsSpawnResolution>
+where
+    F: FnOnce() -> Option<OsString>,
+{
+    if Path::new(executable).components().count() > 1 {
+        return None;
+    }
+    let current_path = process_path.unwrap_or_else(|| OsStr::new(""));
+    if resolve_executable_in_path(executable, current_path, pathext).is_some() {
+        return None;
+    }
+    let refreshed_path = refresh_path()?;
+    let resolved = resolve_from_refreshed_path_in(
+        executable,
+        current_path,
+        Some(refreshed_path.as_os_str()),
+        pathext,
+    )?;
+    let child_path = merge_windows_paths(&refreshed_path, current_path);
+    Some(WindowsSpawnResolution {
+        executable: resolved,
+        child_path,
+    })
+}
+
+#[cfg(windows)]
+fn default_windows_path_query(key: &'static str) -> Command {
+    let mut command = Command::new("reg.exe");
+    command.args(["query", key, "/v", "Path"]);
+    crate::process::hide_tokio_console_window(&mut command);
+    command
+}
+
+#[cfg(windows)]
+pub(crate) fn refreshed_windows_path_blocking() -> Option<OsString> {
+    refreshed_windows_path_blocking_with_command(default_windows_path_query, REGISTRY_QUERY_TIMEOUT)
+}
+
+#[cfg(windows)]
+fn refreshed_windows_path_blocking_with_command<F>(
+    build_query: F,
+    query_timeout: Duration,
+) -> Option<OsString>
+where
+    F: FnMut(&'static str) -> Command + Send,
+{
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                runtime.block_on(refreshed_windows_path_with_command(
+                    build_query,
+                    query_timeout,
+                ))
+            })
+            .join()
+            .ok()
+            .flatten()
+    })
 }
 
 #[cfg(windows)]
 async fn refreshed_windows_path() -> Option<OsString> {
-    refreshed_windows_path_with_command(
-        |key| {
-            let mut command = Command::new("reg.exe");
-            command.args(["query", key, "/v", "Path"]);
-            crate::process::hide_tokio_console_window(&mut command);
-            command
-        },
-        REGISTRY_QUERY_TIMEOUT,
-    )
-    .await
+    refreshed_windows_path_with_command(default_windows_path_query, REGISTRY_QUERY_TIMEOUT).await
 }
 
 #[cfg(windows)]
@@ -834,12 +995,24 @@ async fn refreshed_windows_path_with_command<F>(
 where
     F: FnMut(&'static str) -> Command,
 {
+    refreshed_windows_path_with_runner(|key| {
+        capture_bounded(build_query(key), query_timeout, REGISTRY_OUTPUT_CAP)
+    })
+    .await
+}
+
+#[cfg(windows)]
+async fn refreshed_windows_path_with_runner<F, Fut>(mut run_query: F) -> Option<OsString>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = BoundedProcessResult>,
+{
     let mut values = Vec::new();
     for key in [
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
         r"HKCU\Environment",
     ] {
-        match capture_bounded(build_query(key), query_timeout, REGISTRY_OUTPUT_CAP).await {
+        match run_query(key).await {
             BoundedProcessResult::Exited { status, stdout, .. }
                 if status.success() && !stdout.truncated =>
             {
@@ -1206,21 +1379,13 @@ mod tests {
     }
 
     #[test]
-    fn pure_health_outcomes_cover_unavailable_stale_and_auth_unknown() {
-        let unavailable = unresolved_cli_health("codex", "codex", None);
+    fn pure_health_outcomes_cover_unavailable_and_auth_unknown() {
+        let unavailable = unresolved_cli_health("codex", "codex");
         assert!(!unavailable.resolved);
         assert!(unavailable.bin_path.is_none());
         assert_eq!(unavailable.logged_in, LoginStatus::Unknown);
         assert!(!unavailable.stale_hint);
-
-        let stale = unresolved_cli_health(
-            "codex",
-            "codex",
-            Some(PathBuf::from(r"C:\updated\codex.cmd")),
-        );
-        assert!(!stale.resolved);
-        assert!(stale.bin_path.is_some());
-        assert!(stale.stale_hint);
+        assert!(!unavailable.detail.to_ascii_lowercase().contains("restart"));
 
         let auth_unknown = resolved_cli_health(
             "cursor",
@@ -1231,6 +1396,87 @@ mod tests {
         assert!(auth_unknown.resolved);
         assert_eq!(auth_unknown.logged_in, LoginStatus::Unknown);
         assert!(!auth_unknown.stale_hint);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spawn_resolution_refreshes_only_on_miss_and_preserves_existing_binary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let existing_dir = tempfile::tempdir().unwrap();
+        let refreshed_dir = tempfile::tempdir().unwrap();
+        let existing_bin = existing_dir.path().join("agy.CMD");
+        let refreshed_agy = refreshed_dir.path().join("agy.CMD");
+        let new_only = refreshed_dir.path().join("newcli.CMD");
+        std::fs::write(&existing_bin, "@echo off\r\n").unwrap();
+        std::fs::write(&refreshed_agy, "@echo off\r\n").unwrap();
+        std::fs::write(&new_only, "@echo off\r\n").unwrap();
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let refresh_calls = AtomicUsize::new(0);
+
+        // Hit on process PATH: must not run refresh query and must keep process binary.
+        let on_hit = resolve_windows_spawn_on_miss(
+            "agy",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert!(on_hit.is_none());
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            resolve_executable_in_path("agy", existing_dir.path().as_os_str(), pathext),
+            Some(existing_bin)
+        );
+
+        // Miss on process PATH: runs fake PATH refresher once, resolves CLI, and merges PATH.
+        let on_miss = resolve_windows_spawn_on_miss(
+            "newcli",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        )
+        .expect("missing CLI should resolve from fake refreshed PATH");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(on_miss.executable, new_only);
+        let merged_dirs: Vec<PathBuf> = std::env::split_paths(&on_miss.child_path).collect();
+        assert_eq!(merged_dirs.first(), Some(&refreshed_dir.path().to_path_buf()));
+        assert!(merged_dirs.contains(&existing_dir.path().to_path_buf()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn health_resolves_refreshed_windows_path_without_restart_prompt() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let refreshed_dir = tempfile::tempdir().unwrap();
+        let agy_cmd = refreshed_dir.path().join("agy.CMD");
+        std::fs::write(&agy_cmd, "@echo off\r\n").unwrap();
+
+        let health = CliHealthRegistry::check_cli_with_env(
+            "antigravity",
+            Some(empty_dir.path().as_os_str()),
+            Some(OsStr::new(".EXE;.CMD")),
+            Some(refreshed_dir.path().as_os_str()),
+            18800,
+        )
+        .await;
+        assert!(health.resolved);
+        assert!(!health.stale_hint);
+        assert_eq!(
+            health.bin_path.as_deref(),
+            Some(agy_cmd.to_string_lossy().as_ref())
+        );
+        assert!(
+            !health.detail.to_ascii_lowercase().contains("restart"),
+            "resolved health detail must not ask for restart: {}",
+            health.detail
+        );
     }
 
     #[test]
@@ -1455,32 +1701,47 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn refreshed_path_queries_are_bounded_async_killable_and_best_effort() {
-        use std::time::Instant;
-
         let directory = tempfile::tempdir().unwrap();
         let ready_path = directory.path().join("ready");
         let lock_path = directory.path().join("child.lock");
         let query_ready_path = ready_path.clone();
         let query_lock_path = lock_path.clone();
+        let (timeout_tx, timeout_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut hklm_timeout_rx = Some(timeout_rx);
         let refresh = tokio::spawn(async move {
-            refreshed_windows_path_with_command(
-                move |key| {
-                    if key.starts_with("HKLM") {
-                        let mut command = fixture_command("stall");
-                        command
-                            .env(PROCESS_FIXTURE_READY, &query_ready_path)
-                            .env(PROCESS_FIXTURE_LOCK, &query_lock_path);
-                        command
+            refreshed_windows_path_with_runner(move |key| {
+                let is_hklm = key.starts_with("HKLM");
+                let hklm_command = is_hklm.then(|| {
+                    let mut command = fixture_command("stall");
+                    command
+                        .env(PROCESS_FIXTURE_READY, &query_ready_path)
+                        .env(PROCESS_FIXTURE_LOCK, &query_lock_path);
+                    command
+                });
+                let deadline_rx = is_hklm.then(|| {
+                    hklm_timeout_rx
+                        .take()
+                        .expect("HKLM query should run once")
+                });
+                async move {
+                    if let (Some(command), Some(rx)) = (hklm_command, deadline_rx) {
+                        capture_bounded_until(
+                            command,
+                            async move {
+                                let _ = rx.await;
+                            },
+                            REGISTRY_OUTPUT_CAP,
+                        )
+                        .await
                     } else {
-                        fixture_command("registry-user")
+                        exited_probe(0, b"    Path    REG_SZ    C:\\User\\bin\r\n", b"")
                     }
-                },
-                Duration::from_millis(500),
-            )
+                }
+            })
             .await
         });
 
-        for _ in 0..100 {
+        for _ in 0..1000 {
             if ready_path.is_file() {
                 break;
             }
@@ -1491,9 +1752,17 @@ mod tests {
             "the stalled child fixture never started"
         );
 
-        let timer_start = Instant::now();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(timer_start.elapsed() < Duration::from_millis(300));
+        let (ping_tx, ping_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = ping_tx.send(());
+        });
+        ping_rx
+            .await
+            .expect("Tokio runtime should stay responsive while a registry query stalls");
+
+        timeout_tx
+            .send(())
+            .expect("stalled registry query should still be awaiting its bound");
 
         let refreshed = refresh.await.unwrap();
 

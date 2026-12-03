@@ -698,6 +698,31 @@ fn match_antigravity_preset(
     ))
 }
 
+/// Map an explicit CLI/model/effort request (without a preset id) to its
+/// catalogued provider-native model and flags.
+pub(crate) fn resolve_effort_for_cli(
+    cli: &str,
+    model: Option<&str>,
+    effort: &str,
+) -> Result<(String, Vec<String>), String> {
+    let cli = cli.trim();
+    let effort = effort.trim().to_ascii_lowercase();
+    if effort.is_empty() {
+        return Err("Effort must not be empty.".to_string());
+    }
+    let raw_model = model.map(str::trim).filter(|v| !v.is_empty()).or_else(|| CliRegistry::default_model(cli))
+        .ok_or_else(|| format!("CLI '{cli}' requires a model to map effort '{effort}'."))?;
+    let normalized = CliRegistry::normalize_model(cli, raw_model);
+    let preset = match cli {
+        "antigravity" => match_antigravity_preset(raw_model, Some(&effort)),
+        "codex" => match_codex_preset(normalized, Some(&effort)),
+        "claude" => match_claude_preset(normalized, Some(&effort)),
+        "cursor" => match_cursor_preset(normalized, Some(&effort)),
+        _ => return Err(format!("Unsupported CLI '{cli}' for effort mapping.")),
+    }.map_err(|(_, detail)| detail)?;
+    Ok((preset.model.to_string(), preset.flags.iter().map(|flag| (*flag).to_string()).collect()))
+}
+
 fn match_codex_preset(
     model: &str,
     effort: Option<&str>,
@@ -1688,5 +1713,42 @@ mod tests {
         assert!(codes.contains(&PreferenceWarningCode::NeverListed));
         assert!(codes.contains(&PreferenceWarningCode::UnknownModel));
         assert!(codes.contains(&PreferenceWarningCode::EffortUnavailable));
+    }
+
+    #[test]
+    fn codex_effort_high_without_preset_id_maps_to_model_reasoning_effort_high() {
+        let (model, flags) =
+            resolve_effort_for_cli("codex", Some("gpt-6.2-sol"), "high").unwrap();
+        assert_eq!(model, "gpt-6.2-sol");
+        assert_eq!(flags, vec!["-c", "model_reasoning_effort=\"high\""]);
+
+        let (default_model, default_flags) =
+            resolve_effort_for_cli("codex", None, "high").unwrap();
+        assert_eq!(default_model, "gpt-6.2-sol");
+        assert_eq!(default_flags, vec!["-c", "model_reasoning_effort=\"high\""]);
+
+        let err = resolve_effort_for_cli("codex", Some("gpt-6.2-sol"), "bogus").unwrap_err();
+        assert!(err.contains("bogus"));
+
+        let fixture = r#"{
+  "schema_version": 1,
+  "roles": {
+    "principal_design": {
+      "prefer": [
+        { "cli": "codex", "model": "gpt-6.2-sol", "effort": "high" }
+      ]
+    }
+  }
+}"#;
+        let (_dir, path) = write_fixture(fixture);
+        let snap = resolve_model_preferences_from_path(Some(&path), None);
+        let resolved = snap.roles["principal_design"].resolved.as_ref().unwrap();
+        assert_eq!(resolved.cli, "codex");
+        assert_eq!(resolved.model, "gpt-6.2-sol");
+        assert_eq!(resolved.effort.as_deref(), Some("high"));
+        assert_eq!(
+            resolved.flags,
+            vec!["-c", "model_reasoning_effort=\"high\""]
+        );
     }
 }
