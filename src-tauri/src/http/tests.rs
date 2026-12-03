@@ -8499,6 +8499,147 @@ async fn test_completed_heartbeat_is_excluded_from_stall_sweep() {
 }
 
 #[tokio::test]
+async fn test_reconcile_sessions_respects_an_existing_api_listener() {
+    let legacy_listener = super::reserve_api_listener(0).await.unwrap();
+    let port = legacy_listener.local_addr().unwrap().port();
+    assert!(super::reserve_api_listener(port).await.is_err());
+    drop(legacy_listener);
+    assert!(super::reserve_api_listener(port).await.is_ok());
+}
+
+#[tokio::test]
+async fn test_reconcile_sessions_refuses_to_write_when_ownership_is_uncertain() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, controller, storage) =
+        setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    let session = make_test_session_with_agents("uncertain-owner", temp.path().to_str().unwrap(), &[]);
+    storage.save_session(&SessionController::persisted_snapshot_for_test(&session)).unwrap();
+
+    let mut unverified = SessionStorage::new_with_base(storage.base_dir().to_path_buf()).unwrap();
+    unverified.reconciliation_allowed = false;
+    assert!(matches!(
+        unverified.reconcile_sessions(&controller, false),
+        Err(crate::storage::StorageError::SessionReconciliationUnavailable)
+    ));
+    assert_eq!(storage.load_session(&session.id).unwrap().state, "Running");
+}
+
+#[tokio::test]
+async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
+    use crate::operator_auth::{install, HEADER, TEST_TOKEN};
+    use serde_json::{json, Value};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (app, controller, storage) =
+        setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    let owner = storage.lock_session_owner().unwrap();
+    let other_store = SessionStorage::new_with_base(storage.base_dir().to_path_buf()).unwrap();
+    assert!(other_store.lock_session_owner().is_err());
+    drop(owner);
+    let _owner = other_store.lock_session_owner().unwrap();
+    let worktree = temp.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("uncommitted.txt"), "local changes").unwrap();
+
+    for (id, state) in [
+        ("stale", SessionState::Running),
+        ("live", SessionState::Running),
+        ("completed", SessionState::Completed),
+        ("closed", SessionState::Closed),
+        ("qa-max-retries", SessionState::QaMaxRetriesExceeded),
+        ("stale-qa", SessionState::QaFailed { iteration: 2 }),
+    ] {
+        let mut session = make_test_session_with_agents(id, worktree.to_str().unwrap(), &[]);
+        session.state = state;
+        session.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        session.worktree_branch = Some("unmerged-work".into());
+        storage
+            .save_session(&SessionController::persisted_snapshot_for_test(&session))
+            .unwrap();
+        if id == "live" {
+            controller.read().insert_test_session(session);
+        }
+    }
+    let document_path = |id| storage.session_dir(id).join("session.json");
+    let read_document = |id| -> Value {
+        serde_json::from_slice(&std::fs::read(document_path(id)).unwrap()).unwrap()
+    };
+    storage.create_session_dir("damaged").unwrap();
+    std::fs::write(document_path("damaged"), b"{").unwrap();
+    storage.create_session_dir("empty").unwrap();
+    let mut original = read_document("stale");
+    original["future_metadata"] = json!({"preserve": true});
+    std::fs::write(document_path("stale"), serde_json::to_vec(&original).unwrap()).unwrap();
+    let protected = ["live", "completed", "closed", "qa-max-retries"]
+        .map(|id| (id, read_document(id)));
+
+    let response = app.clone().oneshot(Request::post("/api/sessions/reconcile?dry_run=false")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    install(TEST_TOKEN);
+    let reconcile = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(Request::post(uri).header(HEADER, TEST_TOKEN)
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let preview = reconcile("/api/sessions/reconcile").await;
+    assert_eq!(preview["dry_run"], true);
+    assert!(preview["errors"]["damaged"].is_string());
+    assert!(preview["errors"]["empty"].is_null());
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+    for (id, state) in [("stale", "Running"), ("stale-qa", "QaFailed:2")] {
+        assert!(preview["changes"].as_array().unwrap().contains(
+            &json!({"id": id, "previous_state": state, "state": "Interrupted"})
+        ));
+    }
+    assert_eq!(read_document("stale"), original);
+
+    let list = || {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(Request::get("/api/sessions").body(Body::empty()).unwrap())
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    assert!(list().await["sessions"].as_array().unwrap().iter()
+        .any(|session| session["id"] == "stale" && session["status"] == "Interrupted"));
+
+    let applied = reconcile("/api/sessions/reconcile?dry_run=false").await;
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["changes"], preview["changes"]);
+    // Simulate another stale record left on disk by the next interrupted run.
+    std::fs::write(document_path("stale"), serde_json::to_vec(&original).unwrap()).unwrap();
+
+    // Run the startup path, then query the normal list endpoint.
+    let startup = storage.reconcile_sessions(&controller, false).unwrap();
+    assert_eq!(startup.changes.len(), 1);
+    assert_eq!(startup.errors.keys().map(String::as_str).collect::<Vec<_>>(), ["damaged"]);
+    let list = list().await;
+    for (id, status) in [("stale", "Interrupted"), ("live", "Running"),
+        ("completed", "Completed"), ("closed", "Closed")] {
+        assert!(list["sessions"].as_array().unwrap().iter()
+            .any(|session| session["id"] == id && session["status"] == status));
+    }
+    original["state"] = json!("Interrupted");
+    original["interrupted_from"] = json!("Running");
+    assert_eq!(read_document("stale"), original);
+    for (id, document) in protected {
+        assert_eq!(read_document(id), document);
+    }
+    assert_eq!(std::fs::read_to_string(worktree.join("uncommitted.txt")).unwrap(), "local changes");
+    assert_eq!(reconcile("/api/sessions/reconcile?dry_run=false").await["changes"], json!([]));
+}
+
+#[tokio::test]
 async fn test_get_active_sessions_returns_only_running() {
     let (app, controller) = setup_test_app_with_controller().await;
 
@@ -9176,6 +9317,41 @@ async fn test_complete_session_allows_quiet_evaluator_backed_session() {
     assert_hive_completion_accepted(response, &controller, "session-complete-ok").await;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_complete_reconciled_session_from_disk_without_resuming() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, controller, storage) =
+        setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    for (id, previous_state, idle_minutes, expected_status) in [
+        ("quiet-qa-passed", SessionState::QaPassed, 11, StatusCode::OK),
+        ("quiet-needs-qa", SessionState::Running, 11, StatusCode::CONFLICT),
+        ("recent-qa-passed", SessionState::QaPassed, 2, StatusCode::CONFLICT),
+    ] {
+        let session = make_test_session_for_completion(
+            id,
+            temp.path().to_str().unwrap(),
+            previous_state,
+            chrono::Utc::now() - chrono::Duration::minutes(idle_minutes),
+            true,
+        );
+        storage
+            .save_session(&SessionController::persisted_snapshot_for_test(&session))
+            .unwrap();
+        storage.reconcile_sessions(&controller, false).unwrap();
+        assert_eq!(storage.load_session(id).unwrap().state, "Interrupted");
+        let response = app.clone()
+            .oneshot(Request::post(format!("/api/sessions/{id}/complete"))
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(
+            storage.load_session(id).unwrap().state,
+            if expected_status == StatusCode::OK { "Completed" } else { "Interrupted" }
+        );
+        assert!(!controller.read().has_loaded_session(id));
+    }
 }
 
 #[tokio::test]

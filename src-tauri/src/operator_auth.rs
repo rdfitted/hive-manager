@@ -7,8 +7,8 @@
 //! sends it in `X-Hive-Operator-Token` is the operator: the UI, T3 or an outer agent.
 //!
 //! The separation comes from the guard, not the OS: agents run as the same user.
-//! It grants exactly two privileges: an injection admitted while the hive is frozen,
-//! and `POST /api/sessions/{id}/tripwire/resume`. Tool calls stay frozen either way.
+//! It admits operator injections while a hive is frozen, tripwire resume,
+//! and session metadata reconciliation. Tool calls stay frozen until resume.
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};

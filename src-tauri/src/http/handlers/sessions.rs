@@ -6,7 +6,7 @@ use crate::cli::model_preferences::{
 use crate::cli::CliRegistry;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
@@ -818,7 +818,11 @@ pub async fn list_sessions(
                     name: s.name,
                     color: s.color,
                     session_type: s.session_type,
-                    status: s.state,
+                    status: if crate::session::SessionState::persisted_state_needs_reconciliation(&s.state) {
+                        "Interrupted".to_string()
+                    } else {
+                        s.state
+                    },
                     project_path: s.project_path,
                     created_at: s.created_at.to_rfc3339(),
                     last_activity_at: s.last_activity_at.to_rfc3339(),
@@ -861,6 +865,37 @@ pub async fn list_sessions(
     sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 
     Ok(Json(SessionListResponse { sessions }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReconcileSessionsQuery {
+    dry_run: Option<bool>,
+}
+
+/// POST /api/sessions/reconcile?dry_run=true — preview by default.
+pub(crate) async fn reconcile_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ReconcileSessionsQuery>,
+    headers: HeaderMap,
+) -> Result<Json<crate::storage::SessionReconciliation>, ApiError> {
+    if !crate::operator_auth::verify(&headers) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Reconciling sessions requires the operator token (X-Hive-Operator-Token)",
+        ));
+    }
+    let report = tokio::task::spawn_blocking(move || {
+        state.storage.reconcile_sessions(&state.session_controller, query.dry_run.unwrap_or(true))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Session reconciliation task failed: {error}")))?
+    .map_err(|error| match error {
+        crate::storage::StorageError::SessionReconciliationUnavailable => {
+            ApiError::new(StatusCode::CONFLICT, error.to_string())
+        }
+        _ => ApiError::internal(error.to_string()),
+    })?;
+    Ok(Json(report))
 }
 
 fn session_model_preferences_snapshot(

@@ -2705,6 +2705,9 @@ async fn action_monitor_r4_completes_a_persisted_intent_at_startup() {
         serde_json::json!({"requested_at":t0(),"failure":null}).to_string(),
     )
     .unwrap();
+    let reconciliation = state.storage.reconcile_sessions(&state.session_controller, false).unwrap();
+    assert!(reconciliation.changes.is_empty());
+    assert!(reconciliation.errors.is_empty());
     super::completion_intent::recover(&state);
     tokio::time::timeout(Duration::from_secs(5), async {
         while path.exists() || state.storage.load_session(id).unwrap().state != "Completed" {

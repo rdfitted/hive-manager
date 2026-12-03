@@ -134,7 +134,7 @@
   function isSessionActive(state: Session['state']): boolean {
     if (typeof state === 'object' && state !== null && 'Failed' in state) return false;
     const v = serdeEnumVariantName(state);
-    if (v === 'Completed' || v === 'Closed') return false;
+    if (v === 'Completed' || v === 'Interrupted' || v === 'Closed') return false;
     return true;
   }
 

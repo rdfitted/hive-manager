@@ -616,6 +616,7 @@ pub enum SessionState {
     Running,
     Paused,
     Completed,
+    Interrupted,
     Closing,
     Closed,
     Failed(String),
@@ -651,6 +652,7 @@ impl SessionState {
             SessionState::Running => SessionStateKind::Running,
             SessionState::Paused => SessionStateKind::Paused,
             SessionState::Completed => SessionStateKind::Completed,
+            SessionState::Interrupted => SessionStateKind::Interrupted,
             SessionState::Closing => SessionStateKind::Closing,
             SessionState::Closed => SessionStateKind::Closed,
             SessionState::Failed(_) => SessionStateKind::Failed,
@@ -675,8 +677,13 @@ impl SessionState {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            SessionState::Completed | SessionState::Closed | SessionState::Failed(_)
+            SessionState::Completed | SessionState::Interrupted | SessionState::Closed | SessionState::Failed(_)
         )
+    }
+
+    pub(crate) fn persisted_state_needs_reconciliation(state: &str) -> bool {
+        let state = parse_persisted_session_state(state);
+        !state.is_terminal() && state != SessionState::QaMaxRetriesExceeded
     }
 }
 
@@ -1964,6 +1971,10 @@ impl SessionController {
         Some(self.project_work_states(session))
     }
 
+    pub(crate) fn has_loaded_session(&self, id: &str) -> bool {
+        self.sessions.read().contains_key(id)
+    }
+
     fn project_work_states(&self, session: Session) -> Session {
         self.session_with_heartbeats(session).0
     }
@@ -2356,19 +2367,29 @@ impl SessionController {
     }
 
     pub fn can_complete_session(&self, session_id: &str) -> Result<(), CompletionError> {
-        let session = if let Some(session) = self.get_session(session_id) {
-            session
-        } else {
-            let storage = self
-                .storage
-                .as_ref()
-                .ok_or_else(|| CompletionError::not_found(session_id))?;
-            let persisted = storage.load_session(session_id).map_err(|err| match err {
-                StorageError::SessionNotFound(_) => CompletionError::not_found(session_id),
-                _ => CompletionError::storage(format!("Storage error: {}", err)),
-            })?;
-            self.session_from_persisted(&persisted)
-                .map_err(CompletionError::storage)?
+        let session = match self.get_session(session_id) {
+            Some(session) if session.state != SessionState::Interrupted => session,
+            loaded => {
+                let storage = self
+                    .storage
+                    .as_ref()
+                    .ok_or_else(|| CompletionError::not_found(session_id))?;
+                let (persisted, previous_state) = storage.load_session_for_resume(session_id)
+                    .map_err(|err| match err {
+                        StorageError::SessionNotFound(_) => CompletionError::not_found(session_id),
+                        _ => CompletionError::storage(format!("Storage error: {}", err)),
+                    })?;
+                let mut session = match loaded {
+                    Some(session) => session,
+                    None => self.session_from_persisted(&persisted).map_err(CompletionError::storage)?,
+                };
+                // Explicit completion keeps its original phase and quiescence
+                // gates even when the coordinator cannot be restarted.
+                if let Some(previous) = interrupted_resume_state(&persisted, previous_state.as_deref()) {
+                    session.state = previous;
+                }
+                session
+            }
         };
 
         if !Self::state_allows_completion(&session) {
@@ -17248,6 +17269,16 @@ The backend composed and persisted the following authoritative skeleton before l
         let previous_runtime = session.agents.iter().find(|agent| agent.id == agent_id)
             .map(|agent| (agent.status.clone(), agent.work_state))
             .ok_or_else(|| format!("Agent {agent_id} not found in session {session_id}"))?;
+        if previous_state == SessionState::Interrupted {
+            if let Some(storage) = &self.storage {
+                let (saved, interrupted_from) = storage.load_session_for_resume(session_id)
+                    .map_err(|error| format!("Failed to read interrupted session metadata: {error}"))?;
+                if let Some(state) = interrupted_resume_state(&saved, interrupted_from.as_deref()) {
+                    session.state = state;
+                    session.auth_strategy = AuthStrategy::from_persisted(&saved.auth_strategy);
+                }
+            }
+        }
         let instance = self.respawn_saved_agent(&mut session, agent_id)?;
         #[cfg(test)]
         Self::test_sync_hook(session_id, "resume-agent-prepared", None);
@@ -17274,8 +17305,13 @@ The backend composed and persisted the following authoritative skeleton before l
                     target.work_state = resumed.work_state;
                 }
                 current.last_activity_at = current.last_activity_at.max(session.last_activity_at);
-                if session.state == SessionState::Running && current.state == previous_state {
-                    current.state = SessionState::Running;
+                if current.state == previous_state {
+                    if previous_state == SessionState::Interrupted {
+                        current.state = session.state.clone();
+                        current.auth_strategy = session.auth_strategy.clone();
+                    } else if session.state == SessionState::Running {
+                        current.state = SessionState::Running;
+                    }
                 }
                 current.agent_resume_report = Self::agent_resume_report(current, Some(agent_id));
                 current.clone()
@@ -17319,8 +17355,8 @@ The backend composed and persisted the following authoritative skeleton before l
             .storage
             .clone()
             .ok_or_else(|| "Session storage is not initialized".to_string())?;
-        let persisted = storage
-            .load_session(session_id)
+        let (persisted, previous_state) = storage
+            .load_session_for_resume(session_id)
             .map_err(|e| format!("Failed to load session from storage: {}", e))?;
         storage
             .mark_session_synced(session_id, &persisted)
@@ -17337,17 +17373,35 @@ The backend composed and persisted the following authoritative skeleton before l
                 matches!(agent.role, AgentRole::Worker { index: 1, parent: None }) && agent.parent_id.is_none()
             } else { matches!(agent.role, AgentRole::Queen) }
         }).filter(|agent| agent.provider_session_id.is_some()).map(|agent| agent.id.clone());
-        // Loading ended runs is metadata-only. Explicit per-agent Resume still
-        // validates and uses the saved cwd, even when the project root exists.
-        let resume_coordinator = coordinator.as_ref().filter(|_| !session.state.is_terminal());
+        // An explicit resume can recover an interrupted coordinator from its
+        // last real state. Completed and closed sessions still load as history.
+        let interrupted_from = interrupted_resume_state(&persisted, previous_state.as_deref());
+        // Plans and saved verdicts can be advanced without a coordinator.
+        let reopen_operator_phase = matches!(
+            interrupted_from,
+            Some(SessionState::Planning | SessionState::PlanReady | SessionState::AwaitingVerdictSelection)
+        );
+        let resume_coordinator = coordinator.as_ref().filter(|_| {
+            !session.state.is_terminal() || interrupted_from.is_some()
+        });
         // The guarded spawn resolves the project before this session joins the roster.
         let _launch_project = resume_coordinator
             .map(|_| self.launching_project(session_id, &session.project_path));
         let mut respawned = false;
+        if let Some(previous) = &interrupted_from {
+            if reopen_operator_phase || resume_coordinator.is_some() {
+                session.state = previous.clone();
+                session.auth_strategy = AuthStrategy::from_persisted(&persisted.auth_strategy);
+            }
+        }
         if let Some(agent_id) = resume_coordinator {
             match self.respawn_saved_agent(&mut session, agent_id) {
                 Ok(_) => respawned = true,
                 Err(message) => {
+                    if interrupted_from.is_some() && !reopen_operator_phase {
+                        session.state = SessionState::Interrupted;
+                        session.auth_strategy = AuthStrategy::None;
+                    }
                     if let Some(notice) = session.agent_resume_report.iter_mut()
                         .find(|notice| notice.agent_id.as_deref() == Some(agent_id.as_str())) {
                         notice.message = message;
@@ -19800,10 +19854,23 @@ fn parse_persisted_session_state(state: &str) -> SessionState {
         "Running" => SessionState::Running,
         "Paused" => SessionState::Paused,
         "Closing" => SessionState::Closing,
+        "Interrupted" => SessionState::Interrupted,
         "Closed" => SessionState::Closed,
         "Failed" => SessionState::Failed("persisted".to_string()),
         _ => SessionState::Completed,
     }
+}
+
+fn interrupted_resume_state(
+    persisted: &crate::storage::PersistedSession,
+    previous_state: Option<&str>,
+) -> Option<SessionState> {
+    if persisted.state != "Interrupted" {
+        return None;
+    }
+    previous_state
+        .filter(|state| SessionState::persisted_state_needs_reconciliation(state))
+        .map(parse_persisted_session_state)
 }
 
 fn serialize_session_state(state: &SessionState) -> String {
@@ -19836,6 +19903,7 @@ fn serialize_session_state(state: &SessionState) -> String {
         SessionState::Running => "Running".to_string(),
         SessionState::Paused => "Paused".to_string(),
         SessionState::Completed => "Completed".to_string(),
+        SessionState::Interrupted => "Interrupted".to_string(),
         SessionState::Closing => "Closing".to_string(),
         SessionState::Closed => "Closed".to_string(),
         SessionState::Failed(_) => "Failed".to_string(),

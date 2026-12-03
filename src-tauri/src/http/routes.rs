@@ -72,6 +72,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         // Heartbeat routes (active must be before {id} to match)
         .route("/api/sessions/active", get(heartbeats::get_active_sessions))
+        .route("/api/sessions/reconcile", post(sessions::reconcile_sessions))
         .route(
             "/api/sessions/{id}/heartbeat",
             post(heartbeats::post_heartbeat),

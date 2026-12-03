@@ -47,14 +47,19 @@ mod tests_agy_parity;
 
 use crate::http::routes::create_router;
 use crate::http::state::AppState;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
+pub(crate) async fn reserve_api_listener(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    tokio::net::TcpListener::bind(address).await
+}
+
 #[cfg_attr(test, allow(dead_code))]
-pub async fn serve(state: Arc<AppState>, port: u16) -> Result<(), std::io::Error> {
+pub async fn serve(
+    state: Arc<AppState>,
+    listener: tokio::net::TcpListener,
+) -> Result<(), std::io::Error> {
     let app = create_router(state.clone());
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     if let Ok(local_addr) = listener.local_addr() {
         state.pty_manager.read().set_broker_api_port(local_addr.port());
     }

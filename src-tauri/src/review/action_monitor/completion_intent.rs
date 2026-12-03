@@ -188,6 +188,10 @@ fn read_intent(authority: &Path) -> io::Result<Option<Intent>> {
     }
 }
 
+pub(crate) fn has_pending_intent(authority: &Path) -> io::Result<bool> {
+    Ok(read_intent(authority)?.is_some_and(|intent| intent.failure.is_none()))
+}
+
 fn write_intent(authority: &Path, intent: &Intent) -> io::Result<()> {
     fs::create_dir_all(authority)?;
     let mut file = NamedTempFile::new_in(authority)?;

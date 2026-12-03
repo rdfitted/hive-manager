@@ -457,6 +457,7 @@ fn existing_session_state_variant_name(state: &SessionState) -> &'static str {
         SessionState::Running => "Running",
         SessionState::Paused => "Paused",
         SessionState::Completed => "Completed",
+        SessionState::Interrupted => "Interrupted",
         SessionState::Closing => "Closing",
         SessionState::Closed => "Closed",
         SessionState::Failed(_) => "Failed",

@@ -29,6 +29,7 @@ pub enum SessionStateKind {
     Running,
     Paused,
     Completed,
+    Interrupted,
     Closing,
     Closed,
     Failed,
@@ -115,6 +116,7 @@ pub const SESSION_STATE_TRANSITIONS: &[SessionTransition] = &[
     // Terminal-state classification (intentionally excludes QaInconclusive).
     transition!(QaMaxRetriesExceeded => QaMaxRetriesExceeded, ClassifyTerminal),
     transition!(Completed => Completed, ClassifyTerminal),
+    transition!(Interrupted => Interrupted, ClassifyTerminal),
     transition!(Closed => Closed, ClassifyTerminal),
     transition!(Failed => Failed, ClassifyTerminal),
     // QA-phase classification.

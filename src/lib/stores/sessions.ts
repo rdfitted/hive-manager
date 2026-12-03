@@ -255,6 +255,7 @@ export type SessionState =
   | 'QaInconclusive'
   | 'Paused'
   | 'Completed'
+  | 'Interrupted'
   | 'Closed'
   | { Failed: string };
 
@@ -301,6 +302,7 @@ export function sessionStateToCellStatus(state: SessionState | unknown): CellSta
       return 'completed';
     case 'QaFailed':
     case 'QaMaxRetriesExceeded':
+    case 'Interrupted':
     case 'Failed':
       return 'failed';
     case 'Closing':

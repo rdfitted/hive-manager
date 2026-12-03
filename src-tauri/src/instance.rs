@@ -777,6 +777,11 @@ mod tests {
         );
         assert!(source.contains("config.api.enabled = true;"));
         assert!(source.contains("config.api.port = settings.port;"));
+        let peer_check = source
+            .find("if !instance::is_isolated() {\n        match transport::process::other_hive_manager_running()")
+            .expect("desktop startup must check for legacy peers independently of saved API settings");
+        assert!(peer_check < source.find("http::reserve_api_listener(").unwrap());
+        assert!(peer_check < source.find("storage.reconcile_sessions(").unwrap());
         let bind_error = source
             .split_once("tracing::error!(\"HTTP server error: {}\", e);")
             .unwrap()
@@ -1902,14 +1907,20 @@ mod tests {
     fn instance_stored_sessions_are_contained_before_admission() {
         let storage_source = source("src/storage/mod.rs");
         assert!(first_statement(&storage_source, "load_session")
-            .starts_with("crate::instance::guard_id("));
+            .starts_with("let session = serde_json::from_str(&self.read_session_json(session_id)?"));
+        assert!(first_statement(&storage_source, "load_session_for_resume")
+            .split_once("let previous_state")
+            .unwrap()
+            .0
+            .contains("self.read_session_json(session_id)?"));
         assert!(
             storage_source.contains("crate::instance::guard_stored_session(session_id, &session)")
         );
-        let load = first_statement(&storage_source, "load_session")
-            .split_once("let json =")
+        let load = first_statement(&storage_source, "read_session_json")
+            .split_once("fs::read_to_string")
             .unwrap()
             .0;
+        assert!(load.starts_with("crate::instance::guard_id("));
         assert!(load.contains("crate::instance::guard_path(&session_file)"));
         if !boundary_child("instance_stored_sessions_are_contained_before_admission") {
             return;
