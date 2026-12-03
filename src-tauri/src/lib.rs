@@ -129,6 +129,19 @@ pub fn run() {
         config.api.enabled = true;
         config.api.port = settings.port;
     }
+    if !instance::is_isolated() && (!config.api.enabled || config.api.port == 0) {
+        match transport::process::other_hive_manager_running() {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::error!("Another Hive Manager process is running");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "Could not verify exclusive ownership of the session store");
+                return;
+            }
+        }
+    }
     // The previous release does not hold the session-store lock. Reserve the
     // configured API address before touching history; a listener there may
     // still belong to that release.

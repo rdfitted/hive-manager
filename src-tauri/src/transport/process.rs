@@ -3,6 +3,51 @@ use std::time::{Duration, Instant};
 
 pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(30);
 
+#[cfg(any(unix, test))]
+fn other_hive_manager_in_process_list(list: &str, own_pid: u32) -> bool {
+    list.lines().any(|line| {
+        let Some((pid, command)) = line.trim_start().split_once(char::is_whitespace) else {
+            return false;
+        };
+        pid.parse::<u32>()
+            .is_ok_and(|pid| pid != own_pid && is_hive_manager_executable(command.trim()))
+    })
+}
+
+fn is_hive_manager_executable(command: &str) -> bool {
+    let Some(name) = std::path::Path::new(command).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    ["hive-manager", "hive-manager.exe", "Hive Manager", "Hive Manager.exe"]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// Fallback for a shared store whose API has no fixed socket to reserve. Older
+/// desktop releases do not take the session-store lock.
+pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
+    let own_pid = std::process::id();
+    #[cfg(windows)]
+    return windows::other_hive_manager_running(own_pid);
+
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-A", "-o", "pid=", "-o", "comm="])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!("Could not read the process list ({})", output.status));
+        }
+        Ok(other_hive_manager_in_process_list(
+            &String::from_utf8_lossy(&output.stdout),
+            own_pid,
+        ))
+    }
+}
+
 /// Shared deterministic seam for Unix generation ownership and signal delivery.
 /// The platform probe must retain the original waitable child until retirement.
 #[cfg(any(unix, test))]
@@ -294,7 +339,7 @@ mod windows {
     type ProcessLinks = Vec<(u32, u32)>;
     type Unresolved = std::collections::HashMap<u32, u64>;
 
-    fn process_links() -> Result<ProcessLinks, String> {
+    fn visit_processes(mut visit: impl FnMut(&ProcessEntry) -> bool) -> Result<(), String> {
         let raw = unsafe { CreateToolhelp32Snapshot(2, 0) };
         if raw as isize == -1 {
             return Err(std::io::Error::last_os_error().to_string());
@@ -302,20 +347,42 @@ mod windows {
         let snapshot = Handle(raw as isize);
         let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
         entry.size = std::mem::size_of::<ProcessEntry>() as u32;
-        let mut links = Vec::new();
         let mut found = unsafe { Process32FirstW(snapshot.raw(), &mut entry) } != 0;
         if !found {
             return Err(std::io::Error::last_os_error().to_string());
         }
         while found {
-            links.push((entry.pid, entry.parent));
+            if !visit(&entry) {
+                return Ok(());
+            }
             found = unsafe { Process32NextW(snapshot.raw(), &mut entry) } != 0;
         }
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() != Some(18) {
             return Err(error.to_string());
         }
+        Ok(())
+    }
+
+    fn process_links() -> Result<ProcessLinks, String> {
+        let mut links = Vec::new();
+        visit_processes(|entry| {
+            links.push((entry.pid, entry.parent));
+            true
+        })?;
         Ok(links)
+    }
+
+    pub(super) fn other_hive_manager_running(own_pid: u32) -> Result<bool, String> {
+        let mut peer = false;
+        visit_processes(|entry| {
+            if entry.pid != own_pid {
+                let len = entry.exe.iter().position(|&unit| unit == 0).unwrap_or(entry.exe.len());
+                peer = super::is_hive_manager_executable(&String::from_utf16_lossy(&entry.exe[..len]));
+            }
+            !peer
+        })?;
+        Ok(peer)
     }
 
     fn open_process(pid: u32) -> Result<Handle, std::io::Error> {
@@ -1422,6 +1489,22 @@ impl ProcessTree {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_desktop_peer_detection_excludes_self_and_helper_processes() {
+        assert!(!super::other_hive_manager_in_process_list(
+            "  42 /Applications/Hive Manager.app/Contents/MacOS/hive-manager\n  43 hive-guard\n",
+            42,
+        ));
+        assert!(super::other_hive_manager_in_process_list(
+            "  42 hive-manager\n  43 /Applications/Hive Manager.app/Contents/MacOS/Hive Manager\n",
+            42,
+        ));
+        assert!(super::is_hive_manager_executable("Hive Manager.exe"));
+        assert!(!super::is_hive_manager_executable("hive-guard.exe"));
+        #[cfg(windows)]
+        super::other_hive_manager_running().expect("native process inventory is readable");
+    }
+
     use super::*;
 
     #[cfg(windows)]
