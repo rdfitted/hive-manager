@@ -32,7 +32,9 @@ pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
 
     #[cfg(unix)]
     {
-        let output = std::process::Command::new("/bin/ps")
+        let mut command = std::process::Command::new("/bin/ps");
+        crate::process::hide_std_console_window(&mut command);
+        let output = command
             .args(["-A", "-o", "pid=", "-o", "comm="])
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
