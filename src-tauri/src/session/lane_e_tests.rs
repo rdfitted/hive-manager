@@ -838,7 +838,7 @@ fn reconcile_sessions_preserves_fusion_verdict_selection_without_a_coordinator()
     let reopened = controller.resume_session(&source.id).unwrap();
     assert_eq!(reopened.state, SessionState::AwaitingVerdictSelection);
     assert_eq!(
-        controller.select_fusion_winner(&source.id, "").unwrap_err(),
+        SessionController::select_fusion_winner(&controller, &source.id, "").unwrap_err(),
         "Winner variant name cannot be empty"
     );
 }

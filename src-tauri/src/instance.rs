@@ -1902,14 +1902,20 @@ mod tests {
     fn instance_stored_sessions_are_contained_before_admission() {
         let storage_source = source("src/storage/mod.rs");
         assert!(first_statement(&storage_source, "load_session")
-            .starts_with("crate::instance::guard_id("));
+            .starts_with("let session = serde_json::from_str(&self.read_session_json(session_id)?"));
+        assert!(first_statement(&storage_source, "load_session_for_resume")
+            .split_once("let previous_state")
+            .unwrap()
+            .0
+            .contains("self.read_session_json(session_id)?"));
         assert!(
             storage_source.contains("crate::instance::guard_stored_session(session_id, &session)")
         );
-        let load = first_statement(&storage_source, "load_session")
-            .split_once("let json =")
+        let load = first_statement(&storage_source, "read_session_json")
+            .split_once("fs::read_to_string")
             .unwrap()
             .0;
+        assert!(load.starts_with("crate::instance::guard_id("));
         assert!(load.contains("crate::instance::guard_path(&session_file)"));
         if !boundary_child("instance_stored_sessions_are_contained_before_admission") {
             return;
