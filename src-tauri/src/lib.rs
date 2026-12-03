@@ -114,7 +114,7 @@ pub fn run() {
     }
 
     // Initialize session storage
-    let storage = Arc::new(SessionStorage::new().expect("Failed to initialize session storage"));
+    let mut storage = SessionStorage::new().expect("Failed to initialize session storage");
     // Every app using this root must own it before reading or updating session state.
     let _session_owner = match storage.lock_session_owner() {
         Ok(lock) => lock,
@@ -130,19 +130,21 @@ pub fn run() {
         config.api.port = settings.port;
     }
     // Saved API settings may differ from those of a running older release.
-    if !instance::is_isolated() {
+    let legacy_ownership_verified = if !instance::is_isolated() {
         match transport::process::other_hive_manager_running() {
-            Ok(false) => {}
+            Ok(false) => true,
             Ok(true) => {
                 tracing::error!("Another Hive Manager process is running");
                 return;
             }
             Err(error) => {
-                tracing::error!(%error, "Could not verify exclusive ownership of the session store");
-                return;
+                tracing::warn!(%error, "Session reconciliation disabled because ownership could not be verified");
+                false
             }
         }
-    }
+    } else {
+        true
+    };
     // The previous release does not hold the session-store lock. Reserve the
     // configured API address before touching history; a listener there may
     // still belong to that release.
@@ -154,12 +156,16 @@ pub fn run() {
                 if instance::is_isolated() {
                     std::process::exit(78);
                 }
-                return;
+                None
             }
         }
     } else {
         None
     };
+    let reconciliation_allowed =
+        legacy_ownership_verified && (!config.api.enabled || api_listener.is_some());
+    storage.reconciliation_allowed = reconciliation_allowed;
+    let storage = Arc::new(storage);
     // Initialize the SQLite application_state DB alongside file storage (runs migrations
     // idempotently). Shared via Arc onto AppState for HTTP + downstream subsystems.
     let app_state_db = Arc::new(
@@ -284,13 +290,15 @@ pub fn run() {
             instance::load_fixtures(&session_controller.read(), &storage)
                 .map_err(std::io::Error::other)?;
 
-            match storage.reconcile_sessions(&session_controller, false) {
-                Ok(report) => {
-                    for (id, error) in report.errors {
-                        tracing::warn!(session_id = %id, %error, "Could not reconcile session at startup");
+            if reconciliation_allowed {
+                match storage.reconcile_sessions(&session_controller, false) {
+                    Ok(report) => {
+                        for (id, error) in report.errors {
+                            tracing::warn!(session_id = %id, %error, "Could not reconcile session at startup");
+                        }
                     }
+                    Err(error) => tracing::warn!(%error, "Could not scan sessions for startup reconciliation"),
                 }
-                Err(error) => tracing::warn!(%error, "Could not scan sessions for startup reconciliation"),
             }
 
             // Build the SINGLE shared AppState now that the app handle exists, and

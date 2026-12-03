@@ -8508,6 +8508,23 @@ async fn test_reconcile_sessions_respects_an_existing_api_listener() {
 }
 
 #[tokio::test]
+async fn test_reconcile_sessions_refuses_to_write_when_ownership_is_uncertain() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, controller, storage) =
+        setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    let session = make_test_session_with_agents("uncertain-owner", temp.path().to_str().unwrap(), &[]);
+    storage.save_session(&SessionController::persisted_snapshot_for_test(&session)).unwrap();
+
+    let mut unverified = SessionStorage::new_with_base(storage.base_dir().to_path_buf()).unwrap();
+    unverified.reconciliation_allowed = false;
+    assert!(matches!(
+        unverified.reconcile_sessions(&controller, false),
+        Err(crate::storage::StorageError::SessionReconciliationUnavailable)
+    ));
+    assert_eq!(storage.load_session(&session.id).unwrap().state, "Running");
+}
+
+#[tokio::test]
 async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     use crate::operator_auth::{install, HEADER, TEST_TOKEN};
     use serde_json::{json, Value};

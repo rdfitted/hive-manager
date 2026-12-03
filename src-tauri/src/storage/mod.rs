@@ -163,6 +163,8 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("Session not found: {0}")]
     SessionNotFound(String),
+    #[error("Session reconciliation is unavailable because exclusive ownership could not be verified")]
+    SessionReconciliationUnavailable,
     #[error("Invalid path: {0}")]
     InvalidPath(String),
     #[error("Invalid learning: {0}")]
@@ -369,6 +371,7 @@ pub struct SessionRefreshCandidate {
 /// Manages session storage in %APPDATA%/hive-manager
 pub struct SessionStorage {
     base_dir: PathBuf,
+    pub(crate) reconciliation_allowed: bool,
     artifact_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     session_sync: Mutex<HashMap<String, SessionSyncState>>,
 }
@@ -457,6 +460,7 @@ impl SessionStorage {
 
         Ok(Self {
             base_dir,
+            reconciliation_allowed: true,
             artifact_locks: Mutex::new(HashMap::new()),
             session_sync: Mutex::new(HashMap::new()),
         })
@@ -691,6 +695,9 @@ impl SessionStorage {
         controller: &parking_lot::RwLock<crate::session::SessionController>,
         dry_run: bool,
     ) -> Result<SessionReconciliation, StorageError> {
+        if !self.reconciliation_allowed {
+            return Err(StorageError::SessionReconciliationUnavailable);
+        }
         let mut report = SessionReconciliation {
             dry_run,
             changes: Vec::new(),

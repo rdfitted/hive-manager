@@ -889,7 +889,12 @@ pub(crate) async fn reconcile_sessions(
     })
     .await
     .map_err(|error| ApiError::internal(format!("Session reconciliation task failed: {error}")))?
-    .map_err(|error| ApiError::internal(error.to_string()))?;
+    .map_err(|error| match error {
+        crate::storage::StorageError::SessionReconciliationUnavailable => {
+            ApiError::new(StatusCode::CONFLICT, error.to_string())
+        }
+        _ => ApiError::internal(error.to_string()),
+    })?;
     Ok(Json(report))
 }
 

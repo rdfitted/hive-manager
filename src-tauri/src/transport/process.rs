@@ -4,9 +4,15 @@ use std::time::{Duration, Instant};
 pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(30);
 
 #[cfg(any(unix, test))]
-fn other_hive_manager_in_process_list(list: &str, own_pid: u32) -> bool {
+fn other_hive_manager_in_process_list(list: &str, own_uid: u32, own_pid: u32) -> bool {
     list.lines().any(|line| {
-        let Some((pid, command)) = line.trim_start().split_once(char::is_whitespace) else {
+        let Some((uid, rest)) = line.trim_start().split_once(char::is_whitespace) else {
+            return false;
+        };
+        if uid.parse::<u32>() != Ok(own_uid) {
+            return false;
+        }
+        let Some((pid, command)) = rest.trim_start().split_once(char::is_whitespace) else {
             return false;
         };
         pid.parse::<u32>()
@@ -23,7 +29,7 @@ fn is_hive_manager_executable(command: &str) -> bool {
         .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
-/// Check for a desktop peer regardless of the API address it used at launch.
+/// Check for a desktop peer of this user regardless of the API address it used.
 /// Older releases do not take the session-store lock.
 pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
     let own_pid = std::process::id();
@@ -35,7 +41,7 @@ pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
         let mut command = std::process::Command::new("/bin/ps");
         crate::process::hide_std_console_window(&mut command);
         let output = command
-            .args(["-A", "-o", "pid=", "-o", "comm="])
+            .args(["-A", "-ww", "-o", "uid=", "-o", "pid=", "-o", "comm="])
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
             .output()
@@ -45,6 +51,7 @@ pub(crate) fn other_hive_manager_running() -> Result<bool, String> {
         }
         Ok(other_hive_manager_in_process_list(
             &String::from_utf8_lossy(&output.stdout),
+            unsafe { libc::geteuid() },
             own_pid,
         ))
     }
@@ -179,6 +186,11 @@ pub(crate) fn wait_for_child_exit(
 mod windows {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::ERROR_INVALID_PARAMETER,
+        Security::{EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
+        System::Threading::{OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
     #[repr(C)]
     #[derive(Default)]
     struct BasicLimits {
@@ -376,15 +388,76 @@ mod windows {
     }
 
     pub(super) fn other_hive_manager_running(own_pid: u32) -> Result<bool, String> {
-        let mut peer = false;
+        let current_user = process_token_user(unsafe { GetCurrentProcess() })
+            .map_err(|error| error.to_string())?;
+        let mut peer = Ok(false);
         visit_processes(|entry| {
             if entry.pid != own_pid {
                 let len = entry.exe.iter().position(|&unit| unit == 0).unwrap_or(entry.exe.len());
-                peer = super::is_hive_manager_executable(&String::from_utf16_lossy(&entry.exe[..len]));
+                if super::is_hive_manager_executable(&String::from_utf16_lossy(&entry.exe[..len])) {
+                    match process_belongs_to_user(entry.pid, &current_user) {
+                        Ok(true) => {
+                            peer = Ok(true);
+                            return false;
+                        }
+                        Ok(false) => {}
+                        Err(error) => peer = Err(error.to_string()),
+                    }
+                }
             }
-            !peer
+            true
         })?;
-        Ok(peer)
+        peer
+    }
+
+    struct ProcessTokenUser(Vec<usize>);
+
+    impl ProcessTokenUser {
+        fn sid(&self) -> windows_sys::Win32::Security::PSID {
+            // TOKEN_USER and its SID are both in the aligned, live token buffer.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn process_token_user(process: *mut c_void) -> std::io::Result<ProcessTokenUser> {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token = Handle(token as isize);
+        let mut bytes = 0;
+        unsafe { GetTokenInformation(token.raw(), TokenUser, std::ptr::null_mut(), 0, &mut bytes) };
+        if bytes < std::mem::size_of::<TOKEN_USER>() as u32 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe { GetTokenInformation(token.raw(), TokenUser, buffer.as_mut_ptr().cast(), bytes, &mut bytes) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(ProcessTokenUser(buffer))
+    }
+
+    fn process_belongs_to_user(pid: u32, current_user: &ProcessTokenUser) -> std::io::Result<bool> {
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let error = std::io::Error::last_os_error();
+            // A process can exit after the snapshot enumerates its PID.
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        let process = Handle(raw as isize);
+        let candidate = process_token_user(process.raw())?;
+        Ok(unsafe { EqualSid(current_user.sid(), candidate.sid()) } != 0)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn legacy_desktop_peer_detection_reads_windows_account_identity() {
+        let current_user = process_token_user(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(process_belongs_to_user(std::process::id(), &current_user).unwrap());
     }
 
     fn open_process(pid: u32) -> Result<Handle, std::io::Error> {
@@ -1494,17 +1567,15 @@ mod tests {
     #[test]
     fn legacy_desktop_peer_detection_excludes_self_and_helper_processes() {
         assert!(!super::other_hive_manager_in_process_list(
-            "  42 /Applications/Hive Manager.app/Contents/MacOS/hive-manager\n  43 hive-guard\n",
-            42,
+            "  501 42 /Applications/Hive Manager.app/Contents/MacOS/hive-manager\n  501 43 hive-guard\n  502 44 hive-manager\n",
+            501, 42,
         ));
         assert!(super::other_hive_manager_in_process_list(
-            "  42 hive-manager\n  43 /Applications/Hive Manager.app/Contents/MacOS/Hive Manager\n",
-            42,
+            "  501 42 hive-manager\n  501 43 /Applications/Hive Manager.app/Contents/MacOS/Hive Manager\n",
+            501, 42,
         ));
         assert!(super::is_hive_manager_executable("Hive Manager.exe"));
         assert!(!super::is_hive_manager_executable("hive-guard.exe"));
-        #[cfg(windows)]
-        super::other_hive_manager_running().expect("native process inventory is readable");
     }
 
     use super::*;
