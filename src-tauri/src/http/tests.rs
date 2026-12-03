@@ -8499,6 +8499,15 @@ async fn test_completed_heartbeat_is_excluded_from_stall_sweep() {
 }
 
 #[tokio::test]
+async fn test_reconcile_sessions_respects_an_existing_api_listener() {
+    let legacy_listener = super::reserve_api_listener(0).await.unwrap();
+    let port = legacy_listener.local_addr().unwrap().port();
+    assert!(super::reserve_api_listener(port).await.is_err());
+    drop(legacy_listener);
+    assert!(super::reserve_api_listener(port).await.is_ok());
+}
+
+#[tokio::test]
 async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     use crate::operator_auth::{install, HEADER, TEST_TOKEN};
     use serde_json::{json, Value};
@@ -9291,6 +9300,41 @@ async fn test_complete_session_allows_quiet_evaluator_backed_session() {
     assert_hive_completion_accepted(response, &controller, "session-complete-ok").await;
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_complete_reconciled_session_from_disk_without_resuming() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, controller, storage) =
+        setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    for (id, previous_state, idle_minutes, expected_status) in [
+        ("quiet-qa-passed", SessionState::QaPassed, 11, StatusCode::OK),
+        ("quiet-needs-qa", SessionState::Running, 11, StatusCode::CONFLICT),
+        ("recent-qa-passed", SessionState::QaPassed, 2, StatusCode::CONFLICT),
+    ] {
+        let session = make_test_session_for_completion(
+            id,
+            temp.path().to_str().unwrap(),
+            previous_state,
+            chrono::Utc::now() - chrono::Duration::minutes(idle_minutes),
+            true,
+        );
+        storage
+            .save_session(&SessionController::persisted_snapshot_for_test(&session))
+            .unwrap();
+        storage.reconcile_sessions(&controller, false).unwrap();
+        assert_eq!(storage.load_session(id).unwrap().state, "Interrupted");
+        let response = app.clone()
+            .oneshot(Request::post(format!("/api/sessions/{id}/complete"))
+                .body(Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(
+            storage.load_session(id).unwrap().state,
+            if expected_status == StatusCode::OK { "Completed" } else { "Interrupted" }
+        );
+        assert!(!controller.read().has_loaded_session(id));
+    }
 }
 
 #[tokio::test]

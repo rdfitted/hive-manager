@@ -2367,19 +2367,29 @@ impl SessionController {
     }
 
     pub fn can_complete_session(&self, session_id: &str) -> Result<(), CompletionError> {
-        let session = if let Some(session) = self.get_session(session_id) {
-            session
-        } else {
-            let storage = self
-                .storage
-                .as_ref()
-                .ok_or_else(|| CompletionError::not_found(session_id))?;
-            let persisted = storage.load_session(session_id).map_err(|err| match err {
-                StorageError::SessionNotFound(_) => CompletionError::not_found(session_id),
-                _ => CompletionError::storage(format!("Storage error: {}", err)),
-            })?;
-            self.session_from_persisted(&persisted)
-                .map_err(CompletionError::storage)?
+        let session = match self.get_session(session_id) {
+            Some(session) if session.state != SessionState::Interrupted => session,
+            loaded => {
+                let storage = self
+                    .storage
+                    .as_ref()
+                    .ok_or_else(|| CompletionError::not_found(session_id))?;
+                let (persisted, previous_state) = storage.load_session_for_resume(session_id)
+                    .map_err(|err| match err {
+                        StorageError::SessionNotFound(_) => CompletionError::not_found(session_id),
+                        _ => CompletionError::storage(format!("Storage error: {}", err)),
+                    })?;
+                let mut session = match loaded {
+                    Some(session) => session,
+                    None => self.session_from_persisted(&persisted).map_err(CompletionError::storage)?,
+                };
+                // Explicit completion keeps its original phase and quiescence
+                // gates even when the coordinator cannot be restarted.
+                if let Some(previous) = interrupted_resume_state(&persisted, previous_state.as_deref()) {
+                    session.state = previous;
+                }
+                session
+            }
         };
 
         if !Self::state_allows_completion(&session) {

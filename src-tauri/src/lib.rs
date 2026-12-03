@@ -124,18 +124,34 @@ pub fn run() {
         }
     };
 
+    let mut config = storage.load_config().expect("Failed to load config");
+    if let Some(settings) = instance::settings() {
+        config.api.enabled = true;
+        config.api.port = settings.port;
+    }
+    // The previous release does not hold the session-store lock. Reserve the
+    // configured API address before touching history; a listener there may
+    // still belong to that release.
+    let api_listener = if config.api.enabled {
+        match tauri::async_runtime::block_on(http::reserve_api_listener(config.api.port)) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                tracing::error!(%error, "Could not reserve the HTTP API address. Check for another Hive Manager instance");
+                if instance::is_isolated() {
+                    std::process::exit(78);
+                }
+                return;
+            }
+        }
+    } else {
+        None
+    };
     // Initialize the SQLite application_state DB alongside file storage (runs migrations
     // idempotently). Shared via Arc onto AppState for HTTP + downstream subsystems.
     let app_state_db = Arc::new(
         ApplicationStateDb::open(storage.base_dir())
             .expect("Failed to initialize application_state db"),
     );
-
-    let mut config = storage.load_config().expect("Failed to load config");
-    if let Some(settings) = instance::settings() {
-        config.api.enabled = true;
-        config.api.port = settings.port;
-    }
     let pty_replay_buffer_bytes = config.pty_replay_buffer_bytes;
     let broker_api_port = if config.api.enabled { config.api.port } else { 0 };
     let shared_config = Arc::new(tokio::sync::RwLock::new(config));
@@ -514,22 +530,17 @@ pub fn run() {
             // (The app_state_db from #124 is already folded into this unified
             // Arc<AppState>, so the HTTP server sees the same SQLite layer.)
             let http_state = Arc::clone(&app_state);
-            tauri::async_runtime::spawn(async move {
-                let (enabled, port) = {
-                    let cfg = http_state.config.read().await;
-                    (cfg.api.enabled, cfg.api.port)
-                };
-
-                if enabled {
-                    tracing::info!("Starting HTTP API on port {}", port);
-                    if let Err(e) = http::serve(http_state, port).await {
+            if let Some(listener) = api_listener {
+                tauri::async_runtime::spawn(async move {
+                    tracing::info!(address = ?listener.local_addr(), "Starting HTTP API");
+                    if let Err(e) = http::serve(http_state, listener).await {
                         tracing::error!("HTTP server error: {}", e);
                         if instance::is_isolated() {
                             std::process::exit(78);
                         }
                     }
-                }
-            });
+                });
+            }
 
             // Isolated fixtures have no live agents; do not admit native completion events.
             if !instance::is_isolated() {
