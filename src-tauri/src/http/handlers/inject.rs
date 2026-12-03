@@ -924,6 +924,7 @@ fn validate_same_session_inject_target(
 pub(super) async fn execute_queued_injection(
     state: &Arc<AppState>,
     session_id: &str,
+    generation: u64,
     item: &crate::http::state::QueuedFrozenDelivery,
 ) -> Result<bool, String> {
     use crate::http::state::QueuedFrozenDelivery;
@@ -944,19 +945,19 @@ pub(super) async fn execute_queued_injection(
 
     let transaction_lock = injection_transaction_lock(state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
-    // #522 F4 fix-confirm: the target lock can take a while; re-check right
-    // before the write that the hive was not re-frozen, stopped or the queue
-    // discarded meanwhile. `Ok(false)` means nothing was written.
-    if !state.frozen_delivery_still_allowed(session_id, item) {
-        return Ok(false);
-    }
     let pre_write_baseline = observe_pre_write_activity(state, &target_agent_id).await;
 
     let manager = Arc::clone(&state.injection_manager);
     let observed_state = Arc::clone(state);
     let owned_session_id = session_id.to_owned();
     let owned_item = item.clone();
-    let mut receipt = tokio::task::spawn_blocking(move || match owned_item {
+    let gate_state = Arc::clone(state);
+    // #522 F4 fix-confirm: the PTY write runs under the queue lock after a final
+    // frozen/stopped/discarded check, so Abort or Clear can never be followed by
+    // this write. `Ok(false)` means nothing was written.
+    let gated = tokio::task::spawn_blocking(move || {
+        let gate_session_id = owned_session_id.clone();
+        gate_state.with_frozen_delivery_gate(&gate_session_id, generation, move || match owned_item {
         QueuedFrozenDelivery::OperatorInject {
             target_agent_id,
             message,
@@ -1021,8 +1022,13 @@ pub(super) async fn execute_queued_injection(
             Err("Unexpected conversation item in queued injection".into())
         }
     })
+    })
     .await
-    .map_err(|error| format!("Queued injection task failed: {error}"))??;
+    .map_err(|error| format!("Queued injection task failed: {error}"))?;
+    let Some(write_result) = gated else {
+        return Ok(false);
+    };
+    let mut receipt = write_result?;
 
     inherit_pending_nonce(state, session_id, &target_agent_id, &mut receipt);
     record_injection_submission(state, session_id, &target_agent_id, &receipt);

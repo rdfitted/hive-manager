@@ -80,6 +80,11 @@ pub(crate) struct FrozenQueueStore {
     queues: parking_lot::Mutex<HashMap<String, SessionFrozenQueue>>,
     session_locks: parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<()>>>>,
     drain_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Bumped on every discard (Abort, Clear, stop, close, purge). A delivery
+    /// peeked under one generation may only be written or committed under the
+    /// same one, so a stale in-flight item can never be delivered after a
+    /// discard or consume an item queued after it (#522 F4 fix-confirm).
+    generations: parking_lot::Mutex<HashMap<String, u64>>,
 }
 
 impl FrozenQueueStore {
@@ -315,45 +320,49 @@ impl AppState {
         FrozenEnqueueOutcome::Queued
     }
 
-    /// Returns a copy of the next FIFO item for draining only if the session is
-    /// still active and currently unfrozen. The item stays at the front of the
-    /// queue (and on disk, and inside the capacity accounting) until
-    /// [`commit_frozen_delivery`] removes it, so a re-freeze, Abort or Clear while
-    /// it is in flight never loses or double-counts it (#522 F4 fix-confirm).
+    /// Returns the queue generation and a copy of the next FIFO item for
+    /// draining, only if the session is still active and currently unfrozen. The
+    /// item stays at the front of the queue (and on disk, and inside the capacity
+    /// accounting) until [`commit_frozen_delivery`] removes it. Only the drainer
+    /// (serialized by the drain lock) removes items, so while the generation is
+    /// unchanged the front is still this item (#522 F4 fix-confirm).
     pub(crate) fn peek_next_frozen_delivery_if_unfrozen(
         &self,
         session_id: &str,
-    ) -> Option<QueuedFrozenDelivery> {
+    ) -> Option<(u64, QueuedFrozenDelivery)> {
         let lock = self.frozen_session_lock(session_id);
         let _guard = lock.lock();
         if !self.frozen_delivery_allowed_locked(session_id) {
             return None;
         }
+        let generation = self.frozen_queue_generation(session_id);
         let queues = self.frozen_message_queue.queues.lock();
-        queues.get(session_id)?.items.front().cloned()
+        let item = queues.get(session_id)?.items.front().cloned()?;
+        Some((generation, item))
     }
 
-    /// Re-checks, immediately before the write, that `item` may still be
-    /// delivered: the session is not stopped, not frozen, and `item` is still the
-    /// front of its queue (Abort/Clear discard it). Callers run this after taking
-    /// every other lock the write needs, so the only remaining window is the
-    /// out-of-process guard hook writing the freeze marker, which no in-process
-    /// lock can cover.
-    pub(crate) fn frozen_delivery_still_allowed(
+    /// Runs `write` while holding the per-session queue lock, only if the item
+    /// peeked under `generation` may still be delivered: the session is not
+    /// stopped, not frozen, and the queue was not discarded since. Abort, Clear
+    /// and stop take the same lock, so they wait for an in-progress write and a
+    /// write never starts after them. Returns `None` when nothing was written.
+    /// The only window left is the out-of-process guard hook writing the freeze
+    /// marker during the write, which no in-process lock can cover. `write` must
+    /// not take the queue lock itself.
+    pub(crate) fn with_frozen_delivery_gate<R>(
         &self,
         session_id: &str,
-        item: &QueuedFrozenDelivery,
-    ) -> bool {
+        generation: u64,
+        write: impl FnOnce() -> R,
+    ) -> Option<R> {
         let lock = self.frozen_session_lock(session_id);
         let _guard = lock.lock();
-        if !self.frozen_delivery_allowed_locked(session_id) {
-            return false;
+        if !self.frozen_delivery_allowed_locked(session_id)
+            || self.frozen_queue_generation(session_id) != generation
+        {
+            return None;
         }
-        let queues = self.frozen_message_queue.queues.lock();
-        queues
-            .get(session_id)
-            .and_then(|entry| entry.items.front())
-            .is_some_and(|front| same_frozen_delivery(front, item))
+        Some(write())
     }
 
     /// Caller must hold `self.frozen_session_lock(session_id)`.
@@ -367,25 +376,32 @@ impl AppState {
         !crate::guard::frozen::is_frozen(&state_dir).unwrap_or(true)
     }
 
-    /// Commits a successfully delivered item: removes it from the front of the
-    /// queue (only if it is still the front) and rewrites (or removes) the
-    /// persisted `guard-frozen-queue.jsonl` under the per-session lock.
-    pub(crate) fn commit_frozen_delivery(&self, session_id: &str, delivered: &QueuedFrozenDelivery) {
+    fn frozen_queue_generation(&self, session_id: &str) -> u64 {
+        self.frozen_message_queue
+            .generations
+            .lock()
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Commits a successfully delivered item: removes the front of the queue only
+    /// if the queue was not discarded since it was peeked under `generation`, and
+    /// rewrites (or removes) the persisted `guard-frozen-queue.jsonl` under the
+    /// per-session lock.
+    pub(crate) fn commit_frozen_delivery(&self, session_id: &str, generation: u64) {
         let lock = self.frozen_session_lock(session_id);
         let _guard = lock.lock();
+        if self.frozen_queue_generation(session_id) != generation {
+            return;
+        }
         let Some(state_dir) = self.session_state_dir(session_id) else {
             return;
         };
         let mut queues = self.frozen_message_queue.queues.lock();
         if let Some(entry) = queues.get_mut(session_id) {
-            if entry
-                .items
-                .front()
-                .is_some_and(|front| same_frozen_delivery(front, delivered))
-            {
-                entry.items.pop_front();
-                entry.total_bytes = compute_queue_bytes(&entry.items);
-            }
+            entry.items.pop_front();
+            entry.total_bytes = compute_queue_bytes(&entry.items);
             if entry.items.is_empty() {
                 queues.remove(session_id);
             }
@@ -447,6 +463,11 @@ impl AppState {
         state_dir_override: Option<&Path>,
         reason: &str,
     ) -> usize {
+        {
+            let mut generations = self.frozen_message_queue.generations.lock();
+            let generation = generations.entry(session_id.to_owned()).or_insert(0);
+            *generation = generation.wrapping_add(1);
+        }
         let state_dir = state_dir_override
             .map(Path::to_path_buf)
             .or_else(|| self.session_state_dir(session_id));
@@ -609,15 +630,6 @@ impl AppState {
                 "Failed to publish frozen delivery failed event"
             );
         }
-    }
-}
-
-/// Two queue items are the same delivery when they serialize identically
-/// (`QueuedFrozenDelivery` holds only plain data and has no `PartialEq`).
-fn same_frozen_delivery(a: &QueuedFrozenDelivery, b: &QueuedFrozenDelivery) -> bool {
-    match (serde_json::to_string(a), serde_json::to_string(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
     }
 }
 

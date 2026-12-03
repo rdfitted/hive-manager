@@ -400,7 +400,7 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
     use crate::http::state::QueuedFrozenDelivery;
     let drain_lock = state.frozen_drain_lock(session_id);
     let _drain_guard = drain_lock.lock().await;
-    while let Some(item) = state.peek_next_frozen_delivery_if_unfrozen(session_id) {
+    while let Some((generation, item)) = state.peek_next_frozen_delivery_if_unfrozen(session_id) {
         match &item {
             QueuedFrozenDelivery::Conversation {
                 agent_id,
@@ -408,22 +408,33 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
                 content,
                 authenticated_actor,
             } => {
-                if !state.frozen_delivery_still_allowed(session_id, &item) {
-                    break;
-                }
+                // The transcript write runs under the queue lock after a final
+                // frozen/stopped/discarded check, so Abort or Clear can never be
+                // followed by this write (#522 F4 fix-confirm).
+                let gate_state = Arc::clone(state);
+                let gate_session = session_id.to_owned();
+                let gate: crate::storage::ConversationWriteGate =
+                    Box::new(move |write| {
+                        gate_state
+                            .with_frozen_delivery_gate(&gate_session, generation, write)
+                            .map_or(Ok(false), |result| result.map(|()| true))
+                    });
                 match state
                     .storage
-                    .append_conversation_message_from(
+                    .append_conversation_message_from_gated(
                         session_id,
                         agent_id,
                         from,
                         content,
                         authenticated_actor.clone(),
+                        gate,
                     )
                     .await
                 {
-                    Ok(message) => {
-                        state.commit_frozen_delivery(session_id, &item);
+                    // Re-frozen, stopped or discarded: nothing was written.
+                    Ok(None) => break,
+                    Ok(Some(message)) => {
+                        state.commit_frozen_delivery(session_id, generation);
                         if let Err(error) = state
                             .emit_conversation_message(session_id, agent_id, &message)
                             .await
@@ -452,12 +463,14 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
             QueuedFrozenDelivery::OperatorInject { .. }
             | QueuedFrozenDelivery::QueenInject { .. }
             | QueuedFrozenDelivery::EvaluatorInject { .. } => {
-                match super::inject::execute_queued_injection(state, session_id, &item).await {
+                match super::inject::execute_queued_injection(state, session_id, generation, &item)
+                    .await
+                {
                     Ok(true) => {
-                        state.commit_frozen_delivery(session_id, &item);
+                        state.commit_frozen_delivery(session_id, generation);
                     }
-                    // Re-frozen, stopped or discarded while waiting for the
-                    // target lock: nothing was written; stop draining.
+                    // Re-frozen, stopped or discarded before the write: nothing
+                    // was written; stop draining.
                     Ok(false) => break,
                     Err(error) => {
                         tracing::warn!(

@@ -866,11 +866,11 @@ async fn review_r1_f4_abort_and_stop_discard_queue_and_emit_event_and_refuse_pos
     assert!(!dir2.join(crate::http::state::FROZEN_QUEUE_FILE).exists());
 }
 
-
-/// #522 F4 fix-confirm: the drain peeks rather than pops, so an item stays
-/// queued (and counted) while in flight; a re-freeze or a discard between the
-/// peek and the write stops delivery, and a commit never removes a different
-/// item than the one delivered.
+/// #522 F4 fix-confirm: the drain peeks rather than pops, and every write runs
+/// under the queue lock after a final check, tied to the queue generation. A
+/// re-freeze or a discard before the write stops delivery; Abort/Clear cannot
+/// run during a write; a stale commit never consumes an item queued after a
+/// discard, even one with identical content.
 #[tokio::test(flavor = "multi_thread")]
 async fn review_fc_f4_refreeze_or_discard_mid_delivery_blocks_the_write() {
     let (temp, _app, state) = setup_test_app();
@@ -897,19 +897,14 @@ async fn review_fc_f4_refreeze_or_discard_mid_delivery_blocks_the_write() {
         input_summary: "shell command".into(),
     };
     crate::guard::frozen::freeze(&dir, &record).unwrap();
-    let first = crate::http::state::QueuedFrozenDelivery::OperatorInject {
+    let inject = crate::http::state::QueuedFrozenDelivery::OperatorInject {
         target_agent_id: worker.clone(),
-        message: "first".into(),
+        message: "same".into(),
         submit: true,
     };
-    let second = crate::http::state::QueuedFrozenDelivery::OperatorInject {
-        target_agent_id: worker.clone(),
-        message: "second".into(),
-        submit: true,
-    };
-    for item in [first.clone(), second.clone()] {
+    for _ in 0..2 {
         assert!(matches!(
-            state.try_enqueue_if_frozen(SESSION, item),
+            state.try_enqueue_if_frozen(SESSION, inject.clone()),
             crate::http::state::FrozenEnqueueOutcome::Queued
         ));
     }
@@ -917,37 +912,55 @@ async fn review_fc_f4_refreeze_or_discard_mid_delivery_blocks_the_write() {
     // Frozen: nothing to drain.
     assert!(state.peek_next_frozen_delivery_if_unfrozen(SESSION).is_none());
 
-    // Resume: peek returns the front but leaves it queued.
+    // Resume: peek returns the front but leaves it queued and counted.
     crate::guard::frozen::clear(&dir).unwrap();
-    let peeked = state.peek_next_frozen_delivery_if_unfrozen(SESSION).unwrap();
-    assert!(matches!(&peeked, crate::http::state::QueuedFrozenDelivery::OperatorInject { message, .. } if message == "first"));
-    assert_eq!(state.frozen_queue_len(SESSION), 2);
-    assert!(state.frozen_delivery_still_allowed(SESSION, &peeked));
-
-    // Re-freeze while the item is in flight: the pre-write check refuses and
-    // the item is still queued and counted.
-    crate::guard::frozen::freeze(&dir, &record).unwrap();
-    assert!(!state.frozen_delivery_still_allowed(SESSION, &peeked));
+    let (generation, peeked) = state.peek_next_frozen_delivery_if_unfrozen(SESSION).unwrap();
     assert_eq!(state.frozen_queue_len(SESSION), 2);
 
-    // A queued injection that reaches the target lock after the re-freeze
-    // writes nothing and reports Ok(false).
+    // The write runs while the queue lock is held, so Abort/Clear/stop (which
+    // take the same lock) cannot run during it.
+    let lock = state.frozen_session_lock(SESSION);
     assert_eq!(
-        crate::http::handlers::inject::execute_queued_injection(&state, SESSION, &peeked).await,
+        state.with_frozen_delivery_gate(SESSION, generation, || lock.try_lock().is_none()),
+        Some(true)
+    );
+
+    // Re-freeze before the write: the gate refuses and nothing is consumed.
+    crate::guard::frozen::freeze(&dir, &record).unwrap();
+    assert!(state.with_frozen_delivery_gate(SESSION, generation, || ()).is_none());
+    assert_eq!(
+        crate::http::handlers::inject::execute_queued_injection(&state, SESSION, generation, &peeked)
+            .await,
         Ok(false)
     );
     assert_eq!(state.frozen_queue_len(SESSION), 2);
 
-    // Discard (Abort/Clear) while in flight: the check refuses, and a late
-    // commit of the old item does not remove an item queued afterwards.
+    // A gated conversation write that the gate declines writes nothing.
+    let declined: crate::storage::ConversationWriteGate = Box::new(|_write| Ok(false));
+    assert!(state
+        .storage
+        .append_conversation_message_from_gated(SESSION, &queen, &worker, "never", None, declined)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Discard (Abort/Clear) while in flight, then an identical item is queued.
+    // The old generation can neither write nor consume the new item.
     state.discard_frozen_deliveries(SESSION, None, "test_abort");
     assert_eq!(state.frozen_queue_len(SESSION), 0);
     assert!(matches!(
-        state.try_enqueue_if_frozen(SESSION, second.clone()),
+        state.try_enqueue_if_frozen(SESSION, inject.clone()),
         crate::http::state::FrozenEnqueueOutcome::Queued
     ));
     crate::guard::frozen::clear(&dir).unwrap();
-    assert!(!state.frozen_delivery_still_allowed(SESSION, &first));
-    state.commit_frozen_delivery(SESSION, &first);
+    assert!(state.with_frozen_delivery_gate(SESSION, generation, || ()).is_none());
+    state.commit_frozen_delivery(SESSION, generation);
     assert_eq!(state.frozen_queue_len(SESSION), 1);
+
+    // The new generation can.
+    let (fresh, _) = state.peek_next_frozen_delivery_if_unfrozen(SESSION).unwrap();
+    assert_ne!(fresh, generation);
+    assert_eq!(state.with_frozen_delivery_gate(SESSION, fresh, || 7), Some(7));
+    state.commit_frozen_delivery(SESSION, fresh);
+    assert_eq!(state.frozen_queue_len(SESSION), 0);
 }

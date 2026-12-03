@@ -142,7 +142,7 @@ pub fn validate_learning_submission(submission: &LearningSubmission) -> Result<(
 }
 
 mod conversation_proof;
-pub(crate) use conversation_proof::{ConversationAuthor, StoredConversationEntry};
+pub(crate) use conversation_proof::{ConversationAuthor, ConversationWriteGate, StoredConversationEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationMessage {
