@@ -1,9 +1,16 @@
 //! Exceptions tied to the application's verified session and launch seat.
 
-use super::paths::{components, Target};
+use super::paths::{components, long_spelling, reserved_component, within_protected, Target};
 use std::path::Path;
 
 pub(super) const DEFAULT_HIVE_API_PORT: u16 = 18800;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorktreeSessionWrite {
+    NotOwnWorktreeSession,
+    Allowed,
+    RoutineDeny,
+}
 
 pub(super) struct SeatContext<'a> {
     pub session: &'a str,
@@ -24,18 +31,66 @@ impl SeatContext<'_> {
             && std::fs::canonicalize(self.state_dir).is_ok_and(|root| permit(resolved, &root))
     }
 
-    pub fn can_write_worktree_learning(&self, target: &Target, worktree: &Path) -> bool {
-        if !self.role().is_some_and(learning_role) {
-            return false;
+    /// Classifies a write against `<own worktree>/.hive-manager/<own session id>/...`.
+    /// Requires both requested and resolved paths inside the seat's own worktree session
+    /// folder, disjoint from `state_dir`, and never downgrades reserved guard/verdict names.
+    pub fn classify_worktree_session_write(
+        &self,
+        target: &Target,
+        worktree: &Path,
+        folder_delete: bool,
+    ) -> WorktreeSessionWrite {
+        let Some(role) = self.role() else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        if self.session.is_empty() || super::validate_id(self.session).is_err() {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
         }
-        let relative = Path::new(".hive-manager")
-            .join(self.session)
-            .join("learnings.pending.jsonl");
-        components(target.requested()) == components(&worktree.join(&relative))
-            && target.resolved().is_some_and(|resolved| {
-                std::fs::canonicalize(worktree)
-                    .is_ok_and(|root| components(resolved) == components(&root.join(relative)))
-            })
+        let req_path = components(target.requested());
+        if !req_path.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case(".hive-manager")
+                && pair[1].eq_ignore_ascii_case(self.session)
+        }) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        let Some(resolved) = target.resolved() else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        let Ok(canonical_worktree) = std::fs::canonicalize(worktree) else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        let requested_worktree =
+            long_spelling(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let session_suffix = Path::new(".hive-manager").join(self.session);
+        let req_root = components(&requested_worktree.join(&session_suffix));
+        let res_root = components(&canonical_worktree.join(&session_suffix));
+        let res_path = components(resolved);
+        let (Some(req_rel), Some(res_rel)) = (
+            req_path.strip_prefix(req_root.as_slice()),
+            res_path.strip_prefix(res_root.as_slice()),
+        ) else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        if target.either(|path| within_protected(path, self.state_dir)) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        if is_reserved_guard_or_verdict_relative(req_rel)
+            || is_reserved_guard_or_verdict_relative(res_rel)
+        {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        if !folder_delete && !is_directory_target(target, resolved) {
+            if learning_role(role)
+                && req_rel == ["learnings.pending.jsonl"]
+                && res_rel == ["learnings.pending.jsonl"]
+            {
+                return WorktreeSessionWrite::Allowed;
+            }
+            if permits_worktree_session_file(req_rel) && permits_worktree_session_file(res_rel) {
+                return WorktreeSessionWrite::Allowed;
+            }
+        }
+        WorktreeSessionWrite::RoutineDeny
     }
 
     pub fn role(&self) -> Option<&str> {
@@ -899,4 +954,61 @@ fn maintain_evidence_name(file: &str) -> bool {
         && !stem.starts_with('.')
         && !stem.ends_with("-app")
         && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn is_reserved_guard_or_verdict_relative(relative: &[String]) -> bool {
+    relative.iter().any(|part| {
+        let lower = part.to_ascii_lowercase();
+        lower.starts_with("guard-")
+            || matches!(
+                lower.as_str(),
+                ".hive-manager"
+                    | "judgments"
+                    | "tool-guard.jsonl"
+                    | "hooks.json"
+                    | "hooks.sha256"
+                    | "zz-guard-hooks"
+            )
+    }) || relative
+        .last()
+        .is_some_and(|leaf| leaf.to_ascii_lowercase().ends_with("-app.json"))
+}
+
+fn is_directory_target(target: &Target, resolved: &Path) -> bool {
+    target.raw().trim_end().ends_with(['/', '\\']) || resolved.is_dir()
+}
+
+fn permits_worktree_session_file(relative: &[String]) -> bool {
+    match relative {
+        [folder, rest @ ..] if folder == "evidence" && !rest.is_empty() => {
+            rest.iter().all(|part| safe_worktree_evidence_component(part))
+        }
+        [folder, file] if folder == "state" => safe_worktree_state_jsonl_name(file),
+        _ => false,
+    }
+}
+
+fn safe_worktree_evidence_component(part: &str) -> bool {
+    !part.is_empty()
+        && !matches!(part, "." | "..")
+        && !part.starts_with('.')
+        && !part.ends_with(['.', ' '])
+        && !part.contains([':', '*', '?', '/', '\\', '\0'])
+        && !part.chars().any(char::is_control)
+        && !reserved_component(part)
+}
+
+fn safe_worktree_state_jsonl_name(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".jsonl") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !lower.starts_with("guard-")
+        && lower != "tool-guard.jsonl"
+        && !reserved_component(file)
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }

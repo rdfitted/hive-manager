@@ -3,10 +3,10 @@
 use super::call::{Access, Call, Input, Vendor};
 use super::command::{Kind, PathOperand, Segment};
 use super::paths::{
-    components, requested_spelling, same_protected_path, shell_reference_only, within,
-    within_protected, Target,
+    components, long_spelling, requested_spelling, same_protected_path, shell_reference_only,
+    within, within_protected, Target,
 };
-use super::session_io::{SeatContext, DEFAULT_HIVE_API_PORT};
+use super::session_io::{SeatContext, WorktreeSessionWrite, DEFAULT_HIVE_API_PORT};
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
 use std::cell::OnceCell;
@@ -232,7 +232,14 @@ impl Policy {
                 call.tool == "PowerShell",
                 Some(identity),
                 self.hive_api_port,
-            )?,
+            )
+            .map_err(|code| {
+                if code == "command_ambiguous" {
+                    DecisionError::with_message(code, ambiguous_command_message(&[], &[]))
+                } else {
+                    DecisionError::code(code)
+                }
+            })?,
             _ => Vec::new(),
         };
         let mut observed = command_targets(&segments, call, seat, identity, self.hive_api_port);
@@ -245,10 +252,25 @@ impl Policy {
                 input.references.as_slice(),
             ),
         };
-        observed.targets.extend(paths.iter().filter_map(|raw| {
+        let structured_containment = matches!(
+            call.tool.to_ascii_lowercase().as_str(),
+            "move_file" | "delete_file"
+        );
+        for raw in paths {
             let target = evaluate_target(raw, &call.cwd, seat);
-            (!optional || target.has_resolved_target()).then_some((target, call.access))
-        }));
+            if !optional || target.has_resolved_target() {
+                if structured_containment {
+                    observed
+                        .containment_targets
+                        .push(evaluate_target(raw, &call.cwd, seat));
+                }
+                observed.targets.push(ObservedTarget {
+                    target,
+                    access: call.access,
+                    folder_delete: false,
+                });
+            }
+        }
         observed.references.extend(
             references
                 .iter()
@@ -265,6 +287,7 @@ impl Policy {
             hive_api_port: self.hive_api_port,
             agy_run_in_own_hook,
             broker_roots: OnceCell::new(),
+            protected_folder_keys: OnceCell::new(),
         };
         let mut matched_tripwire: Option<&Rule> = None;
         for rule in self
@@ -283,16 +306,7 @@ impl Policy {
             return Ok(context.evaluated(rule));
         }
         if agy_run_in_own_hook {
-            let (scope, write_scope) = context.scopes();
-            return Ok(Evaluated {
-                action: GuardDecision::Deny,
-                class: DecisionClass::Routine,
-                freeze_always: false,
-                rule_id: "agy_hook_folder_cwd".into(),
-                message: agy_hook_cwd_message(seat),
-                scope,
-                write_scope,
-            });
+            return Ok(context.routine_deny("agy_hook_folder_cwd", agy_hook_cwd_message(seat)));
         }
         for rule in self
             .rules
@@ -302,6 +316,20 @@ impl Policy {
             if rule.predicate.matches(&context) {
                 return Ok(context.evaluated(rule));
             }
+        }
+        if context.matches_worktree_session_deny() {
+            return Ok(context.routine_deny(
+                "protected_worktree_session_state",
+                "Only files under your worktree's .hive-manager/<session>/evidence/** and .hive-manager/<session>/state/*.jsonl are writable here."
+                    .into(),
+            ));
+        }
+        if context.matches_protected_folder_containment() {
+            return Ok(context.routine_deny(
+                "protected_folder_containment",
+                "Recursive remove or move would affect a protected Hive Manager folder; target only ordinary folders inside your worktree."
+                    .into(),
+            ));
         }
         if observed.opaque || segments.iter().any(Segment::ambiguous) {
             return Err(DecisionError::with_message(
@@ -313,7 +341,7 @@ impl Policy {
             || observed
                 .targets
                 .iter()
-                .any(|(target, _)| !target.is_resolved())
+                .any(|entry| !entry.target.is_resolved())
         {
             return Err(DecisionError::code("path_unresolved"));
         }
@@ -322,10 +350,17 @@ impl Policy {
     }
 }
 
+struct ObservedTarget {
+    target: Target,
+    access: Access,
+    folder_delete: bool,
+}
+
 #[derive(Default)]
 struct ObservedPaths {
-    targets: Vec<(Target, Access)>,
+    targets: Vec<ObservedTarget>,
     references: Vec<(Target, Access)>,
+    containment_targets: Vec<Target>,
     unresolved: bool,
     opaque: bool,
     rejected_segments: Vec<usize>,
@@ -374,6 +409,8 @@ fn observe_segment(
 ) {
     let git = segment.git_command();
     let search = segment.search_sources();
+    let folder_delete = is_folder_delete_segment(segment);
+    let checks_containment = is_containment_segment(segment);
     if matches!(search, Some(Err(()))) {
         observed.mark_opaque(segment_index);
     }
@@ -385,7 +422,18 @@ fn observe_segment(
                 if !target.resolved().is_some_and(Path::is_file) {
                     observed.mark_opaque(segment_index);
                 }
-                observed.targets.push((target, Access::Read));
+                observed.targets.push(ObservedTarget {
+                    target,
+                    access: Access::Read,
+                    folder_delete: false,
+                });
+            }
+        }
+        if checks_containment {
+            for raw in subtree_operands(segment) {
+                observed
+                    .containment_targets
+                    .push(evaluate_target(raw, directory, seat));
             }
         }
 
@@ -446,7 +494,7 @@ fn observe_segment(
             if operand.top_pathspec {
                 if let Some(worktree) = top_pathspec_root.filter(|_| operand.spelling.len() > 2) {
                     operand.spelling = &operand.spelling[2..];
-                    observed.push_operand(&operand, worktree, seat);
+                    observed.push_operand(&operand, worktree, seat, false);
                 } else {
                     observed.mark_opaque(segment_index);
                 }
@@ -457,12 +505,13 @@ fn observe_segment(
             } else {
                 effective
             };
-            observed.push_operand(&operand, cwd, seat);
+            let target_folder_delete = folder_delete && !operand.redirected;
+            observed.push_operand(&operand, cwd, seat, target_folder_delete);
             if !operand.redirected {
                 if let Some(worktree) = explicit_worktree
                     .filter(|_| !prefixed_paths || worktree_root_operand(&operand, kind))
                 {
-                    observed.push_operand(&operand, worktree, seat);
+                    observed.push_operand(&operand, worktree, seat, target_folder_delete);
                 }
             }
         }
@@ -503,14 +552,23 @@ impl ObservedPaths {
         }
     }
 
-    fn push_operand(&mut self, operand: &PathOperand<'_>, cwd: &Path, seat: &SeatState) {
+    fn push_operand(
+        &mut self,
+        operand: &PathOperand<'_>,
+        cwd: &Path,
+        seat: &SeatState,
+        folder_delete: bool,
+    ) {
         let raw = operand.spelling;
         if !operand.required && shell_reference_only(raw) {
             self.references
                 .push((Target::rejected(raw, cwd, seat), operand.access));
         } else {
-            self.targets
-                .push((evaluate_target(raw, cwd, seat), operand.access));
+            self.targets.push(ObservedTarget {
+                target: evaluate_target(raw, cwd, seat),
+                access: operand.access,
+                folder_delete,
+            });
         }
     }
 
@@ -595,6 +653,7 @@ struct EvalContext<'a> {
     hive_api_port: u16,
     agy_run_in_own_hook: bool,
     broker_roots: OnceCell<Vec<PathBuf>>,
+    protected_folder_keys: OnceCell<Vec<Vec<String>>>,
 }
 
 impl EvalContext<'_> {
@@ -623,25 +682,66 @@ impl EvalContext<'_> {
         }
     }
 
+    fn routine_deny(&self, rule_id: &str, message: String) -> Evaluated {
+        let (scope, write_scope) = self.scopes();
+        Evaluated {
+            action: GuardDecision::Deny,
+            class: DecisionClass::Routine,
+            freeze_always: false,
+            rule_id: rule_id.to_owned(),
+            message,
+            scope,
+            write_scope,
+        }
+    }
+
     fn authorized_state_writes(&self) -> bool {
         let mut writes = self
             .observed
             .targets
             .iter()
-            .filter(|(_, access)| *access == Access::Write);
+            .filter(|entry| entry.access == Access::Write);
         writes
             .next()
-            .is_some_and(|(target, _)| self.can_write_state(target))
-            && writes.all(|(target, _)| self.can_write_state(target))
+            .is_some_and(|entry| self.can_write_state(&entry.target))
+            && writes.all(|entry| self.can_write_state(&entry.target))
     }
 
     fn can_write_state(&self, target: &Target) -> bool {
         self.identity.can_write_state(target)
-            || self
-                .seat
-                .worktree
-                .as_deref()
-                .is_some_and(|root| self.identity.can_write_worktree_learning(target, root))
+    }
+
+    fn worktree_session_write(&self, target: &Target, folder_delete: bool) -> WorktreeSessionWrite {
+        self.seat.worktree.as_deref().map_or(
+            WorktreeSessionWrite::NotOwnWorktreeSession,
+            |root| {
+                self.identity
+                    .classify_worktree_session_write(target, root, folder_delete)
+            },
+        )
+    }
+
+    fn matches_worktree_session_deny(&self) -> bool {
+        self.observed.targets.iter().any(|entry| {
+            entry.access == Access::Write
+                && self.worktree_session_write(&entry.target, entry.folder_delete)
+                    == WorktreeSessionWrite::RoutineDeny
+        })
+    }
+
+    fn matches_protected_folder_containment(&self) -> bool {
+        if self.observed.containment_targets.is_empty() {
+            return false;
+        }
+        let protected_keys = self.protected_folder_keys();
+        self.observed.containment_targets.iter().any(|target| {
+            target.either(|path| path_contains_protected_folder(path, protected_keys))
+        })
+    }
+
+    fn protected_folder_keys(&self) -> &[Vec<String>] {
+        self.protected_folder_keys
+            .get_or_init(|| collect_protected_folder_keys(self))
     }
 
     fn scopes(&self) -> (Option<DecisionScope>, Option<DecisionScope>) {
@@ -662,9 +762,9 @@ impl EvalContext<'_> {
                 })
             }
         };
-        let scope = fold_scope(targets.clone().map(|(target, _)| target), classify);
+        let scope = fold_scope(targets.clone().map(|entry| &entry.target), classify);
         let mut writes = targets
-            .filter_map(|(target, access)| (*access == Access::Write).then_some(target))
+            .filter_map(|entry| (entry.access == Access::Write).then_some(&entry.target))
             .peekable();
         let write_scope = if writes.peek().is_none() {
             Some(DecisionScope::NoWriteTargets)
@@ -678,11 +778,16 @@ impl EvalContext<'_> {
         self.observed
             .targets
             .iter()
-            .map(|path| (path, false))
-            .chain(self.observed.references.iter().map(|path| (path, true)))
-            .any(|((target, observed), reference)| {
-                access.is_none_or(|access| access == *observed)
-                    && pattern.matches(target, *observed, self, reference)
+            .map(|entry| (&entry.target, entry.access, entry.folder_delete, false))
+            .chain(
+                self.observed
+                    .references
+                    .iter()
+                    .map(|(target, access)| (target, *access, false, true)),
+            )
+            .any(|(target, observed, folder_delete, reference)| {
+                access.is_none_or(|access| access == observed)
+                    && pattern.matches(target, observed, folder_delete, self, reference)
             })
     }
 
@@ -764,6 +869,7 @@ impl PathPattern {
         &self,
         target: &Target,
         observed_access: Access,
+        folder_delete: bool,
         context: &EvalContext<'_>,
         reference: bool,
     ) -> bool {
@@ -775,16 +881,24 @@ impl PathPattern {
                 {
                     return false;
                 }
+                let worktree_session = OnceCell::new();
                 target.either(|path| context.app_path(path))
                     || !context.can_write_state(target)
                         && target.either(|path| {
                             let parts = lower_components(path);
                             within_protected(path, context.identity.state_dir)
                                 || contains(&parts, &[".hive-manager", "sessions"])
-                                || parts.windows(2).any(|pair| {
+                                || (parts.windows(2).any(|pair| {
                                     pair[0] == ".hive-manager"
                                         && uuid::Uuid::parse_str(&pair[1]).is_ok()
-                                })
+                                }) && (reference
+                                    || !matches!(
+                                        *worktree_session.get_or_init(|| {
+                                            context.worktree_session_write(target, folder_delete)
+                                        }),
+                                        WorktreeSessionWrite::Allowed
+                                            | WorktreeSessionWrite::RoutineDeny
+                                    )))
                                 || parts.iter().any(|part| part == POLICY_FILE)
                                 || contains(&parts, &["guard", "policy.default.toml"])
                                 || seat.app_data.as_ref().is_some_and(|root| {
@@ -1029,7 +1143,15 @@ fn agy_hook_cwd_message(seat: &SeatState) -> String {
     }
 }
 
+const AMBIGUOUS_GATE_REQUEST_GUIDANCE: &str = r#" If you need this command, do not end your turn blocked: send your coordinator "GATE REQUEST: <exact command> | why" and continue with other work; never retry it in another form."#;
+
 fn ambiguous_command_message(segments: &[Segment], rejected_indices: &[usize]) -> String {
+    let mut message = ambiguous_command_base(segments, rejected_indices);
+    message.push_str(AMBIGUOUS_GATE_REQUEST_GUIDANCE);
+    message
+}
+
+fn ambiguous_command_base(segments: &[Segment], rejected_indices: &[usize]) -> String {
     let mut rejected: Vec<&Segment> = rejected_indices
         .iter()
         .filter_map(|&index| segments.get(index))
@@ -1119,4 +1241,355 @@ fn ambiguous_command_message(segments: &[Segment], rejected_indices: &[usize]) -
     format!(
         "Hive guard could not classify the shell operation{detail}. Run a recognized command inside your worktree (e.g. `npm ci`, `npm test`, `node scripts/x.js`, `npx vitest run`, `python scripts/check.py`, `cargo test`)."
     )
+}
+
+fn is_folder_delete_segment(segment: &Segment) -> bool {
+    matches!(segment.program(), "rd" | "rmdir")
+        || is_recursive_remove(segment)
+        || is_move_or_rename(segment)
+}
+
+fn is_containment_segment(segment: &Segment) -> bool {
+    is_folder_delete_segment(segment)
+}
+
+fn is_recursive_remove(segment: &Segment) -> bool {
+    match segment.program() {
+        "rm" => segment.command_args().any(is_posix_recursive_flag),
+        "remove-item" | "ri" | "del" | "erase" => segment
+            .command_args()
+            .any(|arg| is_ps_recursive_flag(arg) || is_cmd_recursive_flag(arg)),
+        "rd" | "rmdir" => segment
+            .command_args()
+            .any(|arg| is_cmd_recursive_flag(arg) || is_posix_recursive_flag(arg)),
+        _ => false,
+    }
+}
+
+fn is_move_or_rename(segment: &Segment) -> bool {
+    matches!(
+        segment.program(),
+        "mv" | "move" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni"
+    )
+}
+
+fn is_ps_recursive_flag(arg: &str) -> bool {
+    if let Some(long) = arg.strip_prefix("--") {
+        return long.eq_ignore_ascii_case("recursive");
+    }
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let (name, value) = match rest.split_once(':') {
+        Some((name, value)) => (name, Some(value)),
+        None => (rest, None),
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() || !"recurse".starts_with(&lower) {
+        return false;
+    }
+    !value.is_some_and(|v| {
+        let v = v.trim_start_matches('$');
+        v.eq_ignore_ascii_case("false") || v == "0"
+    })
+}
+
+fn is_posix_recursive_flag(arg: &str) -> bool {
+    if is_ps_recursive_flag(arg) {
+        return true;
+    }
+    let Some(short) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !short.is_empty()
+        && !short.starts_with('-')
+        && short.bytes().all(|b| b"fFiIrRdvPW".contains(&b))
+        && short.contains(['r', 'R'])
+}
+
+fn is_cmd_switch(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .split('/')
+            .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_alphabetic())
+}
+
+fn is_cmd_recursive_flag(arg: &str) -> bool {
+    is_cmd_switch(arg)
+        && arg[1..]
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case("s"))
+}
+
+fn subtree_operands(segment: &Segment) -> Vec<&str> {
+    let mut operands = Vec::new();
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+    let program = segment.program();
+    let cmd_style = matches!(
+        program,
+        "rd" | "rmdir" | "del" | "erase" | "move" | "ren" | "rename"
+    );
+    for arg in segment.command_args() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            operands.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if cmd_style && is_cmd_switch(arg) {
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if let Some((flag, value)) = rest.split_once([':', '=']) {
+                let lower = flag.trim_start_matches('-').to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "path" | "literalpath" | "lp" | "destination" | "dest" | "target-directory"
+                ) && !value.is_empty()
+                {
+                    operands.push(value);
+                }
+                continue;
+            }
+            if program == "mv" && arg == "-S" {
+                skip_next = true;
+                continue;
+            }
+            let lower = rest.trim_start_matches('-').to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "filter"
+                    | "include"
+                    | "exclude"
+                    | "stream"
+                    | "erroraction"
+                    | "ea"
+                    | "warningaction"
+                    | "wa"
+                    | "informationaction"
+                    | "outvariable"
+                    | "errorvariable"
+                    | "suffix"
+                    | "backup"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        operands.push(arg);
+    }
+    operands
+}
+
+fn path_ends_with_ignore_ascii_case(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .and_then(|leaf| leaf.to_str())
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+}
+
+fn push_unique_key(keys: &mut Vec<Vec<String>>, path: &Path) {
+    let key = lower_components(path);
+    if key.len() > 1 && !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
+fn add_protected_variants(
+    keys: &mut Vec<Vec<String>>,
+    seen: &mut Vec<Vec<String>>,
+    path: PathBuf,
+) {
+    let raw_key = lower_components(&path);
+    if raw_key.len() <= 1 || seen.contains(&raw_key) {
+        return;
+    }
+    seen.push(raw_key.clone());
+    if !keys.contains(&raw_key) {
+        keys.push(raw_key.clone());
+    }
+    match std::fs::canonicalize(&path) {
+        Ok(canonical) => {
+            let canon_key = lower_components(&canonical);
+            if canon_key != raw_key {
+                if canon_key.len() > 1 && !keys.contains(&canon_key) {
+                    keys.push(canon_key);
+                }
+                if let Ok(long) = long_spelling(&path) {
+                    push_unique_key(keys, &long);
+                }
+            }
+        }
+        Err(_) => {
+            if let Ok(long) = long_spelling(&path) {
+                push_unique_key(keys, &long);
+            }
+        }
+    }
+}
+
+fn collect_protected_folder_keys(context: &EvalContext<'_>) -> Vec<Vec<String>> {
+    let mut keys: Vec<Vec<String>> = Vec::new();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+
+    let state_dir = context.identity.state_dir;
+    if !state_dir.as_os_str().is_empty() {
+        add_protected_variants(&mut keys, &mut seen, state_dir.to_path_buf());
+        add_protected_variants(&mut keys, &mut seen, state_dir.join(super::HOOK_DIR));
+        if let Some(hive_mgr) = state_dir
+            .parent()
+            .filter(|parent| path_ends_with_ignore_ascii_case(parent, ".hive-manager"))
+        {
+            add_protected_variants(&mut keys, &mut seen, hive_mgr.to_path_buf());
+            add_protected_variants(&mut keys, &mut seen, hive_mgr.join("worktrees"));
+            if let Some(repo_root) = hive_mgr.parent() {
+                add_protected_variants(&mut keys, &mut seen, repo_root.to_path_buf());
+            }
+        }
+        if let Some(hook_parent) = super::sorted_hook_parent(state_dir) {
+            add_protected_variants(&mut keys, &mut seen, hook_parent.clone());
+            add_protected_variants(&mut keys, &mut seen, hook_parent.join(super::AGY_HOOK_DIR));
+        }
+    }
+
+    if let Some(worktree) = context.seat.worktree.as_deref() {
+        for ancestor in worktree.ancestors() {
+            let parts = lower_components(ancestor);
+            let len = parts.len();
+            if len >= 3
+                && parts[len - 3] == ".hive-manager"
+                && parts[len - 2] == "worktrees"
+                && uuid::Uuid::parse_str(&parts[len - 1]).is_ok()
+            {
+                add_protected_variants(&mut keys, &mut seen, ancestor.to_path_buf());
+                add_protected_variants(&mut keys, &mut seen, ancestor.join(super::AGY_HOOK_DIR));
+                if let Some(worktrees) = ancestor.parent() {
+                    add_protected_variants(&mut keys, &mut seen, worktrees.to_path_buf());
+                    if let Some(hive_mgr) = worktrees.parent() {
+                        add_protected_variants(&mut keys, &mut seen, hive_mgr.to_path_buf());
+                        if let Some(repo_root) = hive_mgr.parent() {
+                            add_protected_variants(&mut keys, &mut seen, repo_root.to_path_buf());
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    for root in context.broker_roots() {
+        push_unique_key(&mut keys, root);
+    }
+    if let Some(app_data) = context.seat.app_data.as_deref() {
+        add_protected_variants(
+            &mut keys,
+            &mut seen,
+            app_data.join("hive-manager").join("sessions"),
+        );
+    }
+    if let Some(local_app_data) = context.seat.local_app_data.as_deref() {
+        add_protected_variants(&mut keys, &mut seen, local_app_data.join("Hive Manager"));
+    }
+    for root in [
+        context.seat.codex_home.as_deref(),
+        context.seat.claude_config_dir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add_protected_variants(&mut keys, &mut seen, root.to_path_buf());
+    }
+    keys
+}
+
+fn path_contains_protected_folder(path: &Path, protected_keys: &[Vec<String>]) -> bool {
+    let target_parts = lower_components(path);
+    if target_parts.len() <= 1 {
+        return protected_keys
+            .iter()
+            .any(|protected| protected.starts_with(target_parts.as_slice()));
+    }
+    if let Some(glob_index) = target_parts
+        .iter()
+        .position(|part| part.contains(['*', '?', '[', ']']))
+    {
+        let parent = &target_parts[..glob_index];
+        let glob = &target_parts[glob_index];
+        if structurally_protected_parent(parent) {
+            return true;
+        }
+        return protected_keys.iter().any(|protected| {
+            protected.as_slice() == parent
+                || (protected.len() > parent.len()
+                    && protected.starts_with(parent)
+                    && wildcard_matches(glob, &protected[glob_index]))
+        });
+    }
+    if protected_keys
+        .iter()
+        .any(|protected| protected.starts_with(target_parts.as_slice()))
+    {
+        return true;
+    }
+    structurally_protected_parent(&target_parts) || path.join(".hive-manager").exists()
+}
+
+fn structurally_protected_parent(parts: &[String]) -> bool {
+    let len = parts.len();
+    if len == 0 {
+        return false;
+    }
+    parts[len - 1] == ".hive-manager"
+        || (len >= 2 && parts[len - 2] == ".hive-manager" && parts[len - 1] == "worktrees")
+        || (len >= 3
+            && parts[len - 3] == ".hive-manager"
+            && parts[len - 2] == "worktrees"
+            && uuid::Uuid::parse_str(&parts[len - 1]).is_ok())
+        || (len >= 4
+            && parts[len - 4] == ".hive-manager"
+            && parts[len - 3] == "worktrees"
+            && uuid::Uuid::parse_str(&parts[len - 2]).is_ok()
+            && parts[len - 1] == super::AGY_HOOK_DIR)
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    if pattern.contains(['[', ']']) {
+        return true;
+    }
+    let mut pattern = pattern.as_bytes();
+    let mut text = text.as_bytes();
+    let mut star_suffix = None;
+    while let Some((&first, remaining)) = text.split_first() {
+        match pattern.split_first() {
+            Some((&b'*', suffix)) => {
+                star_suffix = Some((suffix, text));
+                pattern = suffix;
+            }
+            Some((&byte, suffix)) if byte == b'?' || byte == first => {
+                pattern = suffix;
+                text = remaining;
+            }
+            _ => {
+                let Some((suffix, retry)) = star_suffix else {
+                    return false;
+                };
+                let Some((_, remaining)) = retry.split_first() else {
+                    return false;
+                };
+                text = remaining;
+                pattern = suffix;
+                star_suffix = Some((suffix, remaining));
+            }
+        }
+    }
+    pattern.iter().all(|&byte| byte == b'*')
 }

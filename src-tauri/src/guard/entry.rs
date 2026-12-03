@@ -394,6 +394,18 @@ pub(crate) fn run_fixture(
     seat: &str,
     input: &[u8],
 ) -> GuardDecision {
+    run_fixture_with_limit(vendor, state_dir, session, seat, input, INTERNAL_DEADLINE)
+}
+
+#[cfg(test)]
+pub(crate) fn run_fixture_with_limit(
+    vendor: &str,
+    state_dir: &std::path::Path,
+    session: &str,
+    seat: &str,
+    input: &[u8],
+    limit: Duration,
+) -> GuardDecision {
     let args = Args {
         vendor: Vendor::parse(vendor).expect("fixture vendor"),
         state_dir: state_dir.to_owned(),
@@ -405,7 +417,7 @@ pub(crate) fn run_fixture(
         input,
         &AtomicBool::new(false),
         &Receipt::new(state_dir),
-        Instant::now() + INTERNAL_DEADLINE,
+        Instant::now() + limit,
     )
     .decision
 }
