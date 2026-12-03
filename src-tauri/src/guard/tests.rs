@@ -2879,6 +2879,8 @@ fn review_r1_f1_npx_requires_installed_local_bin_and_enforces_tsx_rules() {
     fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
     fs::write(cwd.join("node_modules/.bin/vitest"), "").unwrap();
     fs::write(cwd.join("node_modules/.bin/tsx.cmd"), "").unwrap();
+    // The .cmd shim is only consulted on Windows; macOS and Linux need the bare bin.
+    fs::write(cwd.join("node_modules/.bin/tsx"), "").unwrap();
     fs::write(cwd.join("node_modules/.bin/unlisted-tool"), "").unwrap();
 
     for allowed in [

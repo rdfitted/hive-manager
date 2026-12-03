@@ -389,14 +389,18 @@ fn drain_frozen_deliveries_sync(state: &Arc<AppState>, session_id: &str) {
 /// - Re-checks frozen/stopped before EVERY item (including conversations).
 /// - Routes injections through `inject::execute_queued_injection` (full per-target
 ///   transaction lock, baseline, nonce inheritance, observe-and-retry).
-/// - On failure: re-queues the failed item at the front, emits
+/// - Peeks instead of popping: the item stays queued (on disk and in the
+///   capacity count) until it is delivered, and is re-checked against
+///   frozen/stopped/discarded immediately before the write, after every other
+///   lock is held, so a re-freeze, Abort or Clear mid-drain stops delivery.
+/// - On failure: leaves the item at the front, emits
 ///   `EventType::FrozenDeliveryFailed`, and stops draining (never drops silently
 ///   and never replays already-committed items).
 pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session_id: &str) {
     use crate::http::state::QueuedFrozenDelivery;
     let drain_lock = state.frozen_drain_lock(session_id);
     let _drain_guard = drain_lock.lock().await;
-    while let Some(item) = state.pop_next_frozen_delivery_if_unfrozen(session_id) {
+    while let Some(item) = state.peek_next_frozen_delivery_if_unfrozen(session_id) {
         match &item {
             QueuedFrozenDelivery::Conversation {
                 agent_id,
@@ -404,6 +408,9 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
                 content,
                 authenticated_actor,
             } => {
+                if !state.frozen_delivery_still_allowed(session_id, &item) {
+                    break;
+                }
                 match state
                     .storage
                     .append_conversation_message_from(
@@ -416,7 +423,7 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
                     .await
                 {
                     Ok(message) => {
-                        state.commit_frozen_delivery(session_id);
+                        state.commit_frozen_delivery(session_id, &item);
                         if let Err(error) = state
                             .emit_conversation_message(session_id, agent_id, &message)
                             .await
@@ -435,9 +442,9 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
                             session_id,
                             agent_id,
                             error = %err_msg,
-                            "Failed to deliver queued conversation message on resume; re-queuing"
+                            "Failed to deliver queued conversation message on resume; left queued"
                         );
-                        state.requeue_frozen_delivery_front(session_id, item, &err_msg);
+                        state.report_frozen_delivery_failed(session_id, &item, &err_msg);
                         break;
                     }
                 }
@@ -446,18 +453,21 @@ pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session
             | QueuedFrozenDelivery::QueenInject { .. }
             | QueuedFrozenDelivery::EvaluatorInject { .. } => {
                 match super::inject::execute_queued_injection(state, session_id, &item).await {
-                    Ok(()) => {
-                        state.commit_frozen_delivery(session_id);
+                    Ok(true) => {
+                        state.commit_frozen_delivery(session_id, &item);
                     }
+                    // Re-frozen, stopped or discarded while waiting for the
+                    // target lock: nothing was written; stop draining.
+                    Ok(false) => break,
                     Err(error) => {
                         tracing::warn!(
                             session_id,
                             target = item.target_label(),
                             kind = item.kind_label(),
                             %error,
-                            "Failed to deliver queued injection on resume; re-queuing"
+                            "Failed to deliver queued injection on resume; left queued"
                         );
-                        state.requeue_frozen_delivery_front(session_id, item, &error);
+                        state.report_frozen_delivery_failed(session_id, &item, &error);
                         break;
                     }
                 }

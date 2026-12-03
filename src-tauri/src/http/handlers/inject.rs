@@ -925,7 +925,7 @@ pub(super) async fn execute_queued_injection(
     state: &Arc<AppState>,
     session_id: &str,
     item: &crate::http::state::QueuedFrozenDelivery,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use crate::http::state::QueuedFrozenDelivery;
     let target_agent_id = match item {
         QueuedFrozenDelivery::OperatorInject {
@@ -944,6 +944,12 @@ pub(super) async fn execute_queued_injection(
 
     let transaction_lock = injection_transaction_lock(state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
+    // #522 F4 fix-confirm: the target lock can take a while; re-check right
+    // before the write that the hive was not re-frozen, stopped or the queue
+    // discarded meanwhile. `Ok(false)` means nothing was written.
+    if !state.frozen_delivery_still_allowed(session_id, item) {
+        return Ok(false);
+    }
     let pre_write_baseline = observe_pre_write_activity(state, &target_agent_id).await;
 
     let manager = Arc::clone(&state.injection_manager);
@@ -1028,7 +1034,7 @@ pub(super) async fn execute_queued_injection(
         pre_write_baseline,
     )
     .await;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn operator_inject(

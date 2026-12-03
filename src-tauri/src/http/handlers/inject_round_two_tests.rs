@@ -865,3 +865,89 @@ async fn review_r1_f4_abort_and_stop_discard_queue_and_emit_event_and_refuse_pos
     assert_eq!(state.frozen_queue_len(SESSION2), 0);
     assert!(!dir2.join(crate::http::state::FROZEN_QUEUE_FILE).exists());
 }
+
+
+/// #522 F4 fix-confirm: the drain peeks rather than pops, so an item stays
+/// queued (and counted) while in flight; a re-freeze or a discard between the
+/// peek and the write stops delivery, and a commit never removes a different
+/// item than the one delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fc_f4_refreeze_or_discard_mid_delivery_blocks_the_write() {
+    let (temp, _app, state) = setup_test_app();
+    const SESSION: &str = "5d1f3a2b-7c4e-4b6a-9e2d-0f1a2b3c4d5e";
+    let worker = format!("{SESSION}-worker-1");
+    let queen = format!("{SESSION}-queen");
+    let project = temp.path().to_path_buf();
+    let dir = crate::session::tripwire::state_dir(&project, SESSION);
+    state.storage.create_session_dir(SESSION).unwrap();
+    let session = crate::http::tests::make_test_session_with_agents(
+        SESSION,
+        project.to_str().unwrap(),
+        &[worker.as_str(), queen.as_str()],
+    );
+    state.session_controller.read().insert_test_session(session);
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = crate::guard::frozen::FreezeRecord {
+        ts: "2026-12-02T20:00:00Z".into(),
+        seat: worker.clone(),
+        vendor: "codex".into(),
+        tool: "Bash".into(),
+        reason_code: "policy_denied".into(),
+        rule_id: "guard_kill_switch".into(),
+        input_summary: "shell command".into(),
+    };
+    crate::guard::frozen::freeze(&dir, &record).unwrap();
+    let first = crate::http::state::QueuedFrozenDelivery::OperatorInject {
+        target_agent_id: worker.clone(),
+        message: "first".into(),
+        submit: true,
+    };
+    let second = crate::http::state::QueuedFrozenDelivery::OperatorInject {
+        target_agent_id: worker.clone(),
+        message: "second".into(),
+        submit: true,
+    };
+    for item in [first.clone(), second.clone()] {
+        assert!(matches!(
+            state.try_enqueue_if_frozen(SESSION, item),
+            crate::http::state::FrozenEnqueueOutcome::Queued
+        ));
+    }
+
+    // Frozen: nothing to drain.
+    assert!(state.peek_next_frozen_delivery_if_unfrozen(SESSION).is_none());
+
+    // Resume: peek returns the front but leaves it queued.
+    crate::guard::frozen::clear(&dir).unwrap();
+    let peeked = state.peek_next_frozen_delivery_if_unfrozen(SESSION).unwrap();
+    assert!(matches!(&peeked, crate::http::state::QueuedFrozenDelivery::OperatorInject { message, .. } if message == "first"));
+    assert_eq!(state.frozen_queue_len(SESSION), 2);
+    assert!(state.frozen_delivery_still_allowed(SESSION, &peeked));
+
+    // Re-freeze while the item is in flight: the pre-write check refuses and
+    // the item is still queued and counted.
+    crate::guard::frozen::freeze(&dir, &record).unwrap();
+    assert!(!state.frozen_delivery_still_allowed(SESSION, &peeked));
+    assert_eq!(state.frozen_queue_len(SESSION), 2);
+
+    // A queued injection that reaches the target lock after the re-freeze
+    // writes nothing and reports Ok(false).
+    assert_eq!(
+        crate::http::handlers::inject::execute_queued_injection(&state, SESSION, &peeked).await,
+        Ok(false)
+    );
+    assert_eq!(state.frozen_queue_len(SESSION), 2);
+
+    // Discard (Abort/Clear) while in flight: the check refuses, and a late
+    // commit of the old item does not remove an item queued afterwards.
+    state.discard_frozen_deliveries(SESSION, None, "test_abort");
+    assert_eq!(state.frozen_queue_len(SESSION), 0);
+    assert!(matches!(
+        state.try_enqueue_if_frozen(SESSION, second.clone()),
+        crate::http::state::FrozenEnqueueOutcome::Queued
+    ));
+    crate::guard::frozen::clear(&dir).unwrap();
+    assert!(!state.frozen_delivery_still_allowed(SESSION, &first));
+    state.commit_frozen_delivery(SESSION, &first);
+    assert_eq!(state.frozen_queue_len(SESSION), 1);
+}

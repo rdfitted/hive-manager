@@ -315,40 +315,81 @@ impl AppState {
         FrozenEnqueueOutcome::Queued
     }
 
-    /// Pops the next FIFO item for draining only if the session is still active
-    /// and currently unfrozen. Does not rewrite disk until [`commit_frozen_delivery`].
-    pub(crate) fn pop_next_frozen_delivery_if_unfrozen(
+    /// Returns a copy of the next FIFO item for draining only if the session is
+    /// still active and currently unfrozen. The item stays at the front of the
+    /// queue (and on disk, and inside the capacity accounting) until
+    /// [`commit_frozen_delivery`] removes it, so a re-freeze, Abort or Clear while
+    /// it is in flight never loses or double-counts it (#522 F4 fix-confirm).
+    pub(crate) fn peek_next_frozen_delivery_if_unfrozen(
         &self,
         session_id: &str,
     ) -> Option<QueuedFrozenDelivery> {
         let lock = self.frozen_session_lock(session_id);
         let _guard = lock.lock();
-        if self.is_session_stopped_for_queue(session_id) {
+        if !self.frozen_delivery_allowed_locked(session_id) {
             return None;
         }
-        let state_dir = self.session_state_dir(session_id)?;
-        if crate::guard::frozen::is_frozen(&state_dir).unwrap_or(true) {
-            return None;
-        }
-        let mut queues = self.frozen_message_queue.queues.lock();
-        let entry = queues.get_mut(session_id)?;
-        let item = entry.items.pop_front()?;
-        entry.total_bytes = compute_queue_bytes(&entry.items);
-        if entry.items.is_empty() {
-            queues.remove(session_id);
-        }
-        Some(item)
+        let queues = self.frozen_message_queue.queues.lock();
+        queues.get(session_id)?.items.front().cloned()
     }
 
-    /// Commits a successfully delivered front item by rewriting (or removing) the
+    /// Re-checks, immediately before the write, that `item` may still be
+    /// delivered: the session is not stopped, not frozen, and `item` is still the
+    /// front of its queue (Abort/Clear discard it). Callers run this after taking
+    /// every other lock the write needs, so the only remaining window is the
+    /// out-of-process guard hook writing the freeze marker, which no in-process
+    /// lock can cover.
+    pub(crate) fn frozen_delivery_still_allowed(
+        &self,
+        session_id: &str,
+        item: &QueuedFrozenDelivery,
+    ) -> bool {
+        let lock = self.frozen_session_lock(session_id);
+        let _guard = lock.lock();
+        if !self.frozen_delivery_allowed_locked(session_id) {
+            return false;
+        }
+        let queues = self.frozen_message_queue.queues.lock();
+        queues
+            .get(session_id)
+            .and_then(|entry| entry.items.front())
+            .is_some_and(|front| same_frozen_delivery(front, item))
+    }
+
+    /// Caller must hold `self.frozen_session_lock(session_id)`.
+    fn frozen_delivery_allowed_locked(&self, session_id: &str) -> bool {
+        if self.is_session_stopped_for_queue(session_id) {
+            return false;
+        }
+        let Some(state_dir) = self.session_state_dir(session_id) else {
+            return false;
+        };
+        !crate::guard::frozen::is_frozen(&state_dir).unwrap_or(true)
+    }
+
+    /// Commits a successfully delivered item: removes it from the front of the
+    /// queue (only if it is still the front) and rewrites (or removes) the
     /// persisted `guard-frozen-queue.jsonl` under the per-session lock.
-    pub(crate) fn commit_frozen_delivery(&self, session_id: &str) {
+    pub(crate) fn commit_frozen_delivery(&self, session_id: &str, delivered: &QueuedFrozenDelivery) {
         let lock = self.frozen_session_lock(session_id);
         let _guard = lock.lock();
         let Some(state_dir) = self.session_state_dir(session_id) else {
             return;
         };
-        let queues = self.frozen_message_queue.queues.lock();
+        let mut queues = self.frozen_message_queue.queues.lock();
+        if let Some(entry) = queues.get_mut(session_id) {
+            if entry
+                .items
+                .front()
+                .is_some_and(|front| same_frozen_delivery(front, delivered))
+            {
+                entry.items.pop_front();
+                entry.total_bytes = compute_queue_bytes(&entry.items);
+            }
+            if entry.items.is_empty() {
+                queues.remove(session_id);
+            }
+        }
         let remaining = queues.get(session_id).map(|entry| &entry.items);
         if let Err(error) = rewrite_frozen_queue_file(&state_dir, remaining) {
             tracing::warn!(
@@ -359,12 +400,13 @@ impl AppState {
         }
     }
 
-    /// Re-queues a failed item at the front of the FIFO queue (unless the session
-    /// was stopped/discarded while delivery was in flight) and emits an operator event.
-    pub(crate) fn requeue_frozen_delivery_front(
+    /// Records a failed delivery. The item was never removed, so it stays at the
+    /// front of the FIFO queue for the next resume; emits an operator event unless
+    /// the session was stopped or the queue discarded meanwhile.
+    pub(crate) fn report_frozen_delivery_failed(
         &self,
         session_id: &str,
-        item: QueuedFrozenDelivery,
+        item: &QueuedFrozenDelivery,
         error: &str,
     ) {
         let kind = item.kind_label();
@@ -375,20 +417,11 @@ impl AppState {
             if self.is_session_stopped_for_queue(session_id) {
                 return;
             }
-            let mut queues = self.frozen_message_queue.queues.lock();
-            let entry = queues.entry(session_id.to_owned()).or_default();
-            entry.items.push_front(item);
-            entry.total_bytes = compute_queue_bytes(&entry.items);
-            if let Some(state_dir) = self.session_state_dir(session_id) {
-                if let Err(io_err) = rewrite_frozen_queue_file(&state_dir, Some(&entry.items)) {
-                    tracing::warn!(
-                        session_id,
-                        error = %io_err,
-                        "Failed to persist re-queued frozen delivery item"
-                    );
-                }
+            let queues = self.frozen_message_queue.queues.lock();
+            match queues.get(session_id) {
+                Some(entry) => entry.items.len(),
+                None => return,
             }
-            entry.items.len()
         };
         self.emit_frozen_delivery_failed_event(session_id, kind, &target, error, remaining_count);
     }
@@ -576,6 +609,15 @@ impl AppState {
                 "Failed to publish frozen delivery failed event"
             );
         }
+    }
+}
+
+/// Two queue items are the same delivery when they serialize identically
+/// (`QueuedFrozenDelivery` holds only plain data and has no `PartialEq`).
+fn same_frozen_delivery(a: &QueuedFrozenDelivery, b: &QueuedFrozenDelivery) -> bool {
+    match (serde_json::to_string(a), serde_json::to_string(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
