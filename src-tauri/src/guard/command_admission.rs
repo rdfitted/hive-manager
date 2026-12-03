@@ -1,6 +1,7 @@
 //! Explicitly classified shell operations. Protected policy rules run first.
 
 use super::{executable, SeatContext, Segment};
+use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::guard) enum Kind {
@@ -66,8 +67,14 @@ pub(super) fn requires_literal_curl_argument(words: &[String]) -> bool {
     }) && words.last().is_some_and(|word| word == "--noproxy")
 }
 
-pub(super) fn classify(program: &str, args: &[&str], hive_api_port: u16, piped: bool) -> Kind {
-    if let Some(runner) = project_runner(program, args) {
+pub(super) fn classify(
+    program: &str,
+    args: &[&str],
+    hive_api_port: u16,
+    piped: bool,
+    cwd: &Path,
+) -> Kind {
+    if let Some(runner) = project_runner(program, args, cwd) {
         return if runner {
             Kind::ProjectRunner
         } else {
@@ -135,17 +142,18 @@ fn github_api_read(options: &[&str]) -> bool {
     endpoint
 }
 
-fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
+fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
     let verb = args.first().copied();
     let supported = match program {
         "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test" | "ci")),
-        "node" => node_script(args),
-        "npx" => npx_runner(args),
+        "node" | "tsx" | "ts-node" => node_script(args),
+        "npx" => npx_runner(args, cwd),
         "cargo" => matches!(verb, Some("build" | "test" | "check" | "clippy" | "fmt")),
         "python" | "python3" | "py" => python(args),
         "judge" => judge(args),
         "go" => matches!(verb, Some("test" | "build" | "vet")),
-        "make" | "ninja" | "pytest" => true,
+        "make" | "ninja" => true,
+        "pytest" => args.iter().all(|arg| !arg_escapes_worktree(arg)),
         _ => return None,
     };
     // Alternate project/workspace roots aren't part of the working directory grant.
@@ -172,7 +180,7 @@ fn project_runner(program: &str, args: &[&str]) -> Option<bool> {
     Some(supported && !changes_root)
 }
 
-fn safe_worktree_relative_script(script: &str) -> bool {
+pub(in crate::guard) fn safe_worktree_relative_script(script: &str) -> bool {
     if script.is_empty()
         || script.starts_with(['-', '/', '\\', '~', '$', '%'])
         || script.contains(['\0', '\n', '\r', '*', '?', ':', ';', '`'])
@@ -186,33 +194,99 @@ fn safe_worktree_relative_script(script: &str) -> bool {
         && normalized.split('/').any(|part| !part.is_empty() && part != ".")
 }
 
+fn arg_escapes_worktree(arg: &str) -> bool {
+    let value = if arg.starts_with('-') {
+        match arg.split_once('=') {
+            Some((_, val)) => val,
+            None => return false,
+        }
+    } else {
+        arg
+    };
+    path_escapes_worktree(value)
+}
+
+fn path_escapes_worktree(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.starts_with(['/', '\\', '~'])
+        || matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    value.replace('\\', "/").split('/').any(|part| part == "..")
+}
+
 fn node_script(args: &[&str]) -> bool {
     if matches!(args, ["-v"] | ["--version"]) {
         return true;
     }
     let mut index = 0;
     let mut test_mode = false;
+    let mut seen_script = false;
+    let mut after_double_dash = false;
     while let Some(&arg) = args.get(index) {
-        if !arg.starts_with('-') {
-            return safe_worktree_relative_script(arg);
+        index += 1;
+        if after_double_dash {
+            if test_mode {
+                if !safe_worktree_relative_script(arg) {
+                    return false;
+                }
+            } else if !seen_script {
+                if !safe_worktree_relative_script(arg) {
+                    return false;
+                }
+                seen_script = true;
+            } else if arg_escapes_worktree(arg) {
+                return false;
+            }
+            continue;
         }
-        match arg {
-            "--test" => {
-                test_mode = true;
-                index += 1;
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !seen_script || test_mode {
+            if !arg.starts_with('-') {
+                if !safe_worktree_relative_script(arg) {
+                    return false;
+                }
+                seen_script = true;
+                continue;
             }
-            "--no-warnings" | "--experimental-strip-types" | "--check" | "-c" => {
-                index += 1;
+            match arg {
+                "--test" => {
+                    test_mode = true;
+                }
+                "--no-warnings" | "--experimental-strip-types" | "--check" | "-c" => {}
+                // Reject inline evaluation (`-e`/`--eval`/`-p`/`--print`), preloads,
+                // loaders, REPL, or unknown node options.
+                _ => return false,
             }
-            // Reject inline evaluation (`-e`/`--eval`/`-p`/`--print`), preloads,
-            // loaders, REPL, or unknown node options.
-            _ => return false,
+        } else if arg_escapes_worktree(arg) {
+            return false;
         }
     }
-    test_mode
+    seen_script || test_mode
 }
 
-fn npx_runner(args: &[&str]) -> bool {
+fn local_node_bin_exists(cwd: &Path, tool: &str) -> bool {
+    let bin_dir = cwd.join("node_modules").join(".bin");
+    if bin_dir.join(tool).is_file() {
+        return true;
+    }
+    if cfg!(windows) {
+        if bin_dir.join(format!("{tool}.cmd")).is_file()
+            || bin_dir.join(format!("{tool}.ps1")).is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn npx_runner(args: &[&str], cwd: &Path) -> bool {
     const LOCAL_RUNNERS: &[&str] = &[
         "vitest",
         "jest",
@@ -240,18 +314,13 @@ fn npx_runner(args: &[&str]) -> bool {
         "stylelint",
         "typedoc",
     ];
-    let mut no_install = false;
     let mut index = 0;
     while let Some(&arg) = args.get(index) {
         if !arg.starts_with('-') {
             break;
         }
         match arg {
-            "--no-install" | "--no" => {
-                no_install = true;
-                index += 1;
-            }
-            "-q" | "--quiet" | "--offline" | "--prefer-offline" => {
+            "--no-install" | "--no" | "-q" | "--quiet" | "--offline" | "--prefer-offline" => {
                 index += 1;
             }
             // Reject `-y`/`--yes`, `-p`/`--package`, `-c`/`--call`, registry or
@@ -265,7 +334,19 @@ fn npx_runner(args: &[&str]) -> bool {
     if tool.is_empty()
         || tool.starts_with(['.', '-'])
         || tool.contains(['@', '/', '\\', ':', '?', '*'])
+        || !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
+        return false;
+    }
+    let lower = tool.to_ascii_lowercase();
+    if !LOCAL_RUNNERS.contains(&lower.as_str()) {
+        return false;
+    }
+    // Require the runner binary to already be installed in `<cwd>/node_modules/.bin`,
+    // because npm 7+ ignores `--no-install` and auto-confirms downloads with no TTY.
+    if !local_node_bin_exists(cwd, tool) {
         return false;
     }
     let rest = &args[index + 1..];
@@ -276,12 +357,10 @@ fn npx_runner(args: &[&str]) -> bool {
     }) {
         return false;
     }
-    if no_install {
-        tool.bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    if matches!(lower.as_str(), "tsx" | "ts-node") {
+        node_script(rest)
     } else {
-        let lower = tool.to_ascii_lowercase();
-        LOCAL_RUNNERS.contains(&lower.as_str())
+        rest.iter().all(|arg| !arg_escapes_worktree(arg))
     }
 }
 
@@ -347,15 +426,7 @@ fn plain_property_list(value: &str) -> bool {
 }
 
 fn python(args: &[&str]) -> bool {
-    // The maintain-check protocol (session/maintain_gate.rs) runs the worktree's
-    // own checker as `python -I .claude/skills/maintain-check/scripts/maintain_check.py`
-    // from the worktree root. Like the other admitted scripts, only that exact
-    // worktree-relative path is a project runner: an absolute path could name a
-    // same-named script anywhere on disk.
-    if let ["-I", script, ..] = args {
-        return maintain_checker(script);
-    }
-    if let ["-m", module, ..] = args {
+    if let ["-I", "-m", module, rest @ ..] | ["-m", module, rest @ ..] = args {
         return matches!(
             *module,
             "pytest"
@@ -367,7 +438,15 @@ fn python(args: &[&str]) -> bool {
                 | "isort"
                 | "py_compile"
                 | "compileall"
-        );
+        ) && rest.iter().all(|arg| !arg_escapes_worktree(arg));
+    }
+    // The maintain-check protocol (session/maintain_gate.rs) runs the worktree's
+    // own checker as `python -I .claude/skills/maintain-check/scripts/maintain_check.py`
+    // from the worktree root. Like the other admitted scripts, only that exact
+    // worktree-relative path is a project runner: an absolute path could name a
+    // same-named script anywhere on disk.
+    if let ["-I", script, ..] = args {
+        return maintain_checker(script);
     }
     let Some((script, options)) = args.split_first() else {
         return false;
@@ -376,10 +455,11 @@ fn python(args: &[&str]) -> bool {
     match path.strip_prefix("./").unwrap_or(&path) {
         "tools/judgment/judge.py" => judge(options),
         "tools/judgment/ui_slop.py" => matches!(options.first(), Some(&("ask" | "report"))),
-        "scripts/check.py" => true,
+        "scripts/check.py" => options.iter().all(|arg| !arg_escapes_worktree(arg)),
         _ => {
             safe_worktree_relative_script(script)
                 && path.to_ascii_lowercase().ends_with(".py")
+                && options.iter().all(|arg| !arg_escapes_worktree(arg))
         }
     }
 }

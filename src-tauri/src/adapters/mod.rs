@@ -50,6 +50,7 @@ pub(crate) struct GuardSpawn<'a> {
     pub project_of: &'a dyn Fn(&str) -> Option<PathBuf>,
     pub store_dir: &'a Path,
     pub agy_settings_overlay: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    pub api_port: Option<u16>,
 }
 
 pub(crate) struct TrustedGuardArgs {
@@ -152,8 +153,14 @@ fn prepare_guard<'a>(
     let executable = guard.to_str().ok_or("tool guard executable path is not UTF-8")?;
     let state = spec.state_dir.to_str().ok_or("session state path is not UTF-8")?;
     guard_self_test(&guard)?;
-    crate::guard::provision_for_launch(spec.state_dir, spec.seat, spec.worktree, &guard)
-        .map_err(|error| format!("could not provision tool guard state: {error}"))?;
+    crate::guard::provision_for_launch(
+        spec.state_dir,
+        spec.seat,
+        spec.worktree,
+        &guard,
+        spec.api_port,
+    )
+    .map_err(|error| format!("could not provision tool guard state: {error}"))?;
     let hook = GuardHook {
         executable,
         args: ["hook", "--vendor", vendor.name(), "--session", spec.session,
@@ -538,6 +545,7 @@ mod tests {
             project_of,
             store_dir: root,
             agy_settings_overlay: None,
+            api_port: None,
         }
     }
 

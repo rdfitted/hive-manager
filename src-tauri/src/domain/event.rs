@@ -44,6 +44,12 @@ pub enum EventType {
     /// A fresh memory sample fell below the machine reserve and a spawn was refused (#487 lane A).
     #[serde(rename = "machine.low_memory")]
     MachineLowMemory,
+    /// Queued frozen-session messages were discarded on Abort/Clear/Stop/Close/Delete (#522 F4).
+    #[serde(rename = "tripwire.frozen_queue_discarded")]
+    FrozenQueueDiscarded,
+    /// Draining a queued frozen-session message failed and was re-queued (#522 F4).
+    #[serde(rename = "tripwire.frozen_delivery_failed")]
+    FrozenDeliveryFailed,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

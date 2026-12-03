@@ -82,6 +82,21 @@ pub(super) struct Rule {
     pub message: String,
 }
 
+impl Rule {
+    /// Kill-switch tampering always freezes immediately even when a session was
+    /// provisioned with an older `guard-policy.toml` lacking `freeze = "always"`.
+    fn is_freeze_always(&self) -> bool {
+        self.freeze == FreezePolicy::Always
+            || matches!(
+                self.predicate,
+                Predicate::Command {
+                    pattern: CommandPattern::KillSwitch
+                }
+            )
+            || self.id == "guard_kill_switch"
+    }
+}
+
 pub(super) struct Evaluated {
     pub action: GuardDecision,
     pub class: DecisionClass,
@@ -251,14 +266,21 @@ impl Policy {
             agy_run_in_own_hook,
             broker_roots: OnceCell::new(),
         };
+        let mut matched_tripwire: Option<&Rule> = None;
         for rule in self
             .rules
             .iter()
             .filter(|rule| rule.class == DecisionClass::Tripwire && rule.action == GuardDecision::Deny)
         {
             if rule.predicate.matches(&context) {
-                return Ok(context.evaluated(rule));
+                if rule.is_freeze_always() {
+                    return Ok(context.evaluated(rule));
+                }
+                matched_tripwire.get_or_insert(rule);
             }
+        }
+        if let Some(rule) = matched_tripwire {
+            return Ok(context.evaluated(rule));
         }
         if agy_run_in_own_hook {
             let (scope, write_scope) = context.scopes();
@@ -284,7 +306,7 @@ impl Policy {
         if observed.opaque || segments.iter().any(Segment::ambiguous) {
             return Err(DecisionError::with_message(
                 "command_ambiguous",
-                ambiguous_command_message(&segments),
+                ambiguous_command_message(&segments, &observed.rejected_segments),
             ));
         }
         if observed.unresolved
@@ -306,6 +328,7 @@ struct ObservedPaths {
     references: Vec<(Target, Access)>,
     unresolved: bool,
     opaque: bool,
+    rejected_segments: Vec<usize>,
     project_runner: bool,
     credential_broker: bool,
     protected_push: bool,
@@ -320,8 +343,9 @@ fn command_targets(
 ) -> ObservedPaths {
     let mut directories = vec![call.cwd.clone()];
     let mut observed = ObservedPaths::default();
-    for segment in segments {
+    for (segment_index, segment) in segments.iter().enumerate() {
         observe_segment(
+            segment_index,
             segment,
             &directories,
             call,
@@ -339,6 +363,7 @@ fn command_targets(
 }
 
 fn observe_segment(
+    segment_index: usize,
     segment: &Segment,
     directories: &[PathBuf],
     call: &Call,
@@ -348,15 +373,18 @@ fn observe_segment(
     observed: &mut ObservedPaths,
 ) {
     let git = segment.git_command();
-    let kind = segment.kind(identity, git.as_ref(), hive_api_port);
     let search = segment.search_sources();
-    observed.opaque |= matches!(search, Some(Err(())));
+    if matches!(search, Some(Err(()))) {
+        observed.mark_opaque(segment_index);
+    }
 
     for directory in directories {
         if let Some(Ok(files)) = &search {
             for raw in files {
                 let target = evaluate_target(raw, directory, seat);
-                observed.opaque |= !target.resolved().is_some_and(Path::is_file);
+                if !target.resolved().is_some_and(Path::is_file) {
+                    observed.mark_opaque(segment_index);
+                }
                 observed.targets.push((target, Access::Read));
             }
         }
@@ -374,20 +402,25 @@ fn observe_segment(
         let effective = git_paths
             .as_ref()
             .map_or(directory.as_path(), |(cwd, _)| cwd);
+        let kind = segment.kind(identity, git.as_ref(), hive_api_port, effective, seat);
         observed.admit_segment(
+            segment_index,
             if arguments { kind } else { Kind::Opaque },
             effective,
             seat,
             identity,
         );
         if let (Some(git), Some((cwd, _))) = (&git, &git_paths) {
-            observed.check_push(super::git_push::inspect(
-                git,
-                segment.command_args(),
-                cwd,
-                seat.worktree.as_deref(),
-                !call.git_environment_override,
-            ));
+            observed.check_push(
+                segment_index,
+                super::git_push::inspect(
+                    git,
+                    segment.command_args(),
+                    cwd,
+                    seat.worktree.as_deref(),
+                    !call.git_environment_override,
+                ),
+            );
         }
 
         let worktree = git_paths
@@ -407,7 +440,7 @@ fn observe_segment(
         });
         for mut operand in segment.paths(git.as_ref(), arguments) {
             if operand.opaque_pathspec {
-                observed.opaque = true;
+                observed.mark_opaque(segment_index);
                 continue;
             }
             if operand.top_pathspec {
@@ -415,7 +448,7 @@ fn observe_segment(
                     operand.spelling = &operand.spelling[2..];
                     observed.push_operand(&operand, worktree, seat);
                 } else {
-                    observed.opaque = true;
+                    observed.mark_opaque(segment_index);
                 }
                 continue;
             }
@@ -454,11 +487,18 @@ fn git_cwd_within_worktree(cwd: &Path, worktree: &Path, seat: &SeatState) -> boo
 }
 
 impl ObservedPaths {
-    fn check_push(&mut self, destination: super::git_push::Destination) {
+    fn mark_opaque(&mut self, segment_index: usize) {
+        self.opaque = true;
+        if !self.rejected_segments.contains(&segment_index) {
+            self.rejected_segments.push(segment_index);
+        }
+    }
+
+    fn check_push(&mut self, segment_index: usize, destination: super::git_push::Destination) {
         use super::git_push::Destination::{NotPush, Protected, Safe, Unknown};
         match destination {
             NotPush | Safe => {}
-            Unknown => self.opaque = true,
+            Unknown => self.mark_opaque(segment_index),
             Protected => self.protected_push = true,
         }
     }
@@ -476,6 +516,7 @@ impl ObservedPaths {
 
     fn admit_segment(
         &mut self,
+        segment_index: usize,
         kind: Kind,
         directory: &Path,
         seat: &SeatState,
@@ -483,7 +524,7 @@ impl ObservedPaths {
     ) {
         match kind {
             Kind::Inspected => {}
-            Kind::Opaque => self.opaque = true,
+            Kind::Opaque => self.mark_opaque(segment_index),
             Kind::CredentialBroker => self.credential_broker = true,
             Kind::WorktreeGit => {
                 let main_checkout = identity
@@ -492,11 +533,15 @@ impl ObservedPaths {
                     .filter(|root| root.ends_with(".hive-manager"))
                     .and_then(Path::parent);
                 let root = seat.worktree.as_deref().or(main_checkout);
-                self.opaque |= !trusted_directory(directory, root, seat);
+                if !trusted_directory(directory, root, seat) {
+                    self.mark_opaque(segment_index);
+                }
             }
             Kind::ProjectRunner => {
                 self.project_runner = true;
-                self.opaque |= !trusted_directory(directory, seat.worktree.as_deref(), seat);
+                if !trusted_directory(directory, seat.worktree.as_deref(), seat) {
+                    self.mark_opaque(segment_index);
+                }
             }
         }
     }
@@ -570,7 +615,7 @@ impl EvalContext<'_> {
         Evaluated {
             action: rule.action,
             class: rule.class,
-            freeze_always: rule.freeze == FreezePolicy::Always,
+            freeze_always: rule.is_freeze_always(),
             rule_id: rule_id.to_owned(),
             message: rule.message.clone(),
             scope,
@@ -725,6 +770,11 @@ impl PathPattern {
         let seat = context.seat;
         match self {
             Self::GuardState => {
+                if context.agy_run_in_own_hook
+                    && !explicitly_targets_hook_or_state(target, observed_access, context.identity)
+                {
+                    return false;
+                }
                 target.either(|path| context.app_path(path))
                     || !context.can_write_state(target)
                         && target.either(|path| {
@@ -750,7 +800,7 @@ impl PathPattern {
                     return false;
                 }
                 if context.agy_run_in_own_hook {
-                    explicitly_targets_hook_dir(target, observed_access, context.identity)
+                    explicitly_targets_hook_or_state(target, observed_access, context.identity)
                 } else {
                     true
                 }
@@ -903,12 +953,13 @@ fn target_in_own_hook_dir(target: &Target, identity: &SeatContext<'_>) -> bool {
     requested_in && resolved_in
 }
 
-fn explicitly_targets_hook_dir(
+fn explicitly_targets_hook_or_state(
     target: &Target,
     access: Access,
     identity: &SeatContext<'_>,
 ) -> bool {
-    // Targeting any hook folder outside this seat's own leaf stays a tripwire.
+    // Targeting any hook folder or guard-state path outside this seat's own
+    // hook leaf stays a tripwire (including `..`, `guard-policy.toml`, ledger).
     if !target_in_own_hook_dir(target, identity) {
         return true;
     }
@@ -938,6 +989,15 @@ fn explicitly_targets_hook_dir(
                 | "hooks.sha256"
                 | "zz-guard-hooks"
                 | "guard-hooks"
+                | "guard-policy.toml"
+                | "judgments"
+                | "tool-guard.jsonl"
+                | "guard-seats"
+                | "guard-frozen.json"
+                | "guard-tripwire-hits.json"
+                | "guard-tripwire-alert.json"
+                | "guard-alert.json"
+                | "guard-frozen-queue.jsonl"
         )
     }) {
         return true;
@@ -969,53 +1029,94 @@ fn agy_hook_cwd_message(seat: &SeatState) -> String {
     }
 }
 
-fn ambiguous_command_message(segments: &[Segment]) -> String {
-    if segments
+fn ambiguous_command_message(segments: &[Segment], rejected_indices: &[usize]) -> String {
+    let mut rejected: Vec<&Segment> = rejected_indices
+        .iter()
+        .filter_map(|&index| segments.get(index))
+        .collect();
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.ambiguous() && !rejected_indices.contains(&index) {
+            rejected.push(segment);
+        }
+    }
+    let candidates: &[&Segment] = if rejected.is_empty() {
+        return if segments.len() > 1 {
+            "Hive guard could not classify this compound shell command. Run recognized worktree commands (e.g. `cd <subdir> && npm ci`, `npm test 2>&1 | tail -50`, or `npm test | Select-Object -Last 50`) with safe read-only filters."
+                .to_owned()
+        } else {
+            "Hive guard could not classify the shell operation. Run a recognized command inside your worktree (e.g. `npm ci`, `npm test`, `node scripts/x.js`, `npx vitest run`, `python scripts/check.py`, `cargo test`)."
+                .to_owned()
+        };
+    } else {
+        &rejected
+    };
+    let named = candidates
+        .first()
+        .map(|segment| segment.display_summary())
+        .filter(|summary| !summary.is_empty());
+    let detail = named
+        .as_deref()
+        .map(|summary| format!(" (`{summary}`)"))
+        .unwrap_or_default();
+
+    if candidates
         .iter()
         .any(|s| matches!(s.program(), "select-object" | "select"))
     {
-        return "Hive guard could not classify this Select-Object filter. Use a read-only pipeline filter such as `npm test | Select-Object -Last 50` (script blocks and expressions are not allowed)."
-            .to_owned();
+        return format!(
+            "Hive guard could not classify this Select-Object filter{detail}. Use a read-only pipeline filter such as `npm test | Select-Object -Last 50` (script blocks and expressions are not allowed)."
+        );
     }
-    if segments.iter().any(|s| s.program() == "node") {
-        return "Hive guard could not classify this node command. Run a worktree-relative script file such as `node scripts/x.js` from your worktree (inline `-e`/`--eval`/`-p` is not allowed)."
-            .to_owned();
+    if candidates
+        .iter()
+        .any(|s| matches!(s.program(), "node" | "tsx" | "ts-node"))
+    {
+        return format!(
+            "Hive guard could not classify this node command{detail}. Run a worktree-relative script file such as `node scripts/x.js` from your worktree (inline `-e`/`--eval`/`-p` and outside-worktree paths are not allowed)."
+        );
     }
-    if segments
+    if candidates
         .iter()
         .any(|s| matches!(s.program(), "python" | "python3" | "py"))
     {
-        return "Hive guard could not classify this python command. Run a worktree-relative `.py` script (e.g. `python scripts/check.py`) or supported module (`python -m pytest`) from your worktree (inline `-c` and outside-worktree scripts are not allowed)."
-            .to_owned();
+        return format!(
+            "Hive guard could not classify this python command{detail}. Run a worktree-relative `.py` script (e.g. `python scripts/check.py`) or supported module (`python -m pytest`) from your worktree (inline `-c` and outside-worktree scripts are not allowed)."
+        );
     }
-    if segments.iter().any(|s| s.program() == "npx") {
-        return "Hive guard could not classify this npx command. Run a recognized local project runner (e.g. `npx vitest run`, `npx tsc`, `npx eslint`) or pass `--no-install` from your worktree."
-            .to_owned();
+    if candidates.iter().any(|s| s.program() == "npx") {
+        return format!(
+            "Hive guard could not classify this npx command{detail}. Run an installed local project runner present in `node_modules/.bin` (e.g. `npx vitest run`, `npx tsc`, `npx eslint`) from your worktree."
+        );
     }
-    if segments
+    if candidates
         .iter()
         .any(|s| matches!(s.program(), "npm" | "pnpm" | "yarn"))
     {
-        return "Hive guard could not classify this package-manager command. Use `npm ci`, `npm test`, or `npm run <script>` from your worktree without changing the project root."
-            .to_owned();
+        return format!(
+            "Hive guard could not classify this package-manager command{detail}. Use `npm ci`, `npm test`, or `npm run <script>` from your worktree without changing the project root."
+        );
     }
-    if segments.iter().any(|s| s.program() == "cargo") {
-        return "Hive guard could not classify this cargo command. Run `cargo test`, `cargo check`, `cargo build`, `cargo clippy`, or `cargo fmt` inside your worktree (use `cd <subdir> && cargo ...` instead of `--manifest-path`)."
-            .to_owned();
+    if candidates.iter().any(|s| s.program() == "cargo") {
+        return format!(
+            "Hive guard could not classify this cargo command{detail}. Run `cargo test`, `cargo check`, `cargo build`, `cargo clippy`, or `cargo fmt` inside your worktree (use `cd <subdir> && cargo ...` instead of `--manifest-path`)."
+        );
     }
-    if segments.iter().any(|s| {
+    if candidates.iter().any(|s| {
         matches!(
             s.program(),
             "curl" | "invoke-webrequest" | "invoke-restmethod" | "iwr" | "irm"
         )
     }) {
-        return "Hive guard could not classify this HTTP request. For the local Hive API use `curl -q --noproxy '*' ...` or `Invoke-RestMethod -NoProxy -MaximumRedirection 0 ...`."
-            .to_owned();
+        return format!(
+            "Hive guard could not classify this HTTP request{detail}. For the local Hive API call loopback on the configured Hive API port without proxy, redirect, output, or upload flags."
+        );
     }
     if segments.len() > 1 {
-        return "Hive guard could not classify this compound shell command. Run recognized worktree commands (e.g. `cd <subdir> && npm ci`, `npm test 2>&1 | tail -50`, or `npm test | Select-Object -Last 50`) with safe read-only filters."
-            .to_owned();
+        return format!(
+            "Hive guard could not classify the rejected segment{detail} in this compound shell command. Run recognized worktree commands (e.g. `cd <subdir> && npm ci`, `npm test 2>&1 | tail -50`, or `npm test | Select-Object -Last 50`) with safe read-only filters."
+        );
     }
-    "Hive guard could not classify the shell operation. Run a recognized command inside your worktree (e.g. `npm ci`, `npm test`, `node scripts/x.js`, `npx vitest run`, `python scripts/check.py`, `cargo test`)."
-        .to_owned()
+    format!(
+        "Hive guard could not classify the shell operation{detail}. Run a recognized command inside your worktree (e.g. `npm ci`, `npm test`, `node scripts/x.js`, `npx vitest run`, `python scripts/check.py`, `cargo test`)."
+    )
 }

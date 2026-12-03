@@ -257,25 +257,36 @@ pub async fn append_conversation(
         &state, &session_id, &from, crate::coordination::role_contract::Channel::Conversation, &content, false,
     ).await;
 
-    if state.is_session_frozen(&session_id) {
-        state.enqueue_frozen_delivery(
-            &session_id,
-            crate::http::state::QueuedFrozenDelivery::Conversation {
-                agent_id,
-                from,
-                content,
-                authenticated_actor,
-            },
-        );
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "queued",
-                "queued": true,
-                "reason_code": "hive_frozen",
-                "message": "Hive is frozen; conversation message queued for delivery on resume"
-            })),
-        ));
+    match state.try_enqueue_if_frozen(
+        &session_id,
+        crate::http::state::QueuedFrozenDelivery::Conversation {
+            agent_id: agent_id.clone(),
+            from: from.clone(),
+            content: content.clone(),
+            authenticated_actor: authenticated_actor.clone(),
+        },
+    ) {
+        crate::http::state::FrozenEnqueueOutcome::Queued => {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "queued",
+                    "queued": true,
+                    "reason_code": "hive_frozen",
+                    "message": "Hive is frozen; conversation message queued for delivery on resume"
+                })),
+            ));
+        }
+        crate::http::state::FrozenEnqueueOutcome::QueueFull => {
+            return Err(super::inject::frozen_queue_full_error());
+        }
+        crate::http::state::FrozenEnqueueOutcome::SessionStopped => {
+            return Err(super::inject::frozen_injection_error());
+        }
+        crate::http::state::FrozenEnqueueOutcome::Unavailable(message) => {
+            return Err(ApiError::internal(message));
+        }
+        crate::http::state::FrozenEnqueueOutcome::NotFrozen => {}
     }
 
     let message = state

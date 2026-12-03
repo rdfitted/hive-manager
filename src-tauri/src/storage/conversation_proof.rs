@@ -23,6 +23,7 @@ pub(crate) struct StoredConversationEntry {
     pub review_author: Option<ReviewAuthor>,
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ConversationAuthor {
     pub id: String,
     pub review: Option<ReviewAuthor>,
@@ -30,79 +31,6 @@ pub(crate) struct ConversationAuthor {
 }
 
 impl SessionStorage {
-    /// Synchronous variant used when draining queued messages on tripwire resume.
-    pub(crate) fn append_conversation_message_from_sync(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        from: &str,
-        content: &str,
-        authenticated_actor: Option<ConversationAuthor>,
-    ) -> Result<ConversationMessage, StorageError> {
-        let (renderer, data) = crate::actions::render::content_payload(content);
-        let message = ConversationMessage {
-            timestamp: Utc::now(),
-            from: from.to_string(),
-            content: content.to_string(),
-            renderer,
-            data,
-        };
-        let conversations_dir = self.session_dir(session_id).join("conversations");
-        fs::create_dir_all(&conversations_dir)?;
-        let path = self.conversation_file_path(session_id, agent_id);
-        let mut metadata = serde_json::json!({
-            "renderer": message.renderer, "data": message.data, "body_bytes": message.content.len(),
-        });
-        if let Some(actor) = authenticated_actor.as_ref() {
-            metadata["authenticated_actor"] = serde_json::Value::String(actor.id.clone());
-        }
-        let metadata = format!("<!-- hive-envelope: {metadata} -->\n");
-        let entry = format!(
-            "---\n[{}] from @{}\n{}{}\n\n",
-            message.timestamp.to_rfc3339(),
-            message.from,
-            metadata,
-            message.content
-        );
-        let shared_author = authenticated_actor.filter(|_| agent_id == "shared");
-        let lifecycle = shared_author
-            .as_ref()
-            .filter(|actor| actor.deferral_coordinator)
-            .and_then(|_| lifecycle_message(&message.content, message.timestamp))
-            .map(|(target, event)| (self.lifecycle_path(session_id, &target), event));
-        let indexed_review = shared_author
-            .filter(|actor| actor.review.is_some() && review_reply(&message.content).is_some())
-            .and_then(|actor| {
-                self.review_path(session_id, &actor.id, message.timestamp)
-                    .map(|path| {
-                        (
-                            path,
-                            StoredConversationEntry {
-                                message: message.clone(),
-                                authenticated_actor: Some(actor.id),
-                                review_author: actor.review,
-                            },
-                        )
-                    })
-            });
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        if let Some((review_path, review)) = &indexed_review {
-            let bytes = serde_json::to_vec(review)?;
-            if bytes.len() as u64 <= MAX_REVIEW_BYTES {
-                write_record(review_path, &bytes, false)?;
-            }
-        }
-        if let Some((lifecycle_path, event)) = lifecycle {
-            let _guard = LIFECYCLE_WRITE.lock();
-            let current: Option<DeferralLifecycle> = read_record(&lifecycle_path)?;
-            if current.is_none_or(|current| current.at < event.at) {
-                write_record(&lifecycle_path, &serde_json::to_vec(&event)?, true)?;
-            }
-        }
-        file.write_all(entry.as_bytes())?;
-        Ok(message)
-    }
-
     /// Called with a verified actor only by the token-authenticated append route.
     pub(crate) async fn append_conversation_message_from(
         &self,

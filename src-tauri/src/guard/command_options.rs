@@ -122,6 +122,8 @@ fn sensitive_argument(arg: &str) -> bool {
         "authorization",
         "bearer ",
         "token=",
+        "x-hive-agent-token",
+        "x-hive-operator-token",
         "secret=",
         "password=",
         "api_key",
@@ -130,6 +132,42 @@ fn sensitive_argument(arg: &str) -> bool {
     ]
     .iter()
     .any(|marker| arg.contains(marker))
+}
+
+fn curl_attached_path_operand(word: &str) -> Option<(&str, Access, bool)> {
+    let short = word.strip_prefix('-')?;
+    if short.starts_with('-') {
+        return None;
+    }
+    for (offset, flag) in short.char_indices() {
+        let rest = &short[offset + flag.len_utf8()..];
+        match flag {
+            's' | 'S' | 'f' | 'v' | 'L' | 'k' | 'i' | 'I' | 'G' | 'N' | 'g' | 'q' | '4' | '6'
+            | 'O' => {}
+            'o' | 'D' | 'c' => {
+                return (!rest.is_empty()).then_some((rest, Access::Write, true));
+            }
+            'T' | 'K' | 'b' | 'E' => {
+                return (!rest.is_empty()).then_some((rest, Access::Read, true));
+            }
+            'd' => {
+                return rest
+                    .strip_prefix('@')
+                    .filter(|path| !path.is_empty() && *path != "-")
+                    .map(|path| (path, Access::Read, true));
+            }
+            'F' => {
+                if let Some((_, file)) = rest.split_once("=@").or_else(|| rest.split_once("=<")) {
+                    if !file.is_empty() && file != "-" {
+                        return Some((file, Access::Read, true));
+                    }
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 pub(super) fn path_operands<'a>(
@@ -166,6 +204,26 @@ pub(super) fn path_operands<'a>(
             let (flag, argument) = option_value(word);
             if argument.is_some() && ps_parameter(flag, "value") {
                 return Some(None);
+            }
+            if redirected.is_none()
+                && argument.is_none()
+                && segment.program() == "curl"
+            {
+                if let Some((attached_path, attached_access, attached_required)) =
+                    curl_attached_path_operand(word)
+                {
+                    let literal_candidate = !attached_path.is_empty()
+                        && !attached_path.contains("://")
+                        && !attached_path.starts_with("/dev/");
+                    return Some(literal_candidate.then_some(PathOperand {
+                        spelling: attached_path,
+                        access: attached_access,
+                        required: attached_required,
+                        redirected: false,
+                        top_pathspec: false,
+                        opaque_pathspec: false,
+                    }));
+                }
             }
             let git_operand = is_git && redirected.is_none() && argument.is_none();
             let top_pathspec = git_operand && plain_top_pathspec(word);

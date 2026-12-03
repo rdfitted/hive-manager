@@ -56,6 +56,17 @@ impl ApiError {
             details: Some(details),
         }
     }
+
+    pub fn service_unavailable_with_details(
+        message: impl Into<String>,
+        details: HashMap<String, Value>,
+    ) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            details: Some(details),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {

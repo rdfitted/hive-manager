@@ -363,10 +363,6 @@ impl CliAdapter for AntigravityAdapter {
             "Project directory: {}\n",
             context.project_path.display()
         ));
-        prompt.push_str(&format!(
-            "Always pass Cwd explicitly set to {} on every run_command call.\n",
-            context.project_path.display()
-        ));
 
         for (key, value) in &context.variables {
             prompt.push_str(&format!("{}: {}\n", key, value));

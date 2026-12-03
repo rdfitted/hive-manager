@@ -1,6 +1,6 @@
 //! Operator resume over HTTP, and the Queen wake-up after any Resume (#499).
 
-use super::tripwire::{resolve, TripwireDecision};
+use super::tripwire::{resolve_async, TripwireDecision};
 use crate::http::{error::ApiError, state::AppState};
 use axum::{
     extract::{Path, State},
@@ -33,38 +33,44 @@ pub(crate) async fn resume_tripwire(
         ));
     }
     super::validate_session_id(&session_id)?;
-    tokio::task::spawn_blocking(move || {
-        if state.session_controller.read().get_session(&session_id).is_none() {
-            return Err(ApiError::not_found("Session not found"));
-        }
-        let woken = resume_and_wake(&state, &session_id, Some(&request.incident_id), "operator API")
-            .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
-        // The resume and the wake-up are separate outcomes: the incident is
-        // already cleared, so a failed wake-up is retried as a plain operator
-        // message to the Queen, never as a second resume.
-        Ok(Json(json!({
-            "resumed": true,
-            "session_id": session_id,
-            "queen_woken": woken.is_ok(),
-            "wake_error": woken.err(),
-        })))
-    })
-    .await
-    .map_err(|_| ApiError::internal("Tripwire resume failed"))?
+    if state.session_controller.read().get_session(&session_id).is_none() {
+        return Err(ApiError::not_found("Session not found"));
+    }
+    let woken = resume_and_wake_async(&state, &session_id, Some(&request.incident_id), "operator API")
+        .await
+        .map_err(|message| ApiError::new(StatusCode::CONFLICT, message))?;
+    // The resume and the wake-up are separate outcomes: the incident is
+    // already cleared, so a failed wake-up is retried as a plain operator
+    // message to the Queen, never as a second resume.
+    Ok(Json(json!({
+        "resumed": true,
+        "session_id": session_id,
+        "queen_woken": woken.is_ok(),
+        "wake_error": woken.err(),
+    })))
 }
 
-/// Resume the freeze, then tell the Queen. Without the note she sits idle,
-/// because nothing else marks the end of a freeze. The outer `Err` means the
-/// freeze was not resumed. The inner result is the wake-up delivery alone.
-pub(crate) fn resume_and_wake(
-    state: &AppState,
+/// Resume the freeze, drain queued deliveries, then tell the Queen. Without the
+/// note she sits idle, because nothing else marks the end of a freeze. The outer
+/// `Err` means the freeze was not resumed. The inner result is the wake-up delivery alone.
+pub(crate) async fn resume_and_wake_async(
+    state: &Arc<AppState>,
     session_id: &str,
     incident_id: Option<&str>,
     by: &str,
 ) -> Result<Result<(), String>, String> {
-    let incident = resolve(state, session_id, incident_id, TripwireDecision::Resume)?
+    let incident = resolve_async(state, session_id, incident_id, TripwireDecision::Resume)
+        .await?
         .unwrap_or(Value::Null);
-    Ok(wake_queen(state, session_id, &incident, by))
+    let owned_state = Arc::clone(state);
+    let owned_session = session_id.to_owned();
+    let owned_by = by.to_owned();
+    let woken = tokio::task::spawn_blocking(move || {
+        wake_queen(&owned_state, &owned_session, &incident, &owned_by)
+    })
+    .await
+    .map_err(|_| "Queen wake-up task failed".to_owned())?;
+    Ok(woken)
 }
 
 fn wake_queen(state: &AppState, session_id: &str, incident: &Value, by: &str) -> Result<(), String> {

@@ -33,6 +33,12 @@ pub(crate) struct Alert {
     alert: TripwireAlert,
 }
 
+impl Alert {
+    pub(crate) fn from_parts(id: String, alert: TripwireAlert) -> Self {
+        Self { id, alert }
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Status {
     pub frozen: bool,
@@ -81,12 +87,17 @@ pub(crate) struct ManagedSeatLaunch<'a> {
 }
 
 impl<'a> ManagedSeatLaunch<'a> {
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub(crate) fn prepare(
         project_of: &dyn Fn(&str) -> Option<PathBuf>,
         id: &str,
         command: &str,
         args: &[&'a str],
         cwd: Option<&str>,
+        api_port: Option<u16>,
     ) -> Result<Option<Self>, String> {
         let Some(session) = managed_session_id(id) else {
             return Ok(None);
@@ -113,6 +124,7 @@ impl<'a> ManagedSeatLaunch<'a> {
                 project_of,
                 store_dir: &agent_store::store_dir_for(id),
                 agy_settings_overlay: None,
+                api_port,
             },
         )?;
         let workspace = worktree

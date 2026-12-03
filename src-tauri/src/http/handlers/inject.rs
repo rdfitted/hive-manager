@@ -893,6 +893,144 @@ fn queued_frozen_response(message: impl Into<String>) -> (axum::http::StatusCode
     )
 }
 
+fn validate_same_session_inject_target(
+    state: &AppState,
+    session_id: &str,
+    target_agent_id: &str,
+) -> Result<(), ApiError> {
+    let pty = state.pty_manager.read();
+    let live_target =
+        pty.is_alive(target_agent_id) || pty.protocol_agent(target_agent_id).is_some();
+    drop(pty);
+    if live_target {
+        return Ok(());
+    }
+    let in_roster = state
+        .session_controller
+        .read()
+        .get_session(session_id)
+        .is_some_and(|session| session.agents.iter().any(|agent| agent.id == target_agent_id));
+    if in_roster {
+        return Ok(());
+    }
+    Err(ApiError::not_found(format!(
+        "Agent {target_agent_id} not found in session {session_id}"
+    )))
+}
+
+/// Runs a queued injection through the exact same per-target transaction lock,
+/// pre-write baseline, nonce inheritance, and post-write observe-and-retry path
+/// as a live injection (#522 F4).
+pub(super) async fn execute_queued_injection(
+    state: &Arc<AppState>,
+    session_id: &str,
+    item: &crate::http::state::QueuedFrozenDelivery,
+) -> Result<(), String> {
+    use crate::http::state::QueuedFrozenDelivery;
+    let target_agent_id = match item {
+        QueuedFrozenDelivery::OperatorInject {
+            target_agent_id, ..
+        }
+        | QueuedFrozenDelivery::EvaluatorInject {
+            target_agent_id, ..
+        } => target_agent_id.clone(),
+        QueuedFrozenDelivery::QueenInject {
+            target_worker_id, ..
+        } => target_worker_id.clone(),
+        QueuedFrozenDelivery::Conversation { .. } => {
+            return Err("Conversation items must be delivered via conversation storage".into());
+        }
+    };
+
+    let transaction_lock = injection_transaction_lock(state, &target_agent_id);
+    let _transaction_guard = transaction_lock.lock().await;
+    let pre_write_baseline = observe_pre_write_activity(state, &target_agent_id).await;
+
+    let manager = Arc::clone(&state.injection_manager);
+    let observed_state = Arc::clone(state);
+    let owned_session_id = session_id.to_owned();
+    let owned_item = item.clone();
+    let mut receipt = tokio::task::spawn_blocking(move || match owned_item {
+        QueuedFrozenDelivery::OperatorInject {
+            target_agent_id,
+            message,
+            submit,
+        } => manager
+            .read()
+            .operator_inject(&owned_session_id, &target_agent_id, &message, submit)
+            .map_err(|error| error.to_string()),
+        QueuedFrozenDelivery::QueenInject {
+            queen_id,
+            target_worker_id,
+            message,
+            submit,
+        } => {
+            let receipt = manager
+                .read()
+                .queen_inject(
+                    &owned_session_id,
+                    &queen_id,
+                    &target_worker_id,
+                    &message,
+                    submit,
+                )
+                .map_err(|error| error.to_string())?;
+            crate::coordination::role_contract::observe_from_state(
+                &observed_state,
+                &owned_session_id,
+                &queen_id,
+                crate::coordination::role_contract::Channel::QueenInject,
+                &message,
+                false,
+            );
+            Ok(receipt)
+        }
+        QueuedFrozenDelivery::EvaluatorInject {
+            evaluator_id,
+            target_agent_id,
+            message,
+            submit,
+        } => {
+            let receipt = manager
+                .read()
+                .evaluator_inject(
+                    &owned_session_id,
+                    &evaluator_id,
+                    &target_agent_id,
+                    &message,
+                    submit,
+                )
+                .map_err(|error| error.to_string())?;
+            crate::coordination::role_contract::observe_from_state(
+                &observed_state,
+                &owned_session_id,
+                &evaluator_id,
+                crate::coordination::role_contract::Channel::EvaluatorInject,
+                &message,
+                false,
+            );
+            Ok(receipt)
+        }
+        QueuedFrozenDelivery::Conversation { .. } => {
+            Err("Unexpected conversation item in queued injection".into())
+        }
+    })
+    .await
+    .map_err(|error| format!("Queued injection task failed: {error}"))??;
+
+    inherit_pending_nonce(state, session_id, &target_agent_id, &mut receipt);
+    record_injection_submission(state, session_id, &target_agent_id, &receipt);
+    let _measurement = observe_injection_with_retry(
+        state,
+        session_id,
+        &target_agent_id,
+        &receipt,
+        pre_write_baseline,
+    )
+    .await;
+    Ok(())
+}
+
 pub async fn operator_inject(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -910,62 +1048,88 @@ pub async fn operator_inject(
     let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
-    let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
-    let injection_target_agent_id = target_agent_id.clone();
-    let manager = Arc::clone(&state.injection_manager);
-    let injection_session_id = id.clone();
-    let injection_result = tokio::task::spawn_blocking(move || {
-        let manager = manager.read();
-        let inject = if verified {
-            crate::coordination::InjectionManager::operator_inject_verified
-        } else {
-            crate::coordination::InjectionManager::operator_inject
+    for attempt in 0..2 {
+        let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
+        let injection_target_agent_id = target_agent_id.clone();
+        let manager = Arc::clone(&state.injection_manager);
+        let injection_session_id = id.clone();
+        let message_for_call = message_text.clone();
+        let injection_result = tokio::task::spawn_blocking(move || {
+            let manager = manager.read();
+            let inject = if verified {
+                crate::coordination::InjectionManager::operator_inject_verified
+            } else {
+                crate::coordination::InjectionManager::operator_inject
+            };
+            inject(
+                &manager,
+                &injection_session_id,
+                &injection_target_agent_id,
+                &message_for_call,
+                submit,
+            )
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
+        let mut receipt = match injection_result {
+            Ok(receipt) => receipt,
+            Err(InjectionError::HiveFrozen)
+                if !verified
+                    && crate::session::tripwire::managed_session_id(&target_agent_id)
+                        == Some(id.as_str()) =>
+            {
+                validate_same_session_inject_target(&state, &id, &target_agent_id)?;
+                match state.try_enqueue_if_frozen(
+                    &id,
+                    crate::http::state::QueuedFrozenDelivery::OperatorInject {
+                        target_agent_id: target_agent_id.clone(),
+                        message: message_text.clone(),
+                        submit,
+                    },
+                ) {
+                    crate::http::state::FrozenEnqueueOutcome::Queued => {
+                        return Ok(queued_frozen_response(format!(
+                            "Hive is frozen; injection queued for session {id} and will deliver on resume"
+                        )));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::QueueFull => {
+                        return Err(frozen_queue_full_error());
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::SessionStopped => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::Unavailable(message) => {
+                        return Err(ApiError::internal(message));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen if attempt == 0 => {
+                        continue;
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                }
+            }
+            Err(InjectionError::HiveFrozen) => {
+                return Err(map_injection_error(InjectionError::HiveFrozen))
+            }
+            Err(other) => return Err(ApiError::internal(other.to_string())),
         };
-        inject(
-            &manager,
-            &injection_session_id,
-            &injection_target_agent_id,
-            &payload.message,
-            payload.submit,
-        )
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = match injection_result {
-        Ok(receipt) => receipt,
-        Err(InjectionError::HiveFrozen)
-            if !verified
-                && crate::session::tripwire::managed_session_id(&target_agent_id)
-                    == Some(id.as_str()) =>
-        {
-            state.enqueue_frozen_delivery(
-                &id,
-                crate::http::state::QueuedFrozenDelivery::OperatorInject {
-                    target_agent_id,
-                    message: message_text,
-                    submit,
-                },
-            );
-            return Ok(queued_frozen_response(format!(
-                "Hive is frozen; injection queued for session {id} and will deliver on resume"
-            )));
-        }
-        Err(InjectionError::HiveFrozen) => return Err(map_injection_error(InjectionError::HiveFrozen)),
-        Err(other) => return Err(ApiError::internal(other.to_string())),
-    };
-    inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
-    record_injection_submission(&state, &id, &target_agent_id, &receipt);
-    let measurement =
-        observe_injection_with_retry(&state, &id, &target_agent_id, &receipt, pre_write_baseline).await;
+        inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
+        record_injection_submission(&state, &id, &target_agent_id, &receipt);
+        let measurement =
+            observe_injection_with_retry(&state, &id, &target_agent_id, &receipt, pre_write_baseline)
+                .await;
 
-    Ok((
-        axum::http::StatusCode::OK,
-        Json(measured_response(
-            format!("Operator injection sent to session {}", id),
-            &receipt,
-            &measurement,
-        )),
-    ))
+        return Ok((
+            axum::http::StatusCode::OK,
+            Json(measured_response(
+                format!("Operator injection sent to session {}", id),
+                &receipt,
+                &measurement,
+            )),
+        ));
+    }
+    Err(map_injection_error(InjectionError::HiveFrozen))
 }
 
 pub async fn queen_inject(
@@ -982,65 +1146,95 @@ pub async fn queen_inject(
     let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_worker_id);
     let _transaction_guard = transaction_lock.lock().await;
-    let pre_write_baseline = observe_pre_write_activity(&state, &target_worker_id).await;
-    let injection_target_worker_id = target_worker_id.clone();
-    let manager = Arc::clone(&state.injection_manager);
-    let observed_state = Arc::clone(&state);
-    let injection_session_id = id.clone();
-    let injection_result = tokio::task::spawn_blocking(move || {
-        let receipt = manager.read().queen_inject(
-            &injection_session_id,
-            &payload.queen_id,
-            &injection_target_worker_id,
-            &payload.message,
-            payload.submit,
-        )?;
-        crate::coordination::role_contract::observe_from_state(
-            &observed_state,
-            &injection_session_id,
-            &payload.queen_id,
-            crate::coordination::role_contract::Channel::QueenInject,
-            &payload.message,
-            false,
-        );
-        Ok(receipt)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = match injection_result {
-        Ok(receipt) => receipt,
-        Err(InjectionError::HiveFrozen)
-            if crate::session::tripwire::managed_session_id(&target_worker_id)
-                == Some(id.as_str()) =>
-        {
-            state.enqueue_frozen_delivery(
-                &id,
-                crate::http::state::QueuedFrozenDelivery::QueenInject {
-                    queen_id,
-                    target_worker_id,
-                    message: message_text,
-                    submit,
-                },
+    for attempt in 0..2 {
+        let pre_write_baseline = observe_pre_write_activity(&state, &target_worker_id).await;
+        let injection_target_worker_id = target_worker_id.clone();
+        let manager = Arc::clone(&state.injection_manager);
+        let observed_state = Arc::clone(&state);
+        let injection_session_id = id.clone();
+        let queen_for_call = queen_id.clone();
+        let message_for_call = message_text.clone();
+        let injection_result = tokio::task::spawn_blocking(move || {
+            let receipt = manager.read().queen_inject(
+                &injection_session_id,
+                &queen_for_call,
+                &injection_target_worker_id,
+                &message_for_call,
+                submit,
+            )?;
+            crate::coordination::role_contract::observe_from_state(
+                &observed_state,
+                &injection_session_id,
+                &queen_for_call,
+                crate::coordination::role_contract::Channel::QueenInject,
+                &message_for_call,
+                false,
             );
-            return Ok(queued_frozen_response(format!(
-                "Hive is frozen; Queen injection queued for session {id} and will deliver on resume"
-            )));
-        }
-        Err(error) => return Err(map_injection_error(error)),
-    };
-    inherit_pending_nonce(&state, &id, &target_worker_id, &mut receipt);
-    record_injection_submission(&state, &id, &target_worker_id, &receipt);
-    let measurement =
-        observe_injection_with_retry(&state, &id, &target_worker_id, &receipt, pre_write_baseline).await;
-
-    Ok((
-        axum::http::StatusCode::OK,
-        Json(measured_response(
-            format!("Queen injection sent to session {}", id),
+            Ok(receipt)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
+        let mut receipt = match injection_result {
+            Ok(receipt) => receipt,
+            Err(InjectionError::HiveFrozen)
+                if crate::session::tripwire::managed_session_id(&target_worker_id)
+                    == Some(id.as_str()) =>
+            {
+                validate_same_session_inject_target(&state, &id, &target_worker_id)?;
+                match state.try_enqueue_if_frozen(
+                    &id,
+                    crate::http::state::QueuedFrozenDelivery::QueenInject {
+                        queen_id: queen_id.clone(),
+                        target_worker_id: target_worker_id.clone(),
+                        message: message_text.clone(),
+                        submit,
+                    },
+                ) {
+                    crate::http::state::FrozenEnqueueOutcome::Queued => {
+                        return Ok(queued_frozen_response(format!(
+                            "Hive is frozen; Queen injection queued for session {id} and will deliver on resume"
+                        )));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::QueueFull => {
+                        return Err(frozen_queue_full_error());
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::SessionStopped => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::Unavailable(message) => {
+                        return Err(ApiError::internal(message));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen if attempt == 0 => {
+                        continue;
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                }
+            }
+            Err(error) => return Err(map_injection_error(error)),
+        };
+        inherit_pending_nonce(&state, &id, &target_worker_id, &mut receipt);
+        record_injection_submission(&state, &id, &target_worker_id, &receipt);
+        let measurement = observe_injection_with_retry(
+            &state,
+            &id,
+            &target_worker_id,
             &receipt,
-            &measurement,
-        )),
-    ))
+            pre_write_baseline,
+        )
+        .await;
+
+        return Ok((
+            axum::http::StatusCode::OK,
+            Json(measured_response(
+                format!("Queen injection sent to session {}", id),
+                &receipt,
+                &measurement,
+            )),
+        ));
+    }
+    Err(map_injection_error(InjectionError::HiveFrozen))
 }
 
 pub async fn evaluator_inject(
@@ -1057,65 +1251,95 @@ pub async fn evaluator_inject(
     let submit = payload.submit;
     let transaction_lock = injection_transaction_lock(&state, &target_agent_id);
     let _transaction_guard = transaction_lock.lock().await;
-    let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
-    let injection_target_agent_id = target_agent_id.clone();
-    let manager = Arc::clone(&state.injection_manager);
-    let observed_state = Arc::clone(&state);
-    let injection_session_id = id.clone();
-    let injection_result = tokio::task::spawn_blocking(move || {
-        let receipt = manager.read().evaluator_inject(
-            &injection_session_id,
-            &payload.evaluator_id,
-            &injection_target_agent_id,
-            &payload.message,
-            payload.submit,
-        )?;
-        crate::coordination::role_contract::observe_from_state(
-            &observed_state,
-            &injection_session_id,
-            &payload.evaluator_id,
-            crate::coordination::role_contract::Channel::EvaluatorInject,
-            &payload.message,
-            false,
-        );
-        Ok(receipt)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
-    let mut receipt = match injection_result {
-        Ok(receipt) => receipt,
-        Err(InjectionError::HiveFrozen)
-            if crate::session::tripwire::managed_session_id(&target_agent_id)
-                == Some(id.as_str()) =>
-        {
-            state.enqueue_frozen_delivery(
-                &id,
-                crate::http::state::QueuedFrozenDelivery::EvaluatorInject {
-                    evaluator_id,
-                    target_agent_id,
-                    message: message_text,
-                    submit,
-                },
+    for attempt in 0..2 {
+        let pre_write_baseline = observe_pre_write_activity(&state, &target_agent_id).await;
+        let injection_target_agent_id = target_agent_id.clone();
+        let manager = Arc::clone(&state.injection_manager);
+        let observed_state = Arc::clone(&state);
+        let injection_session_id = id.clone();
+        let evaluator_for_call = evaluator_id.clone();
+        let message_for_call = message_text.clone();
+        let injection_result = tokio::task::spawn_blocking(move || {
+            let receipt = manager.read().evaluator_inject(
+                &injection_session_id,
+                &evaluator_for_call,
+                &injection_target_agent_id,
+                &message_for_call,
+                submit,
+            )?;
+            crate::coordination::role_contract::observe_from_state(
+                &observed_state,
+                &injection_session_id,
+                &evaluator_for_call,
+                crate::coordination::role_contract::Channel::EvaluatorInject,
+                &message_for_call,
+                false,
             );
-            return Ok(queued_frozen_response(format!(
-                "Hive is frozen; Evaluator injection queued for session {id} and will deliver on resume"
-            )));
-        }
-        Err(error) => return Err(map_injection_error(error)),
-    };
-    inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
-    record_injection_submission(&state, &id, &target_agent_id, &receipt);
-    let measurement =
-        observe_injection_with_retry(&state, &id, &target_agent_id, &receipt, pre_write_baseline).await;
-
-    Ok((
-        axum::http::StatusCode::OK,
-        Json(measured_response(
-            format!("Evaluator injection sent to session {}", id),
+            Ok(receipt)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("Injection task failed: {error}")))?;
+        let mut receipt = match injection_result {
+            Ok(receipt) => receipt,
+            Err(InjectionError::HiveFrozen)
+                if crate::session::tripwire::managed_session_id(&target_agent_id)
+                    == Some(id.as_str()) =>
+            {
+                validate_same_session_inject_target(&state, &id, &target_agent_id)?;
+                match state.try_enqueue_if_frozen(
+                    &id,
+                    crate::http::state::QueuedFrozenDelivery::EvaluatorInject {
+                        evaluator_id: evaluator_id.clone(),
+                        target_agent_id: target_agent_id.clone(),
+                        message: message_text.clone(),
+                        submit,
+                    },
+                ) {
+                    crate::http::state::FrozenEnqueueOutcome::Queued => {
+                        return Ok(queued_frozen_response(format!(
+                            "Hive is frozen; Evaluator injection queued for session {id} and will deliver on resume"
+                        )));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::QueueFull => {
+                        return Err(frozen_queue_full_error());
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::SessionStopped => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::Unavailable(message) => {
+                        return Err(ApiError::internal(message));
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen if attempt == 0 => {
+                        continue;
+                    }
+                    crate::http::state::FrozenEnqueueOutcome::NotFrozen => {
+                        return Err(map_injection_error(InjectionError::HiveFrozen));
+                    }
+                }
+            }
+            Err(error) => return Err(map_injection_error(error)),
+        };
+        inherit_pending_nonce(&state, &id, &target_agent_id, &mut receipt);
+        record_injection_submission(&state, &id, &target_agent_id, &receipt);
+        let measurement = observe_injection_with_retry(
+            &state,
+            &id,
+            &target_agent_id,
             &receipt,
-            &measurement,
-        )),
-    ))
+            pre_write_baseline,
+        )
+        .await;
+
+        return Ok((
+            axum::http::StatusCode::OK,
+            Json(measured_response(
+                format!("Evaluator injection sent to session {}", id),
+                &receipt,
+                &measurement,
+            )),
+        ));
+    }
+    Err(map_injection_error(InjectionError::HiveFrozen))
 }
 
 fn map_injection_error(error: InjectionError) -> ApiError {
@@ -1135,6 +1359,16 @@ pub(super) fn frozen_injection_error() -> ApiError {
     ApiError::conflict_with_details(
         InjectionError::HiveFrozen.to_string(),
         std::collections::HashMap::from([("reason_code".into(), serde_json::json!("hive_frozen"))]),
+    )
+}
+
+pub(super) fn frozen_queue_full_error() -> ApiError {
+    ApiError::service_unavailable_with_details(
+        "Hive frozen message queue is full; resume or abort the frozen session to free capacity",
+        std::collections::HashMap::from([(
+            "reason_code".into(),
+            serde_json::json!("hive_frozen_queue_full"),
+        )]),
     )
 }
 

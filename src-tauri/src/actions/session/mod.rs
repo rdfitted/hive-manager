@@ -524,6 +524,8 @@ impl Action for StopSession {
                 .stop_session(&parsed.id)
                 .map_err(ActionError::from)?;
         }
+        ctx.state
+            .discard_frozen_deliveries(&parsed.id, None, "session_stop");
         Ok(json!({ "message": format!("Session {} stopped", parsed.id) }))
     }
 }
@@ -565,6 +567,8 @@ impl Action for CloseSession {
                 }
             })?;
         }
+        ctx.state
+            .discard_frozen_deliveries(&parsed.id, None, "session_close");
         Ok(json!({ "message": format!("Session {} closed", parsed.id) }))
     }
 }

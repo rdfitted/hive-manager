@@ -263,6 +263,7 @@ pub fn run() {
             ));
             // Attach the shared registry so HTTP handlers can dispatch actions.
             app_state.set_registry(Arc::clone(&action_registry));
+            app_state.load_persisted_frozen_queues();
             app.manage(Arc::clone(&app_state));
             tauri::async_runtime::spawn(session::tripwire::watch(Arc::clone(&app_state)));
             tauri::async_runtime::spawn(review::action_monitor::scheduler::watch(Arc::clone(&app_state)));

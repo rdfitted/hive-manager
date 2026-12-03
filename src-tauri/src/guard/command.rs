@@ -2,13 +2,16 @@
 
 use super::call::Access;
 use super::git_command::GitCommand;
+use super::paths::Target;
 use super::session_io::{body_variable, json_object, LocalRequest, SeatContext};
+use super::SeatState;
+use std::path::Path;
 
 #[path = "command_admission.rs"]
 mod admission;
 #[path = "command_options.rs"]
 mod options;
-pub(super) use admission::Kind;
+pub(super) use admission::{safe_worktree_relative_script, Kind};
 
 pub(super) struct Segment {
     words: Vec<String>,
@@ -23,6 +26,8 @@ pub(super) struct Segment {
     variable_expansion: bool,
     local_http_helper: bool,
     powershell_source: bool,
+    sole_segment: bool,
+    env_tainted: bool,
 }
 
 pub(super) struct PathOperand<'a> {
@@ -53,6 +58,8 @@ impl Segment {
             variable_expansion: false,
             local_http_helper: false,
             powershell_source: false,
+            sole_segment: false,
+            env_tainted: false,
         }
     }
 
@@ -81,18 +88,66 @@ impl Segment {
             segment.powershell_source = powershell;
             segment.expand(0, &mut expanded, identity)?;
         }
+        let single = expanded.len() == 1;
+        let mut env_tainted = false;
+        for segment in &mut expanded {
+            segment.sole_segment = single;
+            segment.env_tainted = env_tainted;
+            if segment.mutates_environment() {
+                env_tainted = true;
+            }
+        }
         Self::mark_powershell_http_helpers(&mut expanded, hive_api_port);
         Ok(expanded)
+    }
+
+    fn mutates_environment(&self) -> bool {
+        self.program_index != Some(0)
+            || matches!(
+                self.program(),
+                "export"
+                    | "set"
+                    | "unset"
+                    | "setx"
+                    | "env"
+                    | "set-item"
+                    | "new-item"
+                    | "remove-item"
+                    | "si"
+                    | "ni"
+                    | "ri"
+            )
+            || self.program().contains("::setenvironmentvariable")
+            || self.words.first().is_some_and(|word| {
+                environment_assignment(word) || word.to_ascii_lowercase().starts_with("$env:")
+            })
+    }
+
+    pub fn display_summary(&self) -> String {
+        let joined = self.words.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.len() <= 80 {
+            trimmed.to_owned()
+        } else {
+            let mut end = 77;
+            while !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &trimmed[..end])
+        }
     }
 
     fn mark_powershell_http_helpers(segments: &mut [Self], hive_api_port: u16) {
         for index in 0..segments.len() {
             let (before, rest) = segments.split_at_mut(index);
             let (current, after) = rest.split_first_mut().expect("index is in bounds");
-            if !current.is_powershell_http() || !current.powershell_source {
+            if !current.is_powershell_http() || !current.powershell_source || current.env_tainted {
                 continue;
             }
-            let Some(request) = current.local_http_request(hive_api_port) else {
+            let Some(request) = current
+                .local_http_request(hive_api_port)
+                .filter(|request| request.direct_flags)
+            else {
                 continue;
             };
             if let (Some(variable), Some(previous)) = (
@@ -508,6 +563,8 @@ impl Segment {
         identity: &SeatContext<'_>,
         git: Option<&GitCommand<'_>>,
         hive_api_port: u16,
+        cwd: &Path,
+        seat: &SeatState,
     ) -> Kind {
         let Some(executable) = self.words.first() else {
             return Kind::Opaque;
@@ -530,18 +587,24 @@ impl Segment {
             return git.kind(self.command_args());
         }
         if self.local_http_helper
-            || self
-                .local_http_request(hive_api_port)
-                .is_some_and(|request| {
-                    // PowerShell passes a bare star to curl.exe. An unknown shell may
-                    // expand it to multiple argv entries before curl ever sees it.
-                    (!request.bare_noproxy || self.powershell_source)
-                        && identity.local_request(&request)
-                })
+            || (!self.env_tainted
+                && self
+                    .local_http_request(hive_api_port)
+                    .is_some_and(|request| {
+                        // PowerShell passes a bare star to curl.exe. An unknown shell may
+                        // expand it to multiple argv entries before curl ever sees it.
+                        (!request.bare_noproxy || self.powershell_source)
+                            && (request.direct_flags || (self.sole_segment && !self.in_pipeline))
+                            && request.body_file.is_none_or(|path| {
+                                Target::new(path, cwd, seat)
+                                    .is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+                            })
+                            && identity.local_request(&request)
+                    }))
         {
             return Kind::Inspected;
         }
-        let kind = admission::classify(self.program(), &args, hive_api_port, self.piped);
+        let kind = admission::classify(self.program(), &args, hive_api_port, self.piped, cwd);
         if self.piped && kind == Kind::ProjectRunner {
             Kind::Opaque
         } else {
