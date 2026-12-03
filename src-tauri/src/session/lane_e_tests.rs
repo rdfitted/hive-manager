@@ -821,7 +821,7 @@ fn reconcile_sessions_preserves_plan_ready_without_a_coordinator() {
     let controller = controller.into_inner();
     assert_eq!(controller.resume_session(&source.id).unwrap().state, SessionState::PlanReady);
     let error = controller.continue_after_planning_checked(&source.id).unwrap_err();
-    assert!(!matches!(error, PlanningPhaseError::WrongState(_)));
+    assert!(!matches!(error, crate::session::PlanningPhaseError::WrongState(_)));
 }
 
 #[test]
