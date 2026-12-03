@@ -758,8 +758,10 @@ impl SessionStorage {
         let path = self.session_file_path(id);
         crate::instance::guard_path(&path).map_err(StorageError::InvalidPath)?;
         let _guard = SESSION_DOCUMENT_WRITE.lock();
-        let Some(mut document) = self.read_optional_json::<serde_json::Value>(&path)? else {
-            return Ok(None);
+        let mut document: serde_json::Value = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         // Recheck the current document and preserve fields that older versions
         // or other subsystems added to the snapshot.
@@ -769,6 +771,12 @@ impl SessionStorage {
             return Err(StorageError::InvalidPath(format!("Stored session ID does not match directory {id}")));
         }
         if !crate::session::SessionState::persisted_state_needs_reconciliation(&session.state) {
+            return Ok(None);
+        }
+        // The completion worker still needs the accepted request's saved phase.
+        if matches!(session.session_type, SessionTypeInfo::Hive { .. })
+            && crate::review::action_monitor::completion_intent::has_pending_intent(&self.session_dir(id))?
+        {
             return Ok(None);
         }
         if !dry_run {

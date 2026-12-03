@@ -17366,8 +17366,11 @@ The backend composed and persisted the following authoritative skeleton before l
         // An explicit resume can recover an interrupted coordinator from its
         // last real state. Completed and closed sessions still load as history.
         let interrupted_from = interrupted_resume_state(&persisted, previous_state.as_deref());
-        // An explicitly opened plan can still be advanced without a coordinator.
-        let reopen_plan = matches!(interrupted_from, Some(SessionState::Planning | SessionState::PlanReady));
+        // Plans and saved verdicts can be advanced without a coordinator.
+        let reopen_operator_phase = matches!(
+            interrupted_from,
+            Some(SessionState::Planning | SessionState::PlanReady | SessionState::AwaitingVerdictSelection)
+        );
         let resume_coordinator = coordinator.as_ref().filter(|_| {
             !session.state.is_terminal() || interrupted_from.is_some()
         });
@@ -17376,7 +17379,7 @@ The backend composed and persisted the following authoritative skeleton before l
             .map(|_| self.launching_project(session_id, &session.project_path));
         let mut respawned = false;
         if let Some(previous) = &interrupted_from {
-            if reopen_plan || resume_coordinator.is_some() {
+            if reopen_operator_phase || resume_coordinator.is_some() {
                 session.state = previous.clone();
                 session.auth_strategy = AuthStrategy::from_persisted(&persisted.auth_strategy);
             }
@@ -17385,7 +17388,7 @@ The backend composed and persisted the following authoritative skeleton before l
             match self.respawn_saved_agent(&mut session, agent_id) {
                 Ok(_) => respawned = true,
                 Err(message) => {
-                    if interrupted_from.is_some() && !reopen_plan {
+                    if interrupted_from.is_some() && !reopen_operator_phase {
                         session.state = SessionState::Interrupted;
                         session.auth_strategy = AuthStrategy::None;
                     }

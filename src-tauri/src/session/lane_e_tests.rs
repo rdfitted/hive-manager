@@ -825,6 +825,25 @@ fn reconcile_sessions_preserves_plan_ready_without_a_coordinator() {
 }
 
 #[test]
+fn reconcile_sessions_preserves_fusion_verdict_selection_without_a_coordinator() {
+    let (_temp, controller, storage, source) = resume_fixture(false);
+    let mut saved = storage.load_session(&source.id).unwrap();
+    saved.state = "AwaitingVerdictSelection".into();
+    saved.session_type = crate::storage::SessionTypeInfo::Fusion { variants: vec!["A".into()] };
+    saved.agents.clear();
+    storage.save_session(&saved).unwrap();
+    let controller = RwLock::new(controller);
+    storage.reconcile_sessions(&controller, false).unwrap();
+    let controller = controller.into_inner();
+    let reopened = controller.resume_session(&source.id).unwrap();
+    assert_eq!(reopened.state, SessionState::AwaitingVerdictSelection);
+    assert_eq!(
+        controller.select_fusion_winner(&source.id, "").unwrap_err(),
+        "Winner variant name cannot be empty"
+    );
+}
+
+#[test]
 fn g61_terminal_hive_and_solo_load_without_spawning_and_allow_explicit_resume() {
     for solo in [false, true] {
         for state in [SessionState::Completed, SessionState::Closed] {

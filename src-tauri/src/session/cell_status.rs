@@ -231,6 +231,7 @@ fn session_state_overrides_agent_cell_status(state: &SessionState) -> bool {
         state,
         SessionState::QaPassed
             | SessionState::Completed
+            | SessionState::Interrupted
             | SessionState::Closed
             | SessionState::QaFailed { .. }
             | SessionState::QaMaxRetriesExceeded
