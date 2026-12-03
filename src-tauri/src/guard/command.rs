@@ -372,11 +372,11 @@ impl Segment {
         segment
     }
 
-    pub fn paths(
-        &self,
-        git: Option<&GitCommand<'_>>,
+    pub fn paths<'a>(
+        &'a self,
+        git: Option<&GitCommand<'a>>,
         arguments: bool,
-    ) -> impl Iterator<Item = PathOperand<'_>> {
+    ) -> impl Iterator<Item = PathOperand<'a>> {
         options::path_operands(self, git, arguments)
     }
 
@@ -431,6 +431,9 @@ impl Segment {
     }
 
     pub fn search_sources(&self) -> Option<Result<Vec<&str>, ()>> {
+        if self.rg_file_listing() {
+            return Some(Ok(Vec::new()));
+        }
         let args = options::without_redirections(self.args());
         let stdin = self.piped
             || self
@@ -438,6 +441,10 @@ impl Segment {
                 .zip(self.args().skip(1))
                 .any(|(op, _)| op == "<");
         options::search_sources(self.program(), args, stdin)
+    }
+
+    fn rg_file_listing(&self) -> bool {
+        self.program() == "rg" && !self.env_tainted && options::rg_file_listing(self.command_args())
     }
 
     pub fn kill_switch(&self) -> bool {
@@ -580,11 +587,11 @@ impl Segment {
         {
             return Kind::CredentialBroker;
         }
-        if self.has_program_path() {
+        if !admission::command_context_allowed(self, executable, cwd, seat) {
             return Kind::Opaque;
         }
         if let Some(git) = git {
-            return git.kind(self.command_args());
+            return git.kind(cwd, seat, self.variable_expansion, &args);
         }
         if self.local_http_helper
             || (!self.env_tainted
@@ -646,6 +653,7 @@ impl Segment {
     fn access(&self, git: Option<&GitCommand<'_>>) -> Access {
         if git.is_some_and(GitCommand::read_only)
             || admission::read_only_sed(self)
+            || admission::powershell_read_cmdlet(self.program())
             || matches!(
                 self.program(),
                 "get-content"

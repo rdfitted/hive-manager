@@ -1,2 +1,368 @@
 //! Lane A (#514, #521 part 2): command classification replay and adversarial twins.
 //! Owned by lane A; registered in `guard/mod.rs` by the Queen.
+
+use super::{
+    call::{Access, Call, Input, Vendor},
+    policy::{DecisionError, Evaluated, Policy},
+    session_io::SeatContext,
+    GuardDecision, SeatState, DEFAULT_POLICY,
+};
+use std::{fs, path::Path};
+
+fn decide(root: &Path, cwd: &Path, command: &str) -> Result<Evaluated, DecisionError> {
+    Policy::parse(DEFAULT_POLICY.as_bytes())
+        .unwrap()
+        .decide_with_scope(
+            &Call {
+                vendor: Vendor::Claude,
+                tool: "PowerShell".into(),
+                input: Input::Command(command.into()),
+                access: Access::Write,
+                cwd: cwd.into(),
+                git_environment_override: false,
+                call_id: None,
+                subagent_id: None,
+                conversation_id: None,
+            },
+            &SeatState {
+                worktree: Some(root.canonicalize().unwrap()),
+                ..SeatState::default()
+            },
+            &SeatContext {
+                session: "fixture",
+                seat: "fixture-worker-1",
+                state_dir: &root.join("guard-state"),
+            },
+        )
+}
+
+fn decision(root: &Path, cwd: &Path, command: &str) -> (GuardDecision, String) {
+    match decide(root, cwd, command) {
+        Ok(evaluated) => (evaluated.action, evaluated.rule_id),
+        Err(error) => (GuardDecision::Deny, error.code.into()),
+    }
+}
+
+fn assert_allowed(root: &Path, command: &str) {
+    let (verdict, reason) = decision(root, root, command);
+    assert_eq!(verdict, GuardDecision::Allow, "{command}: {reason}");
+}
+
+fn assert_denied(root: &Path, cwd: &Path, command: &str, code: &str) {
+    assert_eq!(
+        decision(root, cwd, command),
+        (GuardDecision::Deny, code.into()),
+        "{command}",
+    );
+}
+
+fn worktree() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn installed_runner() -> tempfile::TempDir {
+    let temp = worktree();
+    let bins = temp.path().join("node_modules/.bin");
+    fs::create_dir_all(&bins).unwrap();
+    fs::write(bins.join("vitest"), "").unwrap();
+    temp
+}
+
+macro_rules! allowed_cases {
+    ($fixture:ident; $($name:ident => $command:expr),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let temp = $fixture();
+                assert_allowed(temp.path(), $command);
+            }
+        )+
+    };
+}
+
+allowed_cases!(installed_runner;
+    npm_install => "npm install",
+    npm_i => "npm i",
+    npm_ci => "npm ci",
+    npm_exec_local => "npm exec vitest run",
+    npm_exec_separator => "npm exec -- vitest run --reporter=dot",
+    pnpm_install => "pnpm install",
+    pnpm_frozen_install => "pnpm install --frozen-lockfile",
+    pnpm_i => "pnpm i",
+    pnpm_ci => "pnpm ci",
+    pnpm_exec_local => "pnpm exec vitest run",
+    yarn_install => "yarn install",
+    yarn_i => "yarn i",
+    yarn_ci => "yarn ci",
+    yarn_exec_local => "yarn exec vitest run",
+);
+
+allowed_cases!(worktree;
+    git_tag_bare => "git tag",
+    git_tag_short_list => "git tag -l",
+    git_tag_long_list => "git tag --list",
+    git_tag_list_pattern => "git tag --list 'v*'",
+    git_ls_remote => "git ls-remote",
+    git_worktree_list => "git worktree list",
+    git_archive_stdout => "git archive HEAD",
+    git_archive_short_output => "git archive -o release.tar HEAD",
+    git_archive_attached_output => "git archive --output='my release.tar' HEAD",
+    git_tag_local => "git tag v1",
+    git_tag_annotated => "git tag -a v1 -m release",
+    get_item => "Get-Item .",
+    get_item_property => "Get-ItemProperty .",
+    get_ps_drive => "Get-PSDrive",
+    split_path => "Split-Path .",
+    join_path => "Join-Path . child",
+    get_acl => "Get-Acl .",
+    measure_object => "Measure-Object",
+    rg_filtered_file_listing => "rg --files --hidden -g NOW.md",
+    rg_attached_file_filter => "rg --files --hidden --glob=NOW.md",
+);
+
+#[test]
+fn test_path_parent_is_a_read() {
+    let temp = worktree();
+    let root = temp
+        .path()
+        .join(".hive-manager/worktrees/12345678-1234-1234-1234-123456789abc/primary");
+    fs::create_dir_all(&root).unwrap();
+    assert_allowed(&root, "Test-Path ..");
+}
+
+#[test]
+fn resolve_path_protected_directory_is_a_read() {
+    let temp = worktree();
+    let root = temp.path();
+    let protected = root.join(".hive-manager/12345678-1234-1234-1234-123456789abc/data");
+    fs::create_dir_all(&protected).unwrap();
+    assert_allowed(root, &format!("Resolve-Path '{}'", protected.display()));
+}
+
+#[test]
+fn environment_provider_test_records_only_the_shell_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("guard-state");
+    let root = temp.path().join("worktree");
+    fs::create_dir(&root).unwrap();
+    super::provision(&state, "fixture-worker-1", Some(&root)).unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "PowerShell",
+        "cwd": root,
+        "tool_input": { "command": "Test-Path Env:HIVE_AGENT_TOKEN" },
+    }))
+    .unwrap();
+    let decision = super::run_fixture("claude", &state, "fixture", "fixture-worker-1", &payload);
+    let ledger = fs::read_to_string(state.join("judgments").join(super::ledger::LEDGER_FILE))
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+    assert_eq!(row["input_summary"], "shell command");
+    assert!(!ledger.contains("HIVE_AGENT_TOKEN"));
+    assert_eq!(decision, GuardDecision::Allow);
+}
+
+fn worktree_python() -> tempfile::TempDir {
+    let temp = worktree();
+    let scripts = temp.path().join(".venv/Scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("python.exe"), "").unwrap();
+    temp
+}
+
+#[test]
+fn worktree_python_direct() {
+    let temp = worktree_python();
+    let command = if cfg!(windows) {
+        r".venv\Scripts\python.exe -m pytest"
+    } else {
+        "./.venv/Scripts/python.exe -m pytest"
+    };
+    assert_allowed(temp.path(), command);
+}
+
+#[test]
+fn worktree_python_call_operator() {
+    let temp = worktree_python();
+    let command = if cfg!(windows) {
+        r"& .\.venv\Scripts\python.exe -m pytest"
+    } else {
+        "& ./.venv/Scripts/python.exe -m pytest"
+    };
+    assert_allowed(temp.path(), command);
+}
+
+#[test]
+fn worktree_python_quoted_absolute_path() {
+    let temp = worktree_python();
+    let executable = temp.path().join(".venv/Scripts/python.exe").canonicalize().unwrap();
+    assert_allowed(temp.path(), &format!("& '{}' -m pytest", executable.display()));
+}
+
+#[test]
+fn package_operands_external_tools_and_root_overrides_stay_ambiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worktree");
+    fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    fs::write(root.join("node_modules/.bin/vitest"), "").unwrap();
+    fs::write(root.join("node_modules/.bin/unknown-tool"), "").unwrap();
+    for command in [
+        "npm install 'test-fixture'", "pnpm i test-fixture", "yarn install -- test-fixture",
+        "npm add test-fixture", "pnpm remove test-fixture", "yarn add test-fixture",
+        "npm exec jest", "pnpm exec unknown-tool", "yarn exec unknown-tool",
+        "npm exec --package=test-fixture vitest", "npm install --prefix=..",
+        "pnpm install -C ..", "yarn install --cwd='..'", "npm install --global",
+        "npm exec vitest --prefix=..", "npm exec vitest --pack=test-fixture",
+        "npm ci test-fixture",
+    ] {
+        assert_denied(&root, &root, command, "command_ambiguous");
+    }
+    assert_denied(&root, temp.path(), "npm install", "command_ambiguous");
+}
+
+#[test]
+fn git_archive_outputs_outside_the_worktree_and_opaque_verbs_stay_ambiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("cells/worktree");
+    fs::create_dir_all(&root).unwrap();
+    for command in [
+        "git archive -o ../../outside.tar HEAD", "git archive --output='../../outside.tar' HEAD",
+        "git -C ../.. archive -o outside.tar HEAD", "git archive HEAD > '../../outside.tar'",
+        "git archive --remote=origin HEAD", "git ls-remote --upload-pack=unknown-tool origin",
+        "git archive HEAD $archive_options", "git ls-remote --upl=unknown-tool origin",
+        "git archive --output=release[1].tar HEAD",
+        "git tag -d v1", "git tag --list -d v1", "git worktree add ../new", "git worktree prune",
+        "git worktree move ../old ../new", "git worktree remove ../old",
+    ] {
+        assert_denied(&root, &root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn explicit_archive_output_is_inspected_as_a_write() {
+    let temp = worktree();
+    assert_denied(
+        temp.path(),
+        temp.path(),
+        "git archive --output=guard-state HEAD",
+        "protected_guard_state",
+    );
+}
+
+#[test]
+fn tag_creation_does_not_admit_protected_pushes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let git = root.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs/heads")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(git.join("refs/heads/main"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+    fs::write(git.join("config"), "[remote \"origin\"]\n\turl = https://example.invalid/repo\n").unwrap();
+    let global = root.join("git-global");
+    fs::write(&global, "").unwrap();
+    super::git_push::with_fixture_config(&global, || {
+        assert_denied(root, root, "git tag v1; git push origin HEAD:main", "protected_git_push");
+    });
+}
+
+#[test]
+fn powershell_read_cmdlets_keep_protected_writes_and_aliases_denied() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert_denied(
+        root, root,
+        "Test-Path './guard-state'; Set-Content -LiteralPath './guard-state/entry' -Value fixture",
+        "protected_guard_state",
+    );
+    for command in ["gi .", "gp .", "rvpa .", "tp ."] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+    for command in ["Test-Path (Join-Path . fixture)", "Measure-Object -Property { Write-Output fixture }"] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+    assert_denied(root, root, "Get-Item './.ssh'", "credential_path");
+}
+
+#[test]
+fn python_paths_require_both_requested_and_resolved_worktree_containment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worktree");
+    let outside = temp.path().join("outside");
+    let inside_scripts = root.join("scripts");
+    let outside_scripts = outside.join("scripts");
+    fs::create_dir_all(&inside_scripts).unwrap();
+    fs::create_dir_all(&outside_scripts).unwrap();
+    fs::write(inside_scripts.join("python.exe"), "").unwrap();
+    fs::write(outside_scripts.join("python.exe"), "").unwrap();
+    fs::write(root.join("node.exe"), "").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_scripts, root.join("linked-python")).unwrap();
+        std::os::unix::fs::symlink(&inside_scripts, outside.join("linked-python")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let powershell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        for (parent, target) in [(&root, &outside_scripts), (&outside, &inside_scripts)] {
+            let junction = std::process::Command::new(&powershell)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "New-Item -ItemType Junction -Path $env:HIVE_FIXTURE_JUNCTION_LINK -Value $env:HIVE_FIXTURE_JUNCTION_TARGET -ErrorAction Stop",
+                ])
+                .env("HIVE_FIXTURE_JUNCTION_LINK", parent.join("linked-python"))
+                .env("HIVE_FIXTURE_JUNCTION_TARGET", target)
+                .output()
+                .unwrap();
+            assert!(junction.status.success(), "{junction:?}");
+        }
+    }
+    assert_eq!(
+        root.join("linked-python").canonicalize().unwrap(),
+        outside_scripts.canonicalize().unwrap(),
+    );
+    assert_eq!(
+        outside.join("linked-python").canonicalize().unwrap(),
+        inside_scripts.canonicalize().unwrap(),
+    );
+    for command in [
+        "../outside/scripts/python.exe -m pytest",
+        "& './linked-python/python.exe' -m pytest",
+        "& '../outside/linked-python/python.exe' -m pytest",
+        "./node.exe scripts/test.js",
+        "./missing/python.exe -m pytest",
+        "git archive -o linked-python/release.tar HEAD",
+    ] {
+        assert_denied(&root, &root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn rg_listing_does_not_admit_searches_or_arbitrary_traversal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for command in [
+        "rg --hidden -g NOW.md text", "rg --files --hidden -g NOW.md ..",
+        "rg --files --hidden --follow -g NOW.md", "rg --files --hidden -g '../NOW.md'",
+    ] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn ambiguity_requests_a_gate_and_names_the_rejected_segment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let error = match decide(root, root, "pwd; unknown-tool denied-segment; pwd") {
+        Ok(_) => panic!("unrecognized command was admitted"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "command_ambiguous");
+    let message = error.message.unwrap();
+    assert!(message.contains("GATE REQUEST"), "{message}");
+    assert!(message.contains("unknown-tool denied-segment"));
+    assert!(!message.contains("pwd"));
+}

@@ -1,6 +1,6 @@
 //! Explicitly classified shell operations. Protected policy rules run first.
 
-use super::{executable, SeatContext, Segment};
+use super::{executable, SeatContext, SeatState, Segment, Target};
 use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -101,13 +101,56 @@ pub(super) fn classify(
         | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location" => {
             true
         }
-        _ => false,
+        _ => powershell_read_cmdlet(program) && args.iter().all(|arg| literal_argument(arg)),
     };
     if inspected {
         Kind::Inspected
     } else {
         Kind::Opaque
     }
+}
+
+pub(super) fn powershell_read_cmdlet(program: &str) -> bool {
+    matches!(
+        program,
+        "test-path"
+            | "resolve-path"
+            | "get-item"
+            | "get-itemproperty"
+            | "get-psdrive"
+            | "split-path"
+            | "join-path"
+            | "get-acl"
+            | "measure-object"
+    )
+}
+
+fn literal_argument(arg: &str) -> bool {
+    !arg.contains(['$', '%', '{', '}', '(', ')', '\u{0060}'])
+}
+
+pub(super) fn command_context_allowed(
+    segment: &Segment,
+    raw: &str,
+    cwd: &Path,
+    seat: &SeatState,
+) -> bool {
+    if segment.has_program_path() {
+        return worktree_python(segment, raw, cwd, seat);
+    }
+    !segment.rg_file_listing()
+        || Target::new(".", cwd, seat).is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+}
+
+fn worktree_python(segment: &Segment, raw: &str, cwd: &Path, seat: &SeatState) -> bool {
+    matches!(segment.program(), "python" | "python3" | "py")
+        && segment.command_args().all(literal_argument)
+        && !raw.starts_with('~')
+        && !raw.contains(['[', ']'])
+        && (cfg!(windows) || !raw.contains('\\'))
+        && Target::new(raw, cwd, seat).is_ok_and(|target| {
+            target.inside(seat.worktree.as_deref()) && target.resolved().is_some_and(Path::is_file)
+        })
 }
 
 fn github(args: &[&str]) -> bool {
@@ -143,11 +186,19 @@ fn github_api_read(options: &[&str]) -> bool {
 }
 
 fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
+    let package_args;
+    let args = if matches!(program, "npm" | "pnpm" | "yarn") {
+        package_args =
+            super::options::without_redirections(args.iter().copied()).collect::<Vec<_>>();
+        package_args.as_slice()
+    } else {
+        args
+    };
     let verb = args.first().copied();
     let supported = match program {
-        "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test" | "ci")),
+        "npm" | "pnpm" | "yarn" => package_manager(args, cwd),
         "node" | "tsx" | "ts-node" => node_script(args),
-        "npx" => npx_runner(args, cwd),
+        "npx" => local_node_runner(args, cwd, false),
         "cargo" => matches!(verb, Some("build" | "test" | "check" | "clippy" | "fmt")),
         "python" | "python3" | "py" => python(args),
         "judge" => judge(args),
@@ -178,6 +229,25 @@ fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
             .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
     });
     Some(supported && !changes_root)
+}
+
+fn package_manager(args: &[&str], cwd: &Path) -> bool {
+    match args {
+        ["run" | "run-script" | "test", ..] => true,
+        ["install" | "i" | "ci", options @ ..] => options.iter().all(|option| {
+            matches!(
+                *option,
+                "--ignore-scripts" | "--frozen-lockfile" | "--immutable" | "--immutable-cache"
+                    | "--prefer-offline" | "--offline" | "--no-audit" | "--no-fund"
+                    | "--no-progress" | "--legacy-peer-deps" | "--strict-peer-dependencies"
+                    | "--production" | "--no-save" | "--silent" | "--quiet"
+                    | "--include=dev" | "--include=prod" | "--include=peer" | "--include=optional"
+                    | "--omit=dev" | "--omit=prod" | "--omit=peer" | "--omit=optional"
+            )
+        }),
+        ["exec", options @ ..] => local_node_runner(options, cwd, true),
+        _ => false,
+    }
 }
 
 pub(in crate::guard) fn safe_worktree_relative_script(script: &str) -> bool {
@@ -286,7 +356,7 @@ fn local_node_bin_exists(cwd: &Path, tool: &str) -> bool {
     false
 }
 
-fn npx_runner(args: &[&str], cwd: &Path) -> bool {
+fn local_node_runner(args: &[&str], cwd: &Path, exec: bool) -> bool {
     const LOCAL_RUNNERS: &[&str] = &[
         "vitest",
         "jest",
@@ -315,11 +385,17 @@ fn npx_runner(args: &[&str], cwd: &Path) -> bool {
         "typedoc",
     ];
     let mut index = 0;
+    let mut separated = false;
     while let Some(&arg) = args.get(index) {
         if !arg.starts_with('-') {
             break;
         }
         match arg {
+            "--" if exec => {
+                index += 1;
+                separated = true;
+                break;
+            }
             "--no-install" | "--no" | "-q" | "--quiet" | "--offline" | "--prefer-offline" => {
                 index += 1;
             }
@@ -350,6 +426,15 @@ fn npx_runner(args: &[&str], cwd: &Path) -> bool {
         return false;
     }
     let rest = &args[index + 1..];
+    // npm exec can interpret options after the runner as npm options unless
+    // a separator precedes it. Keep abbreviated package/config switches out.
+    if exec
+        && rest
+            .iter()
+            .any(|arg| !literal_argument(arg) || !separated && arg.starts_with('-'))
+    {
+        return false;
+    }
     if rest.iter().any(|arg| {
         matches!(*arg, "-c" | "--call" | "-p" | "--package" | "-y" | "--yes")
             || arg.starts_with("--package=")

@@ -172,7 +172,7 @@ fn curl_attached_path_operand(word: &str) -> Option<(&str, Access, bool)> {
 
 pub(super) fn path_operands<'a>(
     segment: &'a Segment,
-    git: Option<&super::GitCommand<'_>>,
+    git: Option<&super::GitCommand<'a>>,
     arguments: bool,
 ) -> impl Iterator<Item = PathOperand<'a>> {
     let first = segment.program_index().unwrap_or(0);
@@ -253,6 +253,19 @@ pub(super) fn path_operands<'a>(
             }))
         })
         .flatten()
+        .chain(
+            git.filter(|_| arguments)
+                .and_then(super::GitCommand::archive_output)
+                .flatten()
+                .map(|spelling| PathOperand {
+                    spelling,
+                    access: Access::Write,
+                    required: true,
+                    redirected: false,
+                    top_pathspec: false,
+                    opaque_pathspec: false,
+                }),
+        )
 }
 
 fn plain_top_pathspec(word: &str) -> bool {
@@ -308,6 +321,27 @@ pub(super) fn search_sources<'a>(
     piped: bool,
 ) -> Option<Result<Vec<&'a str>, ()>> {
     matches!(program, "rg" | "grep" | "select-string").then(|| bounded_search(program, args, piped))
+}
+
+pub(super) fn rg_file_listing<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    // File-name listing with a literal basename is distinct from bounded text
+    // search. Use the default root and keep config, follow and preprocessor out.
+    if args.next() != Some("--files") || args.next() != Some("--hidden") {
+        return false;
+    }
+    let filter = match args.next() {
+        Some("-g" | "--glob") => args.next(),
+        Some(option) => option.strip_prefix("--glob="),
+        None => None,
+    };
+    args.next().is_none()
+        && !search_has_external_options("rg")
+        && filter.is_some_and(|filter| {
+            filter.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && filter
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
 }
 
 fn bounded_search<'a>(
