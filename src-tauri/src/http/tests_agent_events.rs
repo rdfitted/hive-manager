@@ -45,6 +45,7 @@ pub(super) fn setup() -> (tempfile::TempDir, Arc<AppState>, axum::Router) {
     // initializes and attaches its default registry immediately.
     let state = Arc::new(AppState {
         pending_approvals: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        frozen_message_queue: crate::http::state::FrozenQueueStore::default(),
         config: Arc::new(tokio::sync::RwLock::new(storage.load_config().unwrap())),
         pty_manager: pty,
         session_controller: controller,

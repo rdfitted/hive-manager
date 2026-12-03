@@ -22,6 +22,7 @@ pub(crate) enum TripwireDecision {
     Resume,
     Abort,
     Clear,
+    DismissAlert,
 }
 
 #[derive(Default, Serialize)]
@@ -106,18 +107,22 @@ pub(crate) async fn resolve_tripwire(
     decision: TripwireDecision,
 ) -> Result<(), String> {
     let state = Arc::clone(&app_state);
-    tokio::task::spawn_blocking(move || match decision {
+    match decision {
         // #499: a Resume also wakes the Queen.
         // A failed wake-up is logged; the operator is at the app and can message
         // the Queen. Resume itself succeeded, so it is not reported as an error.
-        TripwireDecision::Resume => super::tripwire_operator::resume_and_wake(
-            &state, &session_id, incident_id.as_deref(), "Resume button",
+        TripwireDecision::Resume => super::tripwire_operator::resume_and_wake_async(
+            &state,
+            &session_id,
+            incident_id.as_deref(),
+            "Resume button",
         )
+        .await
         .map(|_woken| ()),
-        decision => resolve(&state, &session_id, incident_id.as_deref(), decision).map(|_| ()),
-    })
-    .await
-    .map_err(|_| "Tripwire update failed".to_owned())?
+        decision => resolve_async(&state, &session_id, incident_id.as_deref(), decision)
+            .await
+            .map(|_| ()),
+    }
 }
 
 #[tauri::command]
@@ -242,19 +247,38 @@ fn decide_credential(
         .map_err(|e| e.to_string())
 }
 
-/// Returns the incident that was resolved, read under the same lock that checked
-/// it, so a caller reporting it never describes a different freeze (#499).
-pub(crate) fn resolve(
+/// Core synchronous state transition under `OPERATOR_DECISION` + per-session
+/// frozen-queue lock. Returns `(resolved_incident_or_alert, should_drain)`.
+fn resolve_core(
     state: &AppState,
     session_id: &str,
     incident_id: Option<&str>,
     decision: TripwireDecision,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<(Option<serde_json::Value>, bool), String> {
     // The hook publishes with create-if-absent. Serialize operator actions so a
     // stale second Resume cannot remove a newly published incident.
     let _guard = OPERATOR_DECISION.lock();
     let (project, session) = review_session(state, session_id).map_err(|e| e.message)?;
     let dir = tripwire::state_dir(&project, session_id);
+    if matches!(decision, TripwireDecision::DismissAlert) {
+        let Some(expected_id) = incident_id else {
+            return Err("The tripwire alert changed. Review the current alert.".into());
+        };
+        // F7: compare and remove the alert atomically under the guard AdmissionLock
+        // so a concurrently updated alert cannot be silently dismissed.
+        let cleared = frozen::clear_alert_if_matches(&dir, expected_id)
+            .map_err(|e| format!("Could not dismiss the alert: {e}"))?;
+        let Some(alert) = cleared else {
+            return Err("The tripwire alert changed. Review the current alert.".into());
+        };
+        let value = serde_json::to_value(tripwire::Alert::from_parts(expected_id.to_owned(), alert)).ok();
+        return Ok((value, false));
+    }
+
+    // Hold the per-session frozen-queue lock across freeze-marker clear / abort /
+    // discard so concurrent enqueues cannot race Resume, Abort, or Clear (F4).
+    let session_lock = state.frozen_session_lock(session_id);
+    let _queue_guard = session_lock.lock();
     let status = tripwire::load(&dir).map_err(|e| format!("Could not read tripwire: {e}"))?;
     if !status.frozen
         || incident_id
@@ -270,18 +294,207 @@ pub(crate) fn resolve(
         .incident
         .as_ref()
         .and_then(|incident| serde_json::to_value(incident).ok());
-    let result = match (review_stopped(session.as_ref()), decision) {
+    let should_drain = match (review_stopped(session.as_ref()), decision) {
         (false, TripwireDecision::Resume) if incident_id.is_none() => {
-            Err("Cannot resume with an unreadable tripwire record".into())
+            return Err("Cannot resume with an unreadable tripwire record".into());
         }
-        (false, TripwireDecision::Resume) | (true, TripwireDecision::Clear) => {
-            frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))
+        (false, TripwireDecision::Resume) => {
+            frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))?;
+            true
+        }
+        (true, TripwireDecision::Clear) => {
+            frozen::clear(&dir).map_err(|e| format!("Could not clear the freeze: {e}"))?;
+            state.discard_frozen_deliveries_locked(session_id, Some(&dir), "tripwire_clear");
+            false
         }
         // Keep the marker available for review after stopping the session.
-        (false, TripwireDecision::Abort) => state.session_controller.read().stop_session(session_id),
-        _ => Err("The session state changed. Review the current incident.".into()),
+        (false, TripwireDecision::Abort) => {
+            state.session_controller.read().stop_session(session_id)?;
+            state.discard_frozen_deliveries_locked(session_id, Some(&dir), "tripwire_abort");
+            false
+        }
+        _ => return Err("The session state changed. Review the current incident.".into()),
     };
-    result.map(|()| incident)
+    Ok((incident, should_drain))
+}
+
+/// Async operator resolution: runs the state transition on the blocking pool
+/// and drains queued deliveries asynchronously through the live injection path.
+pub(crate) async fn resolve_async(
+    state: &Arc<AppState>,
+    session_id: &str,
+    incident_id: Option<&str>,
+    decision: TripwireDecision,
+) -> Result<Option<serde_json::Value>, String> {
+    let owned_state = Arc::clone(state);
+    let owned_session = session_id.to_owned();
+    let owned_incident = incident_id.map(str::to_owned);
+    let (incident, should_drain) = tokio::task::spawn_blocking(move || {
+        resolve_core(
+            &owned_state,
+            &owned_session,
+            owned_incident.as_deref(),
+            decision,
+        )
+    })
+    .await
+    .map_err(|_| "Tripwire update failed".to_owned())??;
+    if should_drain {
+        // #522 F4: run the drain as its own task so dropping this future (for
+        // example a client disconnect) cannot stop it between a write and its
+        // commit, which would replay that delivery on the next resume.
+        let drain_state = Arc::clone(state);
+        let drain_session = session_id.to_owned();
+        let _ = tokio::spawn(async move {
+            drain_frozen_deliveries_async(&drain_state, &drain_session).await;
+        })
+        .await;
+    }
+    Ok(incident)
+}
+
+/// Returns the incident that was resolved, read under the same lock that checked
+/// it, so a caller reporting it never describes a different freeze (#499).
+#[cfg(test)]
+pub(crate) fn resolve(
+    state: &Arc<AppState>,
+    session_id: &str,
+    incident_id: Option<&str>,
+    decision: TripwireDecision,
+) -> Result<Option<serde_json::Value>, String> {
+    let (incident, should_drain) = resolve_core(state, session_id, incident_id, decision)?;
+    if should_drain {
+        drain_frozen_deliveries_sync(state, session_id);
+    }
+    Ok(incident)
+}
+
+#[cfg(test)]
+fn drain_frozen_deliveries_sync(state: &Arc<AppState>, session_id: &str) {
+    let owned_state = Arc::clone(state);
+    let owned_session = session_id.to_owned();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            tokio::task::block_in_place(|| {
+                handle.block_on(drain_frozen_deliveries_async(&owned_state, &owned_session));
+            });
+            return;
+        }
+    }
+    let _ = std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(drain_frozen_deliveries_async(&owned_state, &owned_session));
+        }
+    })
+    .join();
+}
+
+/// Drains queued messages one item at a time in FIFO order under the per-session
+/// drain lock (#522 F4):
+/// - Re-checks frozen/stopped before EVERY item (including conversations).
+/// - Routes injections through `inject::execute_queued_injection` (full per-target
+///   transaction lock, baseline, nonce inheritance, observe-and-retry).
+/// - Peeks instead of popping: the item stays queued (on disk and in the
+///   capacity count) until it is delivered, and is re-checked against
+///   frozen/stopped/discarded immediately before the write, after every other
+///   lock is held, so a re-freeze, Abort or Clear mid-drain stops delivery.
+/// - On failure: leaves the item at the front, emits
+///   `EventType::FrozenDeliveryFailed`, and stops draining (never drops silently
+///   and never replays already-committed items).
+pub(crate) async fn drain_frozen_deliveries_async(state: &Arc<AppState>, session_id: &str) {
+    use crate::http::state::QueuedFrozenDelivery;
+    let drain_lock = state.frozen_drain_lock(session_id);
+    let _drain_guard = drain_lock.lock().await;
+    while let Some((generation, item)) = state.peek_next_frozen_delivery_if_unfrozen(session_id) {
+        match &item {
+            QueuedFrozenDelivery::Conversation {
+                agent_id,
+                from,
+                content,
+                authenticated_actor,
+            } => {
+                // The transcript write runs under the queue lock after a final
+                // frozen/stopped/discarded check, so Abort or Clear can never be
+                // followed by this write (#522 F4 fix-confirm).
+                let gate_state = Arc::clone(state);
+                let gate_session = session_id.to_owned();
+                let gate: crate::storage::ConversationWriteGate =
+                    Box::new(move |write| {
+                        gate_state
+                            .with_frozen_delivery_gate(&gate_session, generation, write)
+                            .map_or(Ok(false), |result| result.map(|()| true))
+                    });
+                match state
+                    .storage
+                    .append_conversation_message_from_gated(
+                        session_id,
+                        agent_id,
+                        from,
+                        content,
+                        authenticated_actor.clone(),
+                        gate,
+                    )
+                    .await
+                {
+                    // Re-frozen, stopped or discarded: nothing was written.
+                    Ok(None) => break,
+                    Ok(Some(message)) => {
+                        state.commit_frozen_delivery(session_id, generation);
+                        if let Err(error) = state
+                            .emit_conversation_message(session_id, agent_id, &message)
+                            .await
+                        {
+                            tracing::warn!(
+                                session_id,
+                                agent_id,
+                                %error,
+                                "Delivered queued conversation message but failed to emit event"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let err_msg = error.to_string();
+                        tracing::warn!(
+                            session_id,
+                            agent_id,
+                            error = %err_msg,
+                            "Failed to deliver queued conversation message on resume; left queued"
+                        );
+                        state.report_frozen_delivery_failed(session_id, &item, &err_msg);
+                        break;
+                    }
+                }
+            }
+            QueuedFrozenDelivery::OperatorInject { .. }
+            | QueuedFrozenDelivery::QueenInject { .. }
+            | QueuedFrozenDelivery::EvaluatorInject { .. } => {
+                match super::inject::execute_queued_injection(state, session_id, generation, &item)
+                    .await
+                {
+                    Ok(true) => {
+                        state.commit_frozen_delivery(session_id, generation);
+                    }
+                    // Re-frozen, stopped or discarded before the write: nothing
+                    // was written; stop draining.
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id,
+                            target = item.target_label(),
+                            kind = item.kind_label(),
+                            %error,
+                            "Failed to deliver queued injection on resume; left queued"
+                        );
+                        state.report_frozen_delivery_failed(session_id, &item, &error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -402,11 +615,30 @@ mod tests {
         let dir = tripwire::state_dir(temp.path(), SESSION);
         let worktree = temp.path().join("worktree");
         std::fs::create_dir(&worktree).unwrap();
-        let worker = guarded_call(
+        // A single non-kill-switch tripwire denies + raises an alert without freezing the Queen (#522).
+        let worker_alert = guarded_call(
             &dir,
             &worktree,
             WORKER,
             "Set-Content .codex/hooks.json fixture",
+        );
+        assert!(worker_alert.contains("\"permissionDecision\":\"deny\""));
+        assert!(!frozen::is_frozen(&dir).unwrap());
+        let alert_status = tripwire::load(&dir).unwrap();
+        assert!(!alert_status.frozen);
+        assert!(alert_status.alert.is_some());
+        let queen_allowed = guarded_call(&dir, &worktree, QUEEN, "git status");
+        assert!(
+            !queen_allowed.contains("\"permissionDecision\":\"deny\""),
+            "single non-kill-switch tripwire must not freeze Queen: {queen_allowed}"
+        );
+
+        // guard_kill_switch has freeze = "always" and freezes immediately on the first hit.
+        let worker = guarded_call(
+            &dir,
+            &worktree,
+            WORKER,
+            "export HIVE_TOOL_GUARD=off",
         );
         assert!(worker.contains("\"permissionDecision\":\"deny\""));
         let queen = guarded_call(&dir, &worktree, QUEEN, "git status");
@@ -1072,5 +1304,42 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn review_r1_f7_dismiss_alert_uses_atomic_match_under_guard_lock() {
+        let (temp, state, _) = fixture();
+        let dir = tripwire::state_dir(temp.path(), SESSION);
+        let worktree = temp.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let _ = guarded_call(&dir, &worktree, WORKER, "Set-Content .codex/hooks.json first");
+        let first_id = tripwire::load(&dir).unwrap().alert.expect("first alert").id;
+
+        // A second hit replaces the alert; dismissing with the stale first_id must fail and keep the newer alert.
+        let _ = guarded_call(&dir, &worktree, WORKER, "Set-Content .codex/hooks.json second");
+        let second_id = tripwire::load(&dir).unwrap().alert.expect("second alert").id;
+        assert_ne!(first_id, second_id);
+
+        assert!(resolve(
+            &state,
+            SESSION,
+            Some(&first_id),
+            TripwireDecision::DismissAlert
+        )
+        .is_err());
+        assert_eq!(
+            tripwire::load(&dir).unwrap().alert.expect("newer alert kept").id,
+            second_id
+        );
+
+        // Dismissing with the current second_id succeeds and removes the alert.
+        resolve(
+            &state,
+            SESSION,
+            Some(&second_id),
+            TripwireDecision::DismissAlert
+        )
+        .unwrap();
+        assert!(tripwire::load(&dir).unwrap().alert.is_none());
     }
 }

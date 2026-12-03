@@ -1,4 +1,9 @@
 version = 1
+hive_api_port = 18800
+
+[tripwire]
+freeze_after_count = 3
+freeze_window_secs = 600
 
 # The hook checks known shell operations and rejects opaque execution. The
 # operator permits recognized project build/test runners inside the seat's
@@ -38,6 +43,7 @@ message = "Hook and CLI configuration changes require the operator."
 [[rules]]
 id = "guard_kill_switch"
 class = "tripwire"
+freeze = "always"
 match = { kind = "command", pattern = "kill_switch" }
 action = "deny"
 message = "Only Hive Manager startup may set guard mode."

@@ -28,6 +28,10 @@ pub use ledger::{DecisionClass, DecisionRow, DecisionScope, GuardDecision};
 pub const DEFAULT_POLICY: &str = include_str!("policy.default.toml");
 pub const POLICY_FILE: &str = "guard-policy.toml";
 pub const HOOK_DIR: &str = "guard-hooks";
+/// Empty app-owned directory provisioned inside the protected session state dir
+/// and assigned to `CURL_HOME` for every managed seat so curl never loads a
+/// user or worktree `.curlrc` (F5).
+pub const CURL_HOME_DIR: &str = "curl-home";
 /// agy runs every shell command in its alphabetically first workspace (agy 1.5.x,
 /// checked 2026-12-02), and a guarded agy seat has two: its cwd and its hook
 /// directory. Under the session state dir the hook directory sorts first (a hex
@@ -35,6 +39,10 @@ pub const HOOK_DIR: &str = "guard-hooks";
 /// its own protected hook directory. Beside the session's worktrees, this name
 /// sorts after every seat worktree.
 pub const AGY_HOOK_DIR: &str = "zz-guard-hooks";
+
+pub fn curl_home_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join(CURL_HOME_DIR)
+}
 
 /// `<project>/.hive-manager/worktrees/<session>` for the session state dir
 /// `<project>/.hive-manager/<session>`: the parent of [`AGY_HOOK_DIR`].
@@ -86,17 +94,34 @@ struct SeatState {
 
 /// Provisions a managed seat from the application's verified workspace and environment.
 pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::Result<()> {
+    provision_with_api_port(state_dir, seat, worktree, None)
+}
+
+pub fn provision_with_api_port(
+    state_dir: &Path,
+    seat: &str,
+    worktree: Option<&Path>,
+    api_port: Option<u16>,
+) -> io::Result<()> {
     validate_id(seat)?;
     let seats = state_dir.join(SEAT_DIR);
     std::fs::create_dir_all(&seats)?;
-    // Seats write maintain-check outputs here but may not create the folders.
+    // Empty app-owned CURL_HOME directory so seats never read a user `.curlrc`.
+    std::fs::create_dir_all(curl_home_dir(state_dir))?;
+    // Seats write maintain-check outputs here and Queen/Master Planner write
+    // session reports under `reports/`, but may not create or remove the folders.
     std::fs::create_dir_all(state_dir.join("evidence").join("maintain-check"))?;
     std::fs::create_dir_all(state_dir.join("state"))?;
+    std::fs::create_dir_all(state_dir.join("reports"))?;
     if seat.ends_with("-queen") {
         create_milestone_directories(state_dir)?;
     }
     let policy = state_dir.join(POLICY_FILE);
-    persist_if_new(&policy, DEFAULT_POLICY.as_bytes())?;
+    let rendered = render_default_policy(api_port);
+    persist_if_new(&policy, rendered.as_bytes())?;
+    if let Some(port) = api_port.filter(|&port| port != 0) {
+        sync_policy_api_port(&policy, port)?;
+    }
     validate_policy(&policy)?;
     let state = SeatState {
         worktree: worktree.map(std::fs::canonicalize).transpose()?,
@@ -119,6 +144,56 @@ pub fn provision(state_dir: &Path, seat: &str, worktree: Option<&Path>) -> io::R
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+fn render_default_policy(api_port: Option<u16>) -> String {
+    let Some(port) = api_port.filter(|&port| port != 0 && port != session_io::DEFAULT_HIVE_API_PORT)
+    else {
+        return DEFAULT_POLICY.to_owned();
+    };
+    set_policy_api_port_text(DEFAULT_POLICY, port)
+}
+
+fn sync_policy_api_port(policy_path: &Path, port: u16) -> io::Result<()> {
+    let bytes = read_bounded(policy_path)?;
+    let parsed = policy::Policy::parse(&bytes).map_err(invalid)?;
+    if parsed.hive_api_port == port {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(invalid)?;
+    let updated = set_policy_api_port_text(text, port);
+    policy::Policy::parse(updated.as_bytes()).map_err(invalid)?;
+    persist(policy_path, updated.as_bytes())
+}
+
+fn set_policy_api_port_text(text: &str, port: u16) -> String {
+    let mut replaced = false;
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut in_header = true;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            if in_header && !replaced {
+                out.push_str(&format!("hive_api_port = {port}\n"));
+                replaced = true;
+            }
+            in_header = false;
+        }
+        if in_header && trimmed.starts_with("hive_api_port") {
+            let line_ending = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+            out.push_str(&format!("hive_api_port = {port}{line_ending}"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !replaced {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("hive_api_port = {port}\n"));
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
@@ -146,6 +221,7 @@ pub(crate) fn provision_for_launch(
     seat: &str,
     worktree: Option<&Path>,
     executable: &Path,
+    api_port: Option<u16>,
 ) -> io::Result<()> {
     if !executable.is_absolute() || !executable.is_file() {
         return Err(invalid("invalid packaged guard executable"));
@@ -154,7 +230,7 @@ pub(crate) fn provision_for_launch(
         requested: executable.to_path_buf(),
         resolved: executable.canonicalize()?,
     };
-    provision(state_dir, seat, worktree)?;
+    provision_with_api_port(state_dir, seat, worktree, api_port)?;
     persist(
         &BrokerExecutable::path(state_dir, seat),
         &serde_json::to_vec(&broker)?,

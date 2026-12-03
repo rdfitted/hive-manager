@@ -297,9 +297,21 @@ fn agy_trust_args(
             };
             workspaces.clone_from(existing);
         }
-        workspaces.push(serde_json::json!(root));
-    }
-    if let Some(cwd) = trusted_cwd {
+        if let Some(cwd) = trusted_cwd {
+            let cwd = cwd.to_string_lossy();
+            if !is_safe_override_path(&cwd) {
+                return Vec::new();
+            }
+            let cwd = serde_json::json!(cwd);
+            if !workspaces.contains(&cwd) {
+                workspaces.push(cwd);
+            }
+        }
+        let root = serde_json::json!(root);
+        if !workspaces.contains(&root) {
+            workspaces.push(root);
+        }
+    } else if let Some(cwd) = trusted_cwd {
         let cwd = cwd.to_string_lossy();
         if !is_safe_override_path(&cwd) {
             return Vec::new();

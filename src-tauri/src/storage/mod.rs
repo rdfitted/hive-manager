@@ -142,7 +142,7 @@ pub fn validate_learning_submission(submission: &LearningSubmission) -> Result<(
 }
 
 mod conversation_proof;
-pub(crate) use conversation_proof::{ConversationAuthor, StoredConversationEntry};
+pub(crate) use conversation_proof::{ConversationAuthor, ConversationWriteGate, StoredConversationEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationMessage {
@@ -588,6 +588,7 @@ impl SessionStorage {
         // Create all subdirectories
         fs::create_dir_all(&session_dir)?;
         fs::create_dir_all(session_dir.join("state"))?;
+        fs::create_dir_all(session_dir.join("reports"))?;
         fs::create_dir_all(session_dir.join("coordination"))?;
         fs::create_dir_all(session_dir.join("prompts"))?;
         fs::create_dir_all(session_dir.join("logs"))?;

@@ -48,6 +48,29 @@ fn agent_identity_env(id: &str, role: &AgentRole) -> Vec<(String, String)> {
     ]
 }
 
+const SEAT_LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+/// Loopback-safety environment for every managed seat (F5):
+/// - `NO_PROXY` / `no_proxy` prevent proxy variables from diverting local Hive API calls.
+/// - `CURL_HOME` points to an empty app-owned directory inside the guarded session state
+///   dir so `curl` never loads a user or worktree `.curlrc`.
+fn seat_local_http_env(state_dir: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("NO_PROXY".to_string(), SEAT_LOCAL_NO_PROXY.to_string()),
+        ("no_proxy".to_string(), SEAT_LOCAL_NO_PROXY.to_string()),
+    ];
+    if let Some(state_dir) = state_dir {
+        let curl_home = crate::guard::curl_home_dir(state_dir);
+        if std::fs::create_dir_all(&curl_home).is_ok() {
+            env.push((
+                "CURL_HOME".to_string(),
+                curl_home.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    env
+}
+
 /// One coalesced run of child output, delivered on the agent's own event name (#289).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PtyOutput {
@@ -735,6 +758,9 @@ impl PtyManager {
         })?;
         let token = Self::new_heartbeat_token();
         identity.push(("HIVE_AGENT_TOKEN".into(), token.clone()));
+        identity.extend(seat_local_http_env(
+            launch.map(ManagedSeatLaunch::state_dir),
+        ));
         let options = crate::transport::codex::CodexOptions::from_pty(
             command,
             args,
@@ -815,6 +841,9 @@ impl PtyManager {
         })?;
         let token = Self::new_heartbeat_token();
         identity.push(("HIVE_AGENT_TOKEN".into(), token.clone()));
+        identity.extend(seat_local_http_env(
+            launch.map(ManagedSeatLaunch::state_dir),
+        ));
         let options = crate::transport::claude::ClaudeOptions::from_pty(
             command,
             args,
@@ -990,8 +1019,12 @@ impl PtyManager {
         args: &[&'a str],
         cwd: Option<&str>,
     ) -> Result<Option<ManagedSeatLaunch<'a>>, PtyError> {
+        let api_port = match self.broker_api_port.load(Ordering::Acquire) {
+            0 => None,
+            port => Some(port),
+        };
         self.guarded_projects.get().map_or(Ok(None), |project_of| {
-            ManagedSeatLaunch::prepare(&**project_of, id, command, args, cwd)
+            ManagedSeatLaunch::prepare(&**project_of, id, command, args, cwd, api_port)
         }).map_err(PtyError::CreateError)
     }
 
@@ -1170,6 +1203,11 @@ impl PtyManager {
         });
         if let Some((_, _, token)) = &credential {
             identity_env.push(("HIVE_AGENT_TOKEN".to_string(), token.clone()));
+            let curl_state_dir = attachment
+                .as_ref()
+                .map(ManagedSeatLaunch::state_dir)
+                .or(state_dir.as_deref());
+            identity_env.extend(seat_local_http_env(curl_state_dir));
         }
         identity_env.extend(crate::adapters::agy_spawn_env(command)); // after the credential
         // Fail at the constructor boundary without changing the shared PTY stub.
@@ -2352,6 +2390,44 @@ mod tests {
             .map(|(_, value)| value).expect("spawn credential exists");
         assert!(manager.authenticate_heartbeat(SESSION_ID, token)
             .is_some_and(|(owner, queen)| owner == id && !queen));
+        assert!(env.iter().any(|(k, v)| k == "NO_PROXY" && v == "localhost,127.0.0.1,::1"));
+        assert!(env.iter().any(|(k, v)| k == "no_proxy" && v == "localhost,127.0.0.1,::1"));
+    }
+
+    #[test]
+    fn review_r1_f5_managed_seat_spawn_env_sets_no_proxy_and_curl_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().to_path_buf();
+        let manager = PtyManager::new();
+        let project_clone = project.clone();
+        manager.set_session_projects(Arc::new(move |id| {
+            (id == SESSION_ID).then(|| project_clone.clone())
+        }));
+        let id = format!("{SESSION_ID}-worker-8");
+        let state_dir = crate::session::tripwire::state_dir(&project, SESSION_ID);
+        let env = seat_local_http_env(Some(&state_dir));
+        assert!(env.iter().any(|(k, v)| k == "NO_PROXY" && v == "localhost,127.0.0.1,::1"));
+        assert!(env.iter().any(|(k, v)| k == "no_proxy" && v == "localhost,127.0.0.1,::1"));
+        let expected_curl_home = crate::guard::curl_home_dir(&state_dir);
+        assert!(expected_curl_home.is_dir(), "CURL_HOME dir must be created");
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "CURL_HOME" && Path::new(v) == expected_curl_home.as_path()));
+        // ScratchShell still gets no env injected at the PTY choke point.
+        let scratch = format!("scratch:{SESSION_ID}:f5-check");
+        manager
+            .create_session(
+                scratch.clone(),
+                AgentRole::ScratchShell,
+                "claude",
+                &[],
+                None,
+                80,
+                24,
+            )
+            .unwrap();
+        assert!(manager.spawn_env_for_test(&scratch).unwrap().is_empty());
+        let _ = id;
     }
 
     #[test]

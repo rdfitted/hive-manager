@@ -150,4 +150,23 @@ describe('TripwireReviewCard', () => {
     }
     expect(tauri.invoke).toHaveBeenCalledOnce();
   });
+
+  it('shows a non-freezing tripwire alert and lets the operator dismiss it', async () => {
+    const alert = { ...incident, id: 'fixture-alert', count: 1, threshold: 3, window_secs: 600 };
+    tauri.invoke
+      .mockResolvedValueOnce({ ...clear, alert })
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(clear);
+    const screen = render(TripwireReviewCard, { sessionId: 'fixture-hive' });
+    await screen.findByRole('heading', { name: 'Tripwire alert' });
+    expect(screen.getByText(/1 of 3 within 10m/)).toBeTruthy();
+    expect(screen.getByText(/hive is still running/i)).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Dismiss alert' }));
+    expect(tauri.invoke).toHaveBeenCalledWith('resolve_tripwire', {
+      sessionId: 'fixture-hive',
+      incidentId: 'fixture-alert',
+      decision: 'dismiss_alert',
+    });
+    await waitFor(() => expect(screen.queryByRole('heading')).toBeNull());
+  });
 });

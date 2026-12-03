@@ -3,7 +3,7 @@
 use super::call::{normalize, Call, Vendor};
 use super::frozen::{self, FreezeRecord};
 use super::ledger::{self, Receipt, SURFACE};
-use super::policy::Policy;
+use super::policy::{DecisionError, Policy, TripwirePolicy};
 use super::session_io::SeatContext;
 use super::{
     read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, DecisionScope, GuardDecision,
@@ -34,6 +34,8 @@ struct Verdict {
     code: &'static str,
     rule: String,
     class: DecisionClass,
+    freeze_always: bool,
+    tripwire_policy: TripwirePolicy,
     scope: Option<DecisionScope>,
     write_scope: Option<DecisionScope>,
     message: String,
@@ -48,30 +50,39 @@ struct PendingAllow {
 
 impl Verdict {
     fn failure(code: &'static str) -> Self {
-        let message = match code {
-            "hive_frozen" => "Hive frozen. Wait for an operator to resume it.",
-            "policy_missing" | "policy_invalid" => "Hive guard could not load its policy.",
-            "ledger_unavailable" => "Hive guard could not record the decision.",
-            "guard_deadline" => "Hive guard reached its internal deadline.",
-            "guard_panic" => "Hive guard encountered an internal error.",
-            "freeze_unavailable" => {
-                "Hive guard could not persist the freeze. Contact the operator."
+        Self::failure_with_message(code, None)
+    }
+
+    fn failure_with_message(code: &'static str, custom_message: Option<String>) -> Self {
+        let message = custom_message.unwrap_or_else(|| {
+            match code {
+                "hive_frozen" => "Hive frozen. Wait for an operator to resume it.",
+                "policy_missing" | "policy_invalid" => "Hive guard could not load its policy.",
+                "ledger_unavailable" => "Hive guard could not record the decision.",
+                "guard_deadline" => "Hive guard reached its internal deadline.",
+                "guard_panic" => "Hive guard encountered an internal error.",
+                "freeze_unavailable" => {
+                    "Hive guard could not persist the freeze. Contact the operator."
+                }
+                "path_unresolved" => "Hive guard could not resolve a tool target.",
+                "command_ambiguous" => "Hive guard could not classify the shell operation.",
+                "subagent_workspace_unsupported" => {
+                    "Antigravity native subagents must use the default workspace."
+                }
+                _ => "Hive guard could not validate the tool call.",
             }
-            "path_unresolved" => "Hive guard could not resolve a tool target.",
-            "command_ambiguous" => "Hive guard could not classify the shell operation.",
-            "subagent_workspace_unsupported" => {
-                "Antigravity native subagents must use the default workspace."
-            }
-            _ => "Hive guard could not validate the tool call.",
-        };
+            .into()
+        });
         Self {
             decision: GuardDecision::Deny,
             code,
             rule: code.into(),
             class: DecisionClass::Routine,
+            freeze_always: false,
+            tripwire_policy: TripwirePolicy::default(),
             scope: None,
             write_scope: None,
-            message: message.into(),
+            message,
             pending_allow: None,
         }
     }
@@ -265,7 +276,7 @@ fn process(
     let result = catch_unwind(AssertUnwindSafe(|| evaluate(args, stdin, &mut call)));
     let verdict = match result {
         Ok(Ok(verdict)) => verdict,
-        Ok(Err(code)) => Verdict::failure(code),
+        Ok(Err(error)) => Verdict::failure_with_message(error.code, error.message),
         Err(_) => Verdict::failure("guard_panic"),
     };
     commit_decision(args, call.as_ref(), verdict, cancelled, receipt, deadline)
@@ -300,7 +311,15 @@ fn commit_decision(
     }
     let mut entry = row(args, call, &verdict);
     if verdict.class == DecisionClass::Tripwire {
-        if frozen::freeze_locked(&lock, &freeze_record(&entry)).is_err() {
+        if frozen::record_tripwire_locked(
+            &lock,
+            &freeze_record(&entry),
+            verdict.freeze_always,
+            verdict.tripwire_policy.freeze_after_count,
+            verdict.tripwire_policy.freeze_window_secs,
+        )
+        .is_err()
+        {
             verdict = freeze_failure();
             entry.reason_code = verdict.code.into();
         }
@@ -388,55 +407,58 @@ fn evaluate(
     args: &Args,
     stdin: impl Read,
     call: &mut Option<Call>,
-) -> Result<Verdict, &'static str> {
+) -> Result<Verdict, DecisionError> {
     let mut bytes = Vec::new();
     stdin
         .take(INPUT_LIMIT + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "payload_invalid")?;
+        .map_err(|_| DecisionError::code("payload_invalid"))?;
     if bytes.len() as u64 > INPUT_LIMIT {
-        return Err("payload_invalid");
+        return Err(DecisionError::code("payload_invalid"));
     }
     *call = Some(normalize(args.vendor, &bytes)?);
-    let call = call.as_mut().ok_or("payload_invalid")?;
+    let call = call.as_mut().ok_or(DecisionError::code("payload_invalid"))?;
     if let Some(conversation) = call.conversation_id.as_deref() {
         call.subagent_id = super::agy_child_id(&args.state_dir, &args.seat, conversation)
-            .map_err(|_| "seat_state_invalid")?;
+            .map_err(|_| DecisionError::code("seat_state_invalid"))?;
     }
-    if frozen::is_frozen(&args.state_dir).map_err(|_| "freeze_unavailable")? {
-        return Err("hive_frozen");
+    if frozen::is_frozen(&args.state_dir).map_err(|_| DecisionError::code("freeze_unavailable"))? {
+        return Err(DecisionError::code("hive_frozen"));
     }
     let bytes = read_bounded(&args.state_dir.join(super::POLICY_FILE)).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            "policy_missing"
+            DecisionError::code("policy_missing")
         } else {
-            "policy_invalid"
+            DecisionError::code("policy_invalid")
         }
     })?;
-    let policy = Policy::parse(&bytes).map_err(|_| "policy_invalid")?;
-    let state = seat_state(&args.state_dir, &args.seat).map_err(|_| "seat_state_invalid")?;
+    let policy = Policy::parse(&bytes).map_err(|_| DecisionError::code("policy_invalid"))?;
+    let state = seat_state(&args.state_dir, &args.seat)
+        .map_err(|_| DecisionError::code("seat_state_invalid"))?;
     let state_dir = super::paths::requested_spelling(&args.state_dir, &state)
-        .map_err(|_| "seat_state_invalid")?;
+        .map_err(|_| DecisionError::code("seat_state_invalid"))?;
     let identity = SeatContext {
         session: &args.session,
         seat: &args.seat,
         state_dir: &state_dir,
     };
     let evaluated = policy.decide_with_scope(call, &state, &identity)?;
-    let rule = evaluated.rule;
     Ok(Verdict {
-        decision: rule.action,
-        code: match (rule.action, evaluated.rule_id) {
+        decision: evaluated.action,
+        code: match (evaluated.action, evaluated.rule_id.as_str()) {
             (GuardDecision::Allow, "project_runner") => "project_runner",
             (GuardDecision::Allow, "credential_broker") => "credential_broker",
             (GuardDecision::Allow, _) => "allowed",
+            (GuardDecision::Deny, "agy_hook_folder_cwd") => "agy_hook_folder_cwd",
             (GuardDecision::Deny, _) => "policy_denied",
         },
-        rule: evaluated.rule_id.to_owned(),
-        class: rule.class,
+        rule: evaluated.rule_id,
+        class: evaluated.class,
+        freeze_always: evaluated.freeze_always,
+        tripwire_policy: policy.tripwire,
         scope: evaluated.scope,
         write_scope: evaluated.write_scope,
-        message: rule.message.clone(),
+        message: evaluated.message,
         pending_allow: None,
     })
 }

@@ -232,6 +232,7 @@ mod tests {
             project_of: &project_of,
             store_dir: temp.path(),
             agy_settings_overlay: None,
+            api_port: None,
         };
         let hook = super::super::GuardHook {
             executable: "fixture-guard",

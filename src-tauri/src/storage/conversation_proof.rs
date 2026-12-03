@@ -11,6 +11,14 @@ use crate::coordination::role_contract::{lifecycle_message, review_reply, Deferr
 use super::{ConversationMessage, SessionStorage, StorageError};
 
 const MAX_REVIEW_BYTES: u64 = 4096;
+
+/// Wraps the blocking transcript write: it receives the write and decides
+/// whether to run it (for example while holding a lock and re-checking a
+/// condition). Returning `Ok(false)` means nothing was written.
+pub(crate) type ConversationWriteGate = Box<
+    dyn FnOnce(&mut dyn FnMut() -> Result<(), StorageError>) -> Result<bool, StorageError>
+        + Send,
+>;
 static LIFECYCLE_WRITE: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 
 /// App-owned transcript entry. The authentication marker is not part of the
@@ -23,6 +31,7 @@ pub(crate) struct StoredConversationEntry {
     pub review_author: Option<ReviewAuthor>,
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ConversationAuthor {
     pub id: String,
     pub review: Option<ReviewAuthor>,
@@ -47,7 +56,31 @@ impl SessionStorage {
             renderer,
             data,
         };
-        self.append_conversation_entry(session_id, agent_id, message, authenticated_actor)
+        self.append_conversation_entry(session_id, agent_id, message, authenticated_actor, None)
+            .await?
+            .ok_or_else(|| StorageError::InvalidPath("ungated conversation write skipped".into()))
+    }
+
+    /// Like [`append_conversation_message_from`], but the blocking write runs
+    /// inside `gate`. Returns `Ok(None)` when the gate declined the write (#522 F4).
+    pub(crate) async fn append_conversation_message_from_gated(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        from: &str,
+        content: &str,
+        authenticated_actor: Option<ConversationAuthor>,
+        gate: ConversationWriteGate,
+    ) -> Result<Option<ConversationMessage>, StorageError> {
+        let (renderer, data) = crate::actions::render::content_payload(content);
+        let message = ConversationMessage {
+            timestamp: Utc::now(),
+            from: from.to_string(),
+            content: content.to_string(),
+            renderer,
+            data,
+        };
+        self.append_conversation_entry(session_id, agent_id, message, authenticated_actor, Some(gate))
             .await
     }
 
@@ -68,8 +101,9 @@ impl SessionStorage {
             renderer,
             data,
         };
-        self.append_conversation_entry(session_id, agent_id, message, None)
-            .await
+        self.append_conversation_entry(session_id, agent_id, message, None, None)
+            .await?
+            .ok_or_else(|| StorageError::InvalidPath("ungated conversation write skipped".into()))
     }
 
     async fn append_conversation_entry(
@@ -78,7 +112,8 @@ impl SessionStorage {
         agent_id: &str,
         message: ConversationMessage,
         authenticated_actor: Option<ConversationAuthor>,
-    ) -> Result<ConversationMessage, StorageError> {
+        gate: Option<ConversationWriteGate>,
+    ) -> Result<Option<ConversationMessage>, StorageError> {
         let conversations_dir = self.session_dir(session_id).join("conversations");
         fs::create_dir_all(&conversations_dir)?;
         let path = self.conversation_file_path(session_id, agent_id);
@@ -112,7 +147,9 @@ impl SessionStorage {
                     review_author: actor.review,
                 })));
 
-        tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+        let written = tokio::task::spawn_blocking(move || -> Result<bool, StorageError> {
+            let mut lifecycle = lifecycle;
+            let mut write = move || -> Result<(), StorageError> {
             let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
             if let Some((review_path, review)) = &indexed_review {
                 let bytes = serde_json::to_vec(review)?;
@@ -120,7 +157,7 @@ impl SessionStorage {
                     write_record(review_path, &bytes, false)?;
                 }
             }
-            if let Some((lifecycle_path, event)) = lifecycle {
+            if let Some((lifecycle_path, event)) = lifecycle.take() {
                 let _guard = LIFECYCLE_WRITE.lock();
                 let current: Option<DeferralLifecycle> = read_record(&lifecycle_path)?;
                 if current.is_none_or(|current| current.at < event.at) {
@@ -131,13 +168,18 @@ impl SessionStorage {
             // a concurrent reader may already have received a complete frame.
             file.write_all(entry.as_bytes())?;
             Ok(())
+            };
+            match gate {
+                None => write().map(|()| true),
+                Some(gate) => gate(&mut write),
+            }
         })
         .await
         .map_err(|e| {
             StorageError::InvalidPath(format!("Join error in append conversation: {}", e))
         })??;
 
-        Ok(message)
+        Ok(written.then_some(message))
     }
 
     /// Load one app-owned record addressed by a verified sender and exact reply

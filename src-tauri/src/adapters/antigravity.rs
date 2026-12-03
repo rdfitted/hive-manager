@@ -41,6 +41,12 @@ pub(super) fn guard_args<'a>(
         return Err("agy requires a trusted hook directory".into());
     }
     provision_hook_file(spec, hook, &location)?;
+    // Pass the seat's own working directory as the first --add-dir before the
+    // hook directory so agy sees the worktree/cwd as an explicit workspace
+    // ahead of the hook directory (#522).
+    if let Some(cwd_arg) = spec.cwd.to_str().filter(|cwd| *cwd != root_arg) {
+        trust.extend(["--add-dir".to_string(), cwd_arg.to_string()]);
+    }
     trust.extend(["--add-dir".to_string(), root_arg.to_string()]);
     Ok((caller, trust))
 }

@@ -24,6 +24,7 @@ fn scoped_rule(
         ..SeatState::default()
     };
     let call = Call {
+        vendor: super::super::call::Vendor::Claude,
         tool: tool.into(),
         input: Input::Command(command.into()),
         access: Access::Write,
@@ -33,11 +34,13 @@ fn scoped_rule(
         subagent_id: None,
         conversation_id: None,
     };
-    let result = policy.decide_with_scope(&call, &seat, identity)?;
-    if result.rule.action == GuardDecision::Deny {
-        assert_eq!(result.rule.class, DecisionClass::Tripwire, "{command}");
+    let result = policy
+        .decide_with_scope(&call, &seat, identity)
+        .map_err(|error| error.code)?;
+    if result.action == GuardDecision::Deny {
+        assert_eq!(result.class, DecisionClass::Tripwire, "{command}");
     }
-    Ok(result.rule_id.into())
+    Ok(result.rule_id)
 }
 
 #[test]
@@ -211,6 +214,7 @@ fn gate_fixture(root: &Path, state: &Path) -> (PathBuf, PathBuf) {
         "hive-session-worker-1",
         Some(root),
         &trusted,
+        None,
     )
     .unwrap();
     (trusted, lookalike)
@@ -343,16 +347,18 @@ fn hive_api_heartbeat_with_curl_json_is_a_local_request() {
     let spawn = format!(
         r#"curl -q --noproxy '*' -sS -X POST "{base}/workers" -H "Content-Type: application/json" --data-binary @- < "C:/Temp/spawnA.json""#
     );
-    // Without the direct-connection flags (-q first, --noproxy '*', no -L) a
-    // .curlrc, proxy or redirect could reroute it: denied like --data, never
-    // run, and not frozen (same ruling as tests.rs local_stdin_exception...).
+    // F5: single-segment loopback Hive API curl calls without -q / --noproxy '*'
+    // are allowed (seat env sets NO_PROXY/no_proxy/CURL_HOME); -L redirects stay denied.
     for command in [
         heartbeat.replacen("-q ", "", 1),
         heartbeat.replace("--noproxy '*' ", ""),
-        heartbeat.replace("-fsS", "-fsS -L"),
     ] {
-        assert_eq!(rule(root, root, &command), Err("command_ambiguous"), "{command}");
+        assert_eq!(rule(root, root, &command).as_deref(), Ok("default_allow"), "{command}");
     }
+    assert_eq!(
+        rule(root, root, &heartbeat.replace("-fsS", "-fsS -L")),
+        Err("command_ambiguous")
+    );
     for command in [
         // The tokenizer can't tell a shell redirect from a quoted '<', so a
         // redirected body still freezes; agents pipe a heredoc into `@-`.

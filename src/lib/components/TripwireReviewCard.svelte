@@ -11,6 +11,11 @@
     rule_id: string;
     input_summary: string;
   };
+  type Alert = Incident & {
+    count: number;
+    threshold: number;
+    window_secs: number;
+  };
   type Approval = {
     invocation_id: string;
     review_binding: string;
@@ -21,11 +26,12 @@
   type TripwireStatus = {
     frozen: boolean;
     incident: Incident | null;
+    alert?: Alert | null;
     stopped: boolean;
     approvals: Approval[];
     approval_error: string | null;
   };
-  type Decision = 'resume' | 'abort' | 'clear';
+  type Decision = 'resume' | 'abort' | 'clear' | 'dismiss_alert';
 
   let { sessionId }: { sessionId: string } = $props();
   const headingId = $props.id();
@@ -87,7 +93,13 @@
   });
 
   function resolve(decision: Decision) {
-    if (pending || readError || !status?.frozen || (decision === 'resume' && !status.incident)) return;
+    if (pending || readError) return;
+    if (decision === 'dismiss_alert') {
+      if (!status?.alert) return;
+      void submitDecision('resolve_tripwire', { incidentId: status.alert.id, decision });
+      return;
+    }
+    if (!status?.frozen || (decision === 'resume' && !status.incident)) return;
     void submitDecision('resolve_tripwire', { incidentId: status.incident?.id ?? null, decision });
   }
 
@@ -115,16 +127,22 @@
   }
 </script>
 
-{#if status?.frozen || status?.approvals?.length || status?.approval_error || readError || decisionError}
+{#if status?.frozen || status?.alert || status?.approvals?.length || status?.approval_error || readError || decisionError}
   <section class="tripwire-card lattice-panel" aria-labelledby={headingId} aria-busy={pending}>
     <h2 id={headingId}>
-      {status?.frozen ? 'Hive frozen' : status?.approvals?.length ? 'Production approval needed' : 'Operator review unavailable'}
+      {status?.frozen
+        ? 'Hive frozen'
+        : status?.alert
+          ? 'Tripwire alert'
+          : status?.approvals?.length
+            ? 'Production approval needed'
+            : 'Operator review unavailable'}
     </h2>
     {#if status?.frozen}
       {#if status.stopped}
         <p>This hive has stopped.</p>
       {:else}
-        <p>Tool calls, new principals, and injected messages are paused for this hive.</p>
+        <p>Tool calls and new principals are paused for this hive. Messages and injects sent during the freeze are queued and delivered in order on resume.</p>
       {/if}
       {#if status.incident}
         <dl>
@@ -147,9 +165,23 @@
           <button type="button" class="lattice-btn lattice-btn--danger" disabled={pending || !!readError} onclick={() => resolve('abort')}>Abort hive</button>
         {/if}
       </div>
+    {:else if status?.alert}
+      <p>
+        A tool call was denied ({status.alert.count} of {status.alert.threshold} within {Math.max(1, Math.round(status.alert.window_secs / 60))}m). The hive is still running; repeated tripwires from the same seat will freeze it.
+      </p>
+      <dl>
+        <div><dt>Seat</dt><dd>{status.alert.seat}</dd></div>
+        <div><dt>Vendor</dt><dd>{status.alert.vendor}</dd></div>
+        <div><dt>Denied call</dt><dd><code>{status.alert.tool} {status.alert.input_summary}</code></dd></div>
+        <div><dt>Rule</dt><dd>{status.alert.rule_id}</dd></div>
+        <div><dt>Time</dt><dd><time datetime={status.alert.ts}>{status.alert.ts}</time></dd></div>
+      </dl>
+      <div class="actions">
+        <button type="button" class="lattice-btn lattice-btn--primary" disabled={pending || !!readError} onclick={() => resolve('dismiss_alert')}>Dismiss alert</button>
+      </div>
     {/if}
     {#if status?.approvals?.length}
-      {#if status.frozen}<h3>Production approvals</h3>{/if}
+      {#if status.frozen || status.alert}<h3>Production approvals</h3>{/if}
       <ul aria-label="Pending production approvals">
         {#each status.approvals as approval (approval.invocation_id)}
           <li>

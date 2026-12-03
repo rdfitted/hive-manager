@@ -38,6 +38,30 @@ impl EventBus {
         Ok(())
     }
 
+    /// Synchronous variant used from blocking operator/tripwire handlers.
+    pub fn publish_sync(&self, event: Event) -> Result<(), String> {
+        use std::io::Write as _;
+        let mut line =
+            serde_json::to_string(&event).map_err(|e| format!("Failed to serialize event: {e}"))?;
+        line.push('\n');
+
+        let session_dir = self.data_dir.join(&event.session_id);
+        std::fs::create_dir_all(&session_dir)
+            .map_err(|e| format!("Failed to create session dir: {e}"))?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(session_dir.join("events.jsonl"))
+            .map_err(|e| format!("Failed to open events.jsonl: {e}"))?;
+        file.write_all(line.as_bytes())
+            .map_err(|e| format!("Failed to write event: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush event: {e}"))?;
+
+        let _ = self.sender.send(event);
+        Ok(())
+    }
+
     /// Subscribe to all events on the bus.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.sender.subscribe()

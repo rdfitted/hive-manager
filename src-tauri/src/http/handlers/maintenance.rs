@@ -31,6 +31,7 @@ pub async fn purge_fixture_sessions(
 ) -> Result<Json<FixturePurgeReport>, ApiError> {
     let controller = Arc::clone(&state.session_controller);
     let storage = Arc::clone(&state.storage);
+    let purge_state = Arc::clone(&state);
     let apply = query.apply;
 
     // The scan reads every session directory and, when applying, deletes trees, so it
@@ -43,9 +44,14 @@ pub async fn purge_fixture_sessions(
             apply,
             &|id| controller.read().get_session(id).is_some(),
             &|id| {
-                controller
+                let state_dir = purge_state.session_state_dir(id);
+                let result = controller
                     .read()
-                    .purge_persisted_session_unless_live(&storage, id)
+                    .purge_persisted_session_unless_live(&storage, id);
+                if matches!(result, Ok(true)) {
+                    purge_state.discard_frozen_deliveries(id, state_dir.as_deref(), "session_purge");
+                }
+                result
             },
         )
     })
