@@ -18,6 +18,7 @@ export const TERMINAL_STATE_GRACE_MS = 5 * 60_000;
 
 /** Session states after which no agent will write again. Shared with the grid. */
 export const TERMINAL_SESSION_STATES: ReadonlySet<string> = new Set([
+  'Interrupted',
   'Completed',
   'Closed',
   'Closing',

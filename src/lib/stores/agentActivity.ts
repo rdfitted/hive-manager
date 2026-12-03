@@ -98,7 +98,7 @@ const heartbeatRefresh = readable(null, () => {
   const unsubscribe = derived([activeSession, sessions], ([$active, $sessions]) => ({
     nextId: $active?.id ?? null,
     nextEnabled: $sessions.sessions.some((session) =>
-      !['Completed', 'Closed', 'Closing', 'Failed'].includes(serdeEnumVariantName(session.state) ?? '')),
+      !['Completed', 'Interrupted', 'Closed', 'Closing', 'Failed'].includes(serdeEnumVariantName(session.state) ?? '')),
   })).subscribe(({ nextId, nextEnabled }) => {
     if (nextId === sessionId && nextEnabled === enabled) return;
     sessionId = nextId;

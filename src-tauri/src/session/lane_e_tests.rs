@@ -769,6 +769,62 @@ fn g49_missing_worktree_or_saved_cwd_refuses_without_project_root_fallback() {
 }
 
 #[test]
+fn reconcile_sessions_preserves_explicit_coordinator_resume() {
+    for (solo, fail) in [(false, false), (true, false), (false, true)] {
+        let (_temp, controller, storage, source) = resume_fixture(solo);
+        let mut saved = storage.load_session(&source.id).unwrap();
+        saved.state = "QaInProgress:2".to_owned();
+        let auth_strategy = AuthStrategy::dev_bypass();
+        saved.auth_strategy = auth_strategy.persist_value();
+        if fail {
+            saved.agents[0].transcript_cwd = None;
+        }
+        storage.save_session(&saved).unwrap();
+        let controller = RwLock::new(controller);
+        assert_eq!(storage.reconcile_sessions(&controller, false).unwrap().changes.len(), 1);
+        let controller = controller.into_inner();
+        let resumed = controller.resume_session(&source.id).unwrap();
+        let coordinator = &source.agents[0].id;
+        if fail {
+            assert_eq!(resumed.state, SessionState::Interrupted);
+            assert!(controller.pty_manager.read().instance_id(coordinator).is_none());
+        } else {
+            assert_eq!(resumed.state, SessionState::QaInProgress { iteration: Some(2) });
+            assert_eq!(resumed.auth_strategy, auth_strategy);
+            assert!(controller.pty_manager.read().instance_id(coordinator).is_some());
+            controller.pty_manager.read().kill(coordinator).unwrap();
+        }
+        let (saved, previous) = storage.load_session_for_resume(&source.id).unwrap();
+        assert_eq!(saved.state, if fail { "Interrupted" } else { "QaInProgress:2" });
+        assert_eq!(previous.as_deref(), Some("QaInProgress:2"));
+        assert_eq!(saved.auth_strategy, auth_strategy.persist_value());
+        if fail {
+            let worker = &source.agents[1].id;
+            let resumed = controller.resume_agent(&source.id, worker).unwrap();
+            assert_eq!(resumed.state, SessionState::QaInProgress { iteration: Some(2) });
+            assert_eq!(resumed.auth_strategy, auth_strategy);
+            controller.pty_manager.read().kill(worker).unwrap();
+            assert_eq!(storage.load_session(&source.id).unwrap().auth_strategy, auth_strategy.persist_value());
+        }
+    }
+}
+
+#[test]
+fn reconcile_sessions_preserves_plan_ready_without_a_coordinator() {
+    let (_temp, controller, storage, source) = resume_fixture(false);
+    let mut saved = storage.load_session(&source.id).unwrap();
+    saved.state = "PlanReady".into();
+    saved.agents.retain(|agent| agent.role != "Queen");
+    storage.save_session(&saved).unwrap();
+    let controller = RwLock::new(controller);
+    storage.reconcile_sessions(&controller, false).unwrap();
+    let controller = controller.into_inner();
+    assert_eq!(controller.resume_session(&source.id).unwrap().state, SessionState::PlanReady);
+    let error = controller.continue_after_planning_checked(&source.id).unwrap_err();
+    assert!(!matches!(error, PlanningPhaseError::WrongState(_)));
+}
+
+#[test]
 fn g61_terminal_hive_and_solo_load_without_spawning_and_allow_explicit_resume() {
     for solo in [false, true] {
         for state in [SessionState::Completed, SessionState::Closed] {

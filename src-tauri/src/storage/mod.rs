@@ -666,10 +666,15 @@ impl SessionStorage {
             let _guard = SESSION_DOCUMENT_WRITE.lock();
             use crate::review::action_monitor::completion;
             let mut document = completion::session_document(&session_file, session)?;
-            if session.state == INTERRUPTED {
-                if let Some(prior) = self.read_optional_json::<serde_json::Value>(&session_file)? {
-                    if let Some(previous_state) = prior.get(INTERRUPTED_FROM) {
-                        document[INTERRUPTED_FROM] = previous_state.clone();
+            if let Ok(Some(prior)) = self.read_optional_json::<serde_json::Value>(&session_file) {
+                if let Some(previous_state) = prior.get(INTERRUPTED_FROM) {
+                    document[INTERRUPTED_FROM] = previous_state.clone();
+                    if session.state == INTERRUPTED {
+                        // Loading interrupted history disarms authorization in memory.
+                        // Preserve the saved strategy for a later explicit resume.
+                        if let Some(strategy) = prior.get("auth_strategy") {
+                            document["auth_strategy"] = strategy.clone();
+                        }
                     }
                 }
             }
@@ -686,32 +691,62 @@ impl SessionStorage {
         controller: &parking_lot::RwLock<crate::session::SessionController>,
         dry_run: bool,
     ) -> Result<SessionReconciliation, StorageError> {
-        use crate::session::SessionState;
-
         let mut report = SessionReconciliation {
             dry_run,
             changes: Vec::new(),
             errors: BTreeMap::new(),
         };
-        for session in self.list_sessions()? {
-            if !SessionState::persisted_state_needs_reconciliation(&session.state) {
+        let sessions_dir = self.sessions_dir();
+        if !sessions_dir.exists() {
+            return Ok(report);
+        }
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
             // Resume and metadata updates use the shared controller. Hold it
             // exclusively from the roster check through the metadata write.
             let controller = controller.write();
-            if controller.has_loaded_session(&session.id) {
+            if controller.has_loaded_session(&id) {
                 continue;
             }
-            match self.interrupt_session_document(&session.id, dry_run) {
+            match self.interrupt_session_document(&id, dry_run) {
                 Ok(Some(change)) => report.changes.push(change),
                 Ok(None) => {}
                 Err(error) => {
-                    report.errors.insert(session.id, error.to_string());
+                    report.errors.insert(id, error.to_string());
                 }
             }
         }
+        report.changes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         Ok(report)
+    }
+
+    pub(crate) fn lock_session_owner(&self) -> Result<fs::File, StorageError> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.base_dir().join("session-owner.lock"))?;
+        // A relaunch may start while the old process is still exiting.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => return Ok(lock),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     fn interrupt_session_document(
@@ -730,9 +765,10 @@ impl SessionStorage {
         // or other subsystems added to the snapshot.
         let session: PersistedSession = serde_json::from_value(document.clone())?;
         crate::instance::guard_stored_session(id, &session).map_err(StorageError::InvalidPath)?;
-        if session.id != id
-            || !crate::session::SessionState::persisted_state_needs_reconciliation(&session.state)
-        {
+        if session.id != id {
+            return Err(StorageError::InvalidPath(format!("Stored session ID does not match directory {id}")));
+        }
+        if !crate::session::SessionState::persisted_state_needs_reconciliation(&session.state) {
             return Ok(None);
         }
         if !dry_run {
@@ -749,6 +785,27 @@ impl SessionStorage {
 
     /// Load session metadata from disk
     pub fn load_session(&self, session_id: &str) -> Result<PersistedSession, StorageError> {
+        let session = serde_json::from_str(&self.read_session_json(session_id)?)?;
+        crate::instance::guard_stored_session(session_id, &session).map_err(StorageError::InvalidPath)?;
+        Ok(session)
+    }
+
+    pub(crate) fn load_session_for_resume(
+        &self,
+        session_id: &str,
+    ) -> Result<(PersistedSession, Option<String>), StorageError> {
+        let document: serde_json::Value =
+            serde_json::from_str(&self.read_session_json(session_id)?)?;
+        let previous_state = document
+            .get(INTERRUPTED_FROM)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let session = serde_json::from_value(document)?;
+        crate::instance::guard_stored_session(session_id, &session).map_err(StorageError::InvalidPath)?;
+        Ok((session, previous_state))
+    }
+
+    fn read_session_json(&self, session_id: &str) -> Result<String, StorageError> {
         crate::instance::guard_id(session_id).map_err(StorageError::InvalidPath)?;
         let session_file = self.session_file_path(session_id);
         crate::instance::guard_path(&session_file).map_err(StorageError::InvalidPath)?;
@@ -756,11 +813,7 @@ impl SessionStorage {
             return Err(StorageError::SessionNotFound(session_id.to_string()));
         }
 
-        let json = fs::read_to_string(session_file)?;
-        let session: PersistedSession = serde_json::from_str(&json)?;
-        crate::instance::guard_stored_session(session_id, &session).map_err(StorageError::InvalidPath)?;
-
-        Ok(session)
+        Ok(fs::read_to_string(session_file)?)
     }
 
     pub fn mark_session_synced(
@@ -858,9 +911,6 @@ impl SessionStorage {
             if entry.file_type()?.is_dir() {
                 let session_id = entry.file_name().to_string_lossy().to_string();
                 if let Ok(session) = self.load_session(&session_id) {
-                    if session.id != session_id {
-                        continue;
-                    }
                     let session_type = match &session.session_type {
                         SessionTypeInfo::Hive { worker_count } => {
                             format!("Hive ({})", worker_count)

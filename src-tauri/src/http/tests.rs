@@ -8506,6 +8506,11 @@ async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     let temp = tempfile::tempdir().unwrap();
     let (app, controller, storage) =
         setup_test_app_with_controller_at(temp.path().join("storage")).await;
+    let owner = storage.lock_session_owner().unwrap();
+    let other_store = SessionStorage::new_with_base(storage.base_dir().to_path_buf()).unwrap();
+    assert!(other_store.lock_session_owner().is_err());
+    drop(owner);
+    let _owner = other_store.lock_session_owner().unwrap();
     let worktree = temp.path().join("worktree");
     std::fs::create_dir(&worktree).unwrap();
     std::fs::write(worktree.join("uncommitted.txt"), "local changes").unwrap();
@@ -8533,6 +8538,9 @@ async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     let read_document = |id| -> Value {
         serde_json::from_slice(&std::fs::read(document_path(id)).unwrap()).unwrap()
     };
+    storage.create_session_dir("damaged").unwrap();
+    std::fs::write(document_path("damaged"), b"{").unwrap();
+    storage.create_session_dir("empty").unwrap();
     let mut original = read_document("stale");
     original["future_metadata"] = json!({"preserve": true});
     std::fs::write(document_path("stale"), serde_json::to_vec(&original).unwrap()).unwrap();
@@ -8556,7 +8564,8 @@ async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     };
     let preview = reconcile("/api/sessions/reconcile").await;
     assert_eq!(preview["dry_run"], true);
-    assert_eq!(preview["errors"], json!({}));
+    assert!(preview["errors"]["damaged"].is_string());
+    assert!(preview["errors"]["empty"].is_null());
     assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
     for (id, state) in [("stale", "Running"), ("stale-qa", "QaFailed:2")] {
         assert!(preview["changes"].as_array().unwrap().contains(
@@ -8587,7 +8596,7 @@ async fn test_reconcile_sessions_preserves_live_terminal_and_worktree_data() {
     // Run the startup path, then query the normal list endpoint.
     let startup = storage.reconcile_sessions(&controller, false).unwrap();
     assert_eq!(startup.changes.len(), 1);
-    assert!(startup.errors.is_empty());
+    assert_eq!(startup.errors.keys().map(String::as_str).collect::<Vec<_>>(), ["damaged"]);
     let list = list().await;
     for (id, status) in [("stale", "Interrupted"), ("live", "Running"),
         ("completed", "Completed"), ("closed", "Closed")] {

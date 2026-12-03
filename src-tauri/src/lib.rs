@@ -115,6 +115,14 @@ pub fn run() {
 
     // Initialize session storage
     let storage = Arc::new(SessionStorage::new().expect("Failed to initialize session storage"));
+    // Every app using this root must own it before reading or updating session state.
+    let _session_owner = match storage.lock_session_owner() {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::error!(%error, "Could not claim the session store. Check for another Hive Manager instance");
+            return;
+        }
+    };
 
     // Initialize the SQLite application_state DB alongside file storage (runs migrations
     // idempotently). Shared via Arc onto AppState for HTTP + downstream subsystems.

@@ -199,7 +199,7 @@
   function isActiveState(state: Session['state'] | string): boolean {
     if (typeof state === 'object' && state !== null && 'Failed' in state) return false;
     const v = serdeEnumVariantName(state);
-    if (v === 'Completed' || v === 'Closed' || v === 'Closing' || v === 'Failed') return false;
+    if (v === 'Completed' || v === 'Interrupted' || v === 'Closed' || v === 'Closing' || v === 'Failed') return false;
     return true;
   }
 
@@ -606,7 +606,7 @@
                     <div class="session-info">
                       <span class="session-path">{sessionDisplayName(session)}</span>
                       <span class="session-meta">
-                        {#if isActiveState(session.state) && !$sessions.sessions.some(live => live.id === session.id)}
+                        {#if session.state === 'Interrupted' || (isActiveState(session.state) && !$sessions.sessions.some(live => live.id === session.id))}
                           <span>Interrupted</span>
                         {/if}
                         {#if session.session_type.startsWith('Solo') || (session.session_type === 'Hive (1)' && session.agent_count === 1)}
