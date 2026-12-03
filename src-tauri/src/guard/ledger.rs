@@ -1,12 +1,15 @@
 //! Readable, cross-process JSONL decision stream and started-call receipts.
 
-use super::invalid;
+use super::call::{label_characters, LABEL_LIMIT};
+use super::{invalid, redact};
 use chrono::{SecondsFormat, Utc};
 use fs2::FileExt;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,41 @@ pub const LEDGER_FILE: &str = "tool-guard.jsonl";
 const JUDGMENTS: &str = "judgments";
 const RECEIPTS: &str = "tool-guard-started";
 const LOCK_WAIT: Duration = Duration::from_millis(80);
+const SECRET_ENV: &[&str] = &[
+    "HIVE_AGENT_TOKEN",
+    "TYPESAFE_API_KEY",
+    "AI_GATEWAY_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+pub(super) fn failed_tool_label(name: &str) -> String {
+    // Failed normalization may leave arbitrary text in the tool-name field.
+    if !label_characters(name) || secret_label_pattern().is_match(name) {
+        return "[REDACTED]".into();
+    }
+    let secrets: Vec<String> = SECRET_ENV
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .filter(|value| value.len() >= 8)
+        .collect();
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut sanitized = redact::redact(name, &secrets);
+    sanitized.truncate(LABEL_LIMIT);
+    sanitized
+}
+
+fn secret_label_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|aiza)[a-z0-9_-]{16,}",
+            r"|(?:api[_-]?key|access[_-]?token|password|authorization):[a-z0-9_.-]+",
+        ))
+        .expect("valid tool label secret pattern")
+    })
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

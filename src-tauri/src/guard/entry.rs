@@ -1,6 +1,6 @@
 //! Dedicated hook process supervisor and vendor response transport.
 
-use super::call::{normalize, Call, Vendor};
+use super::call::{normalize_payload, raw_tool_name, Call, Vendor};
 use super::frozen::{self, FreezeRecord};
 use super::ledger::{self, Receipt, SURFACE};
 use super::policy::{DecisionError, Policy, TripwirePolicy};
@@ -46,6 +46,12 @@ struct Verdict {
 struct PendingAllow {
     lock: ledger::AdmissionLock,
     row: DecisionRow,
+}
+
+#[derive(Default)]
+struct CallAudit {
+    call: Option<Call>,
+    failed_tool: Option<String>,
 }
 
 impl Verdict {
@@ -272,19 +278,19 @@ fn process(
     if receipt.start(&args.seat).is_err() {
         return Verdict::failure("ledger_unavailable");
     }
-    let mut call = None;
-    let result = catch_unwind(AssertUnwindSafe(|| evaluate(args, stdin, &mut call)));
+    let mut audit = CallAudit::default();
+    let result = catch_unwind(AssertUnwindSafe(|| evaluate(args, stdin, &mut audit)));
     let verdict = match result {
         Ok(Ok(verdict)) => verdict,
         Ok(Err(error)) => Verdict::failure_with_message(error.code, error.message),
         Err(_) => Verdict::failure("guard_panic"),
     };
-    commit_decision(args, call.as_ref(), verdict, cancelled, receipt, deadline)
+    commit_decision(args, audit, verdict, cancelled, receipt, deadline)
 }
 
 fn commit_decision(
     args: &Args,
-    call: Option<&Call>,
+    audit: CallAudit,
     mut verdict: Verdict,
     cancelled: &AtomicBool,
     receipt: &Receipt,
@@ -309,7 +315,8 @@ fn commit_decision(
             verdict = refusal;
         }
     }
-    let mut entry = row(args, call, &verdict);
+    let mut entry = row(args, audit.call.as_ref(), &verdict);
+    entry.tool = audit.failed_tool.unwrap_or(entry.tool);
     if verdict.class == DecisionClass::Tripwire {
         if frozen::record_tripwire_locked(
             &lock,
@@ -406,7 +413,7 @@ pub(crate) fn run_fixture(
 fn evaluate(
     args: &Args,
     stdin: impl Read,
-    call: &mut Option<Call>,
+    audit: &mut CallAudit,
 ) -> Result<Verdict, DecisionError> {
     let mut bytes = Vec::new();
     stdin
@@ -416,8 +423,13 @@ fn evaluate(
     if bytes.len() as u64 > INPUT_LIMIT {
         return Err(DecisionError::code("payload_invalid"));
     }
-    *call = Some(normalize(args.vendor, &bytes)?);
-    let call = call.as_mut().ok_or(DecisionError::code("payload_invalid"))?;
+    let payload = serde_json::from_slice(&bytes).map_err(|_| "payload_invalid")?;
+    let call = normalize_payload(args.vendor, &payload).inspect_err(|_| {
+        audit.failed_tool = raw_tool_name(args.vendor, &payload)
+            .filter(|name| !name.is_empty())
+            .map(ledger::failed_tool_label);
+    })?;
+    let call = audit.call.insert(call);
     if let Some(conversation) = call.conversation_id.as_deref() {
         call.subagent_id = super::agy_child_id(&args.state_dir, &args.seat, conversation)
             .map_err(|_| DecisionError::code("seat_state_invalid"))?;

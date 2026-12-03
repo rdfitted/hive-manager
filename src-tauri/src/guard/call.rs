@@ -4,6 +4,8 @@ use super::structured::{self, Structured};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
+pub(super) const LABEL_LIMIT: usize = 160;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Vendor {
     Claude,
@@ -68,18 +70,29 @@ impl Call {
     }
 }
 
+#[cfg(test)]
 pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static str> {
     let payload: Value = serde_json::from_slice(bytes).map_err(|_| "payload_invalid")?;
-    let (event, tool, args, subagent) = match vendor {
+    normalize_payload(vendor, &payload)
+}
+
+pub(super) fn raw_tool_name(vendor: Vendor, payload: &Value) -> Option<&str> {
+    match vendor {
+        Vendor::Claude | Vendor::Codex => payload.get("tool_name"),
+        Vendor::Agy => payload.pointer("/toolCall/name"),
+    }
+    .and_then(Value::as_str)
+}
+
+pub(super) fn normalize_payload(vendor: Vendor, payload: &Value) -> Result<Call, &'static str> {
+    let (event, args, subagent) = match vendor {
         Vendor::Claude | Vendor::Codex => (
             payload.get("hook_event_name"),
-            payload.get("tool_name"),
             payload.get("tool_input"),
             payload.get("agent_id"),
         ),
         Vendor::Agy => (
             payload.get("hookEventName"),
-            payload.pointer("/toolCall/name"),
             payload.pointer("/toolCall/args"),
             None,
         ),
@@ -87,8 +100,7 @@ pub(super) fn normalize(vendor: Vendor, bytes: &[u8]) -> Result<Call, &'static s
     if event.and_then(Value::as_str) != Some("PreToolUse") {
         return Err("payload_invalid");
     }
-    let tool = tool
-        .and_then(Value::as_str)
+    let tool = raw_tool_name(vendor, payload)
         .filter(|name| safe_label(name))
         .ok_or("payload_invalid")?;
     let args = args.and_then(Value::as_object).ok_or("payload_invalid")?;
@@ -190,7 +202,9 @@ fn normalize_action(
         name if !mcp => vendor_action(vendor, name, args)?,
         _ => return Err("tool_unsupported"),
     };
-    let scan_references = mcp || path_optional || access == Access::Read;
+    // The validated Antigravity exit payload contains only inline plan prose.
+    let inline_plan = vendor == Vendor::Agy && !mcp && name == "exit_plan_mode";
+    let scan_references = !inline_plan && (mcp || path_optional || access == Access::Read);
     let mut input = structured::scan(args, mcp, scan_references)?;
     if input.paths.is_empty() && !path_optional && !mcp {
         if matches!(name, "glob" | "grep" | "ls") {
@@ -245,7 +259,8 @@ fn vendor_action(
             _ => return Err("tool_unsupported"),
         },
         Vendor::Codex => match name {
-            "websearch"
+            "clocksleep"
+            | "websearch"
             | "web_search"
             | "view_image"
             | "list_mcp_resources"
@@ -270,6 +285,11 @@ fn vendor_action(
         Vendor::Agy => match name {
             "search_web" | "read_url_content" | "list_permissions" => Access::Read,
             "ask_question" | "ask_permission" | "send_message" | "generate_image" => Access::Write,
+            // The recorded plan-mode exit accepts inline Markdown as its only argument.
+            "exit_plan_mode" if args.len() == 1 && args.get("plan").is_some_and(Value::is_string) => {
+                Access::Write
+            }
+            "exit_plan_mode" => return Err("payload_invalid"),
             "manage_task" | "manage_subagents" => match field(args, &["Action", "action"]) {
                 Some("list" | "status") => Access::Read,
                 _ => return Err("command_ambiguous"),
@@ -309,11 +329,13 @@ fn patch_paths(patch: &str) -> Result<Vec<String>, &'static str> {
 }
 
 pub(super) fn safe_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 160
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+    !value.is_empty() && value.len() <= LABEL_LIMIT && label_characters(value)
+}
+
+pub(super) fn label_characters(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
 }
 
 fn optional_label(value: Option<&Value>) -> Option<String> {

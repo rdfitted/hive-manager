@@ -1952,11 +1952,11 @@ fn freeze_wins_against_an_already_evaluated_allow_waiting_to_commit() {
     let (_dir, args, cwd) = fixture();
     let lock = ledger::AdmissionLock::acquire(&args.state_dir, Instant::now() + INTERNAL_DEADLINE)
         .unwrap();
-    let mut normalized = None;
+    let mut audit = CallAudit::default();
     let verified = evaluate(
         &args,
         Cursor::new(payload(&cwd, "git status")),
-        &mut normalized,
+        &mut audit,
     )
     .unwrap();
     assert_eq!(verified.decision, GuardDecision::Allow);
@@ -1969,7 +1969,7 @@ fn freeze_wins_against_an_already_evaluated_allow_waiting_to_commit() {
             ready.wait();
             commit_decision(
                 &args,
-                normalized.as_ref(),
+                audit,
                 verified,
                 &cancelled,
                 &receipt,
