@@ -246,6 +246,15 @@ pub fn run() {
             instance::load_fixtures(&session_controller.read(), &storage)
                 .map_err(std::io::Error::other)?;
 
+            match storage.reconcile_sessions(&session_controller, false) {
+                Ok(report) => {
+                    for (id, error) in report.errors {
+                        tracing::warn!(session_id = %id, %error, "Could not reconcile session at startup");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "Could not scan sessions for startup reconciliation"),
+            }
+
             // Build the SINGLE shared AppState now that the app handle exists, and
             // hand the SAME Arc to both the Tauri-managed state (used by migrated
             // #[command]s via the action registry) and the HTTP server below.

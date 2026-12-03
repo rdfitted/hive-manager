@@ -616,6 +616,7 @@ pub enum SessionState {
     Running,
     Paused,
     Completed,
+    Interrupted,
     Closing,
     Closed,
     Failed(String),
@@ -651,6 +652,7 @@ impl SessionState {
             SessionState::Running => SessionStateKind::Running,
             SessionState::Paused => SessionStateKind::Paused,
             SessionState::Completed => SessionStateKind::Completed,
+            SessionState::Interrupted => SessionStateKind::Interrupted,
             SessionState::Closing => SessionStateKind::Closing,
             SessionState::Closed => SessionStateKind::Closed,
             SessionState::Failed(_) => SessionStateKind::Failed,
@@ -675,8 +677,13 @@ impl SessionState {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            SessionState::Completed | SessionState::Closed | SessionState::Failed(_)
+            SessionState::Completed | SessionState::Interrupted | SessionState::Closed | SessionState::Failed(_)
         )
+    }
+
+    pub(crate) fn persisted_state_needs_reconciliation(state: &str) -> bool {
+        let state = parse_persisted_session_state(state);
+        !state.is_terminal() && state != SessionState::QaMaxRetriesExceeded
     }
 }
 
@@ -1962,6 +1969,10 @@ impl SessionController {
         self.refresh_session_from_storage_if_clean(id);
         let session = self.sessions.read().get(id).cloned()?;
         Some(self.project_work_states(session))
+    }
+
+    pub(crate) fn has_loaded_session(&self, id: &str) -> bool {
+        self.sessions.read().contains_key(id)
     }
 
     fn project_work_states(&self, session: Session) -> Session {
@@ -19800,6 +19811,7 @@ fn parse_persisted_session_state(state: &str) -> SessionState {
         "Running" => SessionState::Running,
         "Paused" => SessionState::Paused,
         "Closing" => SessionState::Closing,
+        "Interrupted" => SessionState::Interrupted,
         "Closed" => SessionState::Closed,
         "Failed" => SessionState::Failed("persisted".to_string()),
         _ => SessionState::Completed,
@@ -19836,6 +19848,7 @@ fn serialize_session_state(state: &SessionState) -> String {
         SessionState::Running => "Running".to_string(),
         SessionState::Paused => "Paused".to_string(),
         SessionState::Completed => "Completed".to_string(),
+        SessionState::Interrupted => "Interrupted".to_string(),
         SessionState::Closing => "Closing".to_string(),
         SessionState::Closed => "Closed".to_string(),
         SessionState::Failed(_) => "Failed".to_string(),

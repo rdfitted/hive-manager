@@ -1,4 +1,4 @@
-use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -217,6 +217,24 @@ pub struct SessionSummary {
     pub agent_count: usize,
     pub state: String,
 }
+
+#[derive(Serialize)]
+pub(crate) struct SessionReconciliation {
+    pub dry_run: bool,
+    pub changes: Vec<InterruptedSession>,
+    pub errors: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct InterruptedSession {
+    id: String,
+    previous_state: String,
+    state: &'static str,
+}
+
+const INTERRUPTED: &str = "Interrupted";
+const INTERRUPTED_FROM: &str = "interrupted_from";
+static SESSION_DOCUMENT_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// The QA generation that last became inconclusive. Kept with its iteration so
 /// a restart cannot reset the retry ceiling before a fresh milestone arrives.
@@ -645,16 +663,88 @@ impl SessionStorage {
         let session_file = self.session_file_path(&session.id);
         {
             // Keep the previous lifecycle read and the new atomic snapshot ordered.
-            static SESSION_DOCUMENT_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
             let _guard = SESSION_DOCUMENT_WRITE.lock();
             use crate::review::action_monitor::completion;
-            let document = completion::session_document(&session_file, session)?;
+            let mut document = completion::session_document(&session_file, session)?;
+            if session.state == INTERRUPTED {
+                if let Some(prior) = self.read_optional_json::<serde_json::Value>(&session_file)? {
+                    if let Some(previous_state) = prior.get(INTERRUPTED_FROM) {
+                        document[INTERRUPTED_FROM] = previous_state.clone();
+                    }
+                }
+            }
             self.atomic_write_json(&session_file, &document)?;
             completion::session_saved(&self.sessions_dir(), session, &document);
         }
         self.mark_session_synced(&session.id, session)?;
 
         Ok(())
+    }
+
+    pub(crate) fn reconcile_sessions(
+        &self,
+        controller: &parking_lot::RwLock<crate::session::SessionController>,
+        dry_run: bool,
+    ) -> Result<SessionReconciliation, StorageError> {
+        use crate::session::SessionState;
+
+        let mut report = SessionReconciliation {
+            dry_run,
+            changes: Vec::new(),
+            errors: BTreeMap::new(),
+        };
+        for session in self.list_sessions()? {
+            if !SessionState::persisted_state_needs_reconciliation(&session.state) {
+                continue;
+            }
+            // Resume and metadata updates use the shared controller. Hold it
+            // exclusively from the roster check through the metadata write.
+            let controller = controller.write();
+            if controller.has_loaded_session(&session.id) {
+                continue;
+            }
+            match self.interrupt_session_document(&session.id, dry_run) {
+                Ok(Some(change)) => report.changes.push(change),
+                Ok(None) => {}
+                Err(error) => {
+                    report.errors.insert(session.id, error.to_string());
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn interrupt_session_document(
+        &self,
+        id: &str,
+        dry_run: bool,
+    ) -> Result<Option<InterruptedSession>, StorageError> {
+        crate::instance::guard_id(id).map_err(StorageError::InvalidPath)?;
+        let path = self.session_file_path(id);
+        crate::instance::guard_path(&path).map_err(StorageError::InvalidPath)?;
+        let _guard = SESSION_DOCUMENT_WRITE.lock();
+        let Some(mut document) = self.read_optional_json::<serde_json::Value>(&path)? else {
+            return Ok(None);
+        };
+        // Recheck the current document and preserve fields that older versions
+        // or other subsystems added to the snapshot.
+        let session: PersistedSession = serde_json::from_value(document.clone())?;
+        crate::instance::guard_stored_session(id, &session).map_err(StorageError::InvalidPath)?;
+        if session.id != id
+            || !crate::session::SessionState::persisted_state_needs_reconciliation(&session.state)
+        {
+            return Ok(None);
+        }
+        if !dry_run {
+            document[INTERRUPTED_FROM] = serde_json::json!(&session.state);
+            document["state"] = serde_json::json!(INTERRUPTED);
+            self.atomic_write_json(&path, &document)?;
+        }
+        Ok(Some(InterruptedSession {
+            id: session.id,
+            previous_state: session.state,
+            state: INTERRUPTED,
+        }))
     }
 
     /// Load session metadata from disk
@@ -768,6 +858,9 @@ impl SessionStorage {
             if entry.file_type()?.is_dir() {
                 let session_id = entry.file_name().to_string_lossy().to_string();
                 if let Ok(session) = self.load_session(&session_id) {
+                    if session.id != session_id {
+                        continue;
+                    }
                     let session_type = match &session.session_type {
                         SessionTypeInfo::Hive { worker_count } => {
                             format!("Hive ({})", worker_count)
