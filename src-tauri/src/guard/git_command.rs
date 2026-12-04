@@ -77,7 +77,7 @@ impl<'a> GitCommand<'a> {
 
     pub fn read_only(&self) -> bool {
         match self.verb {
-            Some("tag") => return tag_access(&self.operands) == Some(Access::Read),
+            Some("tag") => return matches!(tag_operation(&self.operands), Some((Access::Read, _))),
             Some("worktree") => return worktree_list(&self.operands),
             Some("ls-remote") => return ls_remote(&self.operands),
             Some("archive") => return self.archive_output().is_some(),
@@ -158,9 +158,9 @@ impl<'a> GitCommand<'a> {
         shell_arguments: &[&str],
     ) -> Option<bool> {
         match self.verb? {
-            "tag" => Some(match tag_access(&self.operands) {
-                Some(Access::Read) => true,
-                Some(Access::Write) => scoped_directory(".", cwd, seat).is_some(),
+            "tag" => Some(match tag_operation(&self.operands) {
+                Some((Access::Read, _)) => true,
+                Some((Access::Write, _)) => scoped_directory(".", cwd, seat).is_some(),
                 None => false,
             }),
             "ls-remote" | "worktree" => Some(self.read_only()),
@@ -179,9 +179,17 @@ impl<'a> GitCommand<'a> {
         }
     }
 
+    pub fn explicit_file_operand(&self) -> Option<(&'a str, Access)> {
+        match self.verb? {
+            "archive" => self.archive_output()?.map(|path| (path, Access::Write)),
+            "tag" => tag_operation(&self.operands)?.1.map(|path| (path, Access::Read)),
+            _ => None,
+        }
+    }
+
     /// A valid archive takes at most one explicit output path. Other operands
     /// select tree contents and must stay reads in the path policy.
-    pub fn archive_output(&self) -> Option<Option<&'a str>> {
+    fn archive_output(&self) -> Option<Option<&'a str>> {
         if self.verb != Some("archive") {
             return None;
         }
@@ -260,28 +268,44 @@ fn literal_git_arguments(args: &[&str]) -> bool {
     })
 }
 
-fn tag_access(args: &[&str]) -> Option<Access> {
+fn tag_operation<'a>(args: &[&'a str]) -> Option<(Access, Option<&'a str>)> {
     match args {
-        [] => return Some(Access::Read),
+        [] => return Some((Access::Read, None)),
         ["-l" | "--list", patterns @ ..] if patterns.iter().all(|p| !p.starts_with('-')) => {
-            return Some(Access::Read);
+            return Some((Access::Read, None));
         }
         _ => {}
     }
     let mut args = args.iter().copied();
     let mut names = 0;
+    let mut annotate = false;
+    let mut has_message = false;
+    let mut message_file = None;
     while let Some(arg) = args.next() {
-        match arg {
-            "-a" | "--annotate" => {}
-            "-m" | "--message" => {
-                args.next()?;
+        let (option, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(option, value)| (option, Some(value)));
+        match option {
+            "-a" | "--annotate" if attached.is_none() => annotate = true,
+            "-m" | "--message" if option == "--message" || attached.is_none() => {
+                attached.or_else(|| args.next()).filter(|value| !value.is_empty())?;
+                has_message = true;
             }
-            _ if arg.starts_with("--message=") => {}
+            "-F" | "--file"
+                if message_file.is_none() && (option == "--file" || attached.is_none()) =>
+            {
+                message_file = Some(
+                    attached
+                        .or_else(|| args.next())
+                        .filter(|value| !value.is_empty() && *value != "-")?,
+                );
+            }
             _ if !arg.starts_with('-') => names += 1,
             _ => return None,
         }
     }
-    matches!(names, 1 | 2).then_some(Access::Write)
+    (matches!(names, 1 | 2) && (!annotate || has_message || message_file.is_some()))
+        .then_some((Access::Write, message_file))
 }
 
 fn worktree_list(args: &[&str]) -> bool {

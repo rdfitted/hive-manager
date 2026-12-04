@@ -255,11 +255,10 @@ pub(super) fn path_operands<'a>(
         .flatten()
         .chain(
             git.filter(|_| arguments)
-                .and_then(super::GitCommand::archive_output)
-                .flatten()
-                .map(|spelling| PathOperand {
+                .and_then(super::GitCommand::explicit_file_operand)
+                .map(|(spelling, access)| PathOperand {
                     spelling,
-                    access: Access::Write,
+                    access,
                     required: true,
                     redirected: false,
                     top_pathspec: false,
@@ -294,6 +293,79 @@ fn redirection_access(word: &str) -> Option<Access> {
         "<" | "<<" => Some(Access::Read),
         _ => None,
     }
+}
+
+pub(super) fn pipeline_write_without_path(segment: &Segment) -> bool {
+    let program = segment.program();
+    matches!(
+        program,
+        "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir"
+            | "move-item" | "mi" | "mv" | "move"
+            | "copy-item" | "cp" | "cpi" | "copy"
+            | "rename-item" | "rni" | "ren"
+            | "clear-content" | "clc" | "set-content" | "sc" | "add-content" | "ac"
+            | "out-file" | "new-item" | "ni"
+    ) && !has_pipeline_write_path(program, segment.command_args())
+}
+
+fn has_pipeline_write_path<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_some_and(literal_pipeline_operand);
+        }
+        let (flag, attached) = option_value(arg);
+        if !flag.starts_with('-') {
+            if dos_write_switch(program, flag) {
+                continue;
+            }
+            return literal_pipeline_operand(arg);
+        }
+        if ps_parameter(flag, "path")
+            || ps_parameter(flag, "literalpath")
+            || program == "out-file" && ps_parameter(flag, "filepath")
+        {
+            return attached.or_else(|| args.next()).is_some_and(literal_pipeline_operand);
+        }
+        // The destination of a move or copy does not bind its source. Skip
+        // named values, including content, filters, encodings and new names.
+        let value = match attached {
+            Some(value) => Some(value),
+            None if !pipeline_write_switch(flag) => args.next_if(|next| !next.starts_with('-')),
+            None => None,
+        };
+        if value.is_some_and(|value| !single_pipeline_value(value)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn literal_pipeline_operand(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '$'])
+        && single_pipeline_value(value)
+}
+
+fn single_pipeline_value(value: &str) -> bool {
+    // A list or expression can consume subsequent tokens as one named value.
+    !value.starts_with(['@', ','])
+        && !value.ends_with(',')
+        && !value.contains(['(', ')', '{', '}', '\n', '\r'])
+}
+
+fn pipeline_write_switch(flag: &str) -> bool {
+    matches!(
+        flag.to_ascii_lowercase().as_str(),
+        "-force" | "-recurse" | "-confirm" | "-whatif" | "-passthru" | "-verbose"
+            | "-debug" | "-nonewline" | "-noclobber" | "-append" | "-asbytestream"
+            | "-r" | "-rf" | "-fr" | "--recursive" | "--force" | "--verbose"
+    )
+}
+
+fn dos_write_switch(program: &str, flag: &str) -> bool {
+    matches!(program, "del" | "erase" | "rd" | "rmdir" | "ren" | "move" | "copy")
+        && matches!(flag.as_bytes(), [b'/', letter] if letter.is_ascii_alphabetic())
 }
 
 pub(super) fn without_redirections<'a>(

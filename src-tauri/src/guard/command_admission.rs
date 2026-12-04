@@ -213,6 +213,7 @@ fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
             || arg.starts_with("-C")
             || [
                 "--cwd",
+                "--dir",
                 "--directory",
                 "--prefix",
                 "--manifest-path",
@@ -233,8 +234,8 @@ fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
 
 fn package_manager(args: &[&str], cwd: &Path) -> bool {
     match args {
-        ["run" | "run-script" | "test", ..] => true,
-        ["install" | "i" | "ci", options @ ..] => options.iter().all(|option| {
+        ["run" | "run-script" | "test" | "ci", ..] => true,
+        ["install" | "i", options @ ..] => options.iter().all(|option| {
             matches!(
                 *option,
                 "--ignore-scripts" | "--frozen-lockfile" | "--immutable" | "--immutable-cache"

@@ -587,7 +587,9 @@ impl Segment {
         {
             return Kind::CredentialBroker;
         }
-        if !admission::command_context_allowed(self, executable, cwd, seat) {
+        if !admission::command_context_allowed(self, executable, cwd, seat)
+            || self.piped && options::pipeline_write_without_path(self)
+        {
             return Kind::Opaque;
         }
         if let Some(git) = git {

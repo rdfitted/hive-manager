@@ -116,6 +116,8 @@ allowed_cases!(worktree;
     join_path => "Join-Path . child",
     get_acl => "Get-Acl .",
     measure_object => "Measure-Object",
+    get_child_item_select_pipeline => "Get-ChildItem | Select-Object -First 5",
+    get_item_measure_pipeline => "Get-Item x | Measure-Object",
     rg_filtered_file_listing => "rg --files --hidden -g NOW.md",
     rg_attached_file_filter => "rg --files --hidden --glob=NOW.md",
 );
@@ -200,6 +202,61 @@ fn worktree_python_quoted_absolute_path() {
 }
 
 #[test]
+fn piped_writers_require_an_explicit_mutation_path() {
+    let temp = worktree();
+    let root = temp
+        .path()
+        .join(".hive-manager/worktrees/12345678-1234-1234-1234-123456789abc/primary");
+    let hooks = root.join("guard-state").join(super::HOOK_DIR);
+    fs::create_dir_all(&hooks).unwrap();
+    let move_hook = format!("Get-Item '{}' | Move-Item -Destination x", hooks.display());
+    for command in [
+        r"Get-Item ..\..\.. | Remove-Item -Recurse -Force",
+        "Get-ChildItem .. | Remove-Item -Recurse -Force",
+        "Resolve-Path .. | Remove-Item -Recurse",
+        "Join-Path .. x | Remove-Item",
+        "Split-Path . | Remove-Item -Recurse",
+        "ls | rm -r",
+        &move_hook,
+    ] {
+        assert_denied(&root, &root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn piped_writer_options_and_redirects_do_not_bind_a_mutation_path() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in [
+        "Get-Item . | Move-Item -Destination:target",
+        "Get-Item . | Copy-Item -Destination target",
+        "Get-Item . | Remove-Item -Filter pattern",
+        "Get-Item . | Remove-Item -Exclude one, two",
+        "Get-Item . | Remove-Item > trace.txt",
+        "Write-Output data | Set-Content -Value data",
+        "Write-Output data | Out-File -Encoding utf8",
+    ] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn piped_writers_preserve_explicit_mutation_paths() {
+    let temp = worktree();
+    for command in [
+        "Get-Item x | Remove-Item -Recurse target",
+        "Get-Item x | Remove-Item -Path target",
+        "Get-Item x | Remove-Item -LiteralPath:target",
+        "Get-Item x | Move-Item -Destination dest -Path source",
+        "Write-Output data | Set-Content -Value data target",
+        "Write-Output data | Set-Content -Value:$data -Path target",
+        "Write-Output data | Out-File -Encoding utf8 -FilePath target",
+    ] {
+        assert_allowed(temp.path(), command);
+    }
+}
+
+#[test]
 fn package_operands_external_tools_and_root_overrides_stay_ambiguous() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("worktree");
@@ -213,11 +270,37 @@ fn package_operands_external_tools_and_root_overrides_stay_ambiguous() {
         "npm exec --package=test-fixture vitest", "npm install --prefix=..",
         "pnpm install -C ..", "yarn install --cwd='..'", "npm install --global",
         "npm exec vitest --prefix=..", "npm exec vitest --pack=test-fixture",
-        "npm ci test-fixture",
     ] {
         assert_denied(&root, &root, command, "command_ambiguous");
     }
     assert_denied(&root, temp.path(), "npm install", "command_ambiguous");
+}
+
+#[test]
+fn npm_ci_preserves_existing_option_admission() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in [
+        "npm ci --loglevel=error",
+        "npm ci --loglevel error",
+        "npm ci --foreground-scripts",
+    ] {
+        assert_eq!(
+            decision(root, root, command),
+            (GuardDecision::Allow, "project_runner".into()),
+            "{command}",
+        );
+    }
+    assert_denied(root, root, "npm ci --prefix=..", "command_ambiguous");
+}
+
+#[test]
+fn pnpm_run_rejects_directory_overrides() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in ["pnpm run --dir ../.. build", "pnpm run --dir=../.. build"] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
 }
 
 #[test]
@@ -264,6 +347,36 @@ fn tag_creation_does_not_admit_protected_pushes() {
     super::git_push::with_fixture_config(&global, || {
         assert_denied(root, root, "git tag v1; git push origin HEAD:main", "protected_git_push");
     });
+}
+
+#[test]
+fn annotated_git_tag_requires_an_explicit_message() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in [
+        "git tag -a v1",
+        "git tag --annotate v1",
+        "git tag -a v1 --message=",
+    ] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+    fs::write(root.join("message.txt"), "release\n").unwrap();
+    for command in [
+        "git tag --annotate v1 --message release",
+        "git tag --annotate v1 --message=release",
+        "git tag -a v1 -F message.txt",
+        "git tag -a v1 --file=message.txt",
+    ] {
+        assert_allowed(root, command);
+    }
+    fs::create_dir(root.join(".secrets")).unwrap();
+    fs::write(root.join(".secrets/message.txt"), "fixture").unwrap();
+    assert_denied(
+        root,
+        root,
+        "git tag -a v1 -F .secrets/message.txt",
+        "credential_path",
+    );
 }
 
 #[test]
