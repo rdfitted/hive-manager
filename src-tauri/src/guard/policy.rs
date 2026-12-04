@@ -252,10 +252,12 @@ impl Policy {
                 input.references.as_slice(),
             ),
         };
-        let structured_containment = matches!(
-            call.tool.to_ascii_lowercase().as_str(),
-            "move_file" | "delete_file"
-        );
+        let normalized_tool = call.tool.to_ascii_lowercase();
+        let normalized_action = normalized_tool
+            .rsplit("__")
+            .next()
+            .unwrap_or(normalized_tool.as_str());
+        let structured_containment = matches!(normalized_action, "move_file" | "delete_file");
         for raw in paths {
             let target = evaluate_target(raw, &call.cwd, seat);
             if !optional || target.has_resolved_target() {
@@ -266,9 +268,12 @@ impl Policy {
                 }
                 observed.targets.push(ObservedTarget {
                     target,
+                    cwd: call.cwd.clone(),
                     access: call.access,
                     folder_delete: false,
                 });
+            } else if structured_containment {
+                observed.containment_targets.push(target);
             }
         }
         observed.references.extend(
@@ -352,6 +357,7 @@ impl Policy {
 
 struct ObservedTarget {
     target: Target,
+    cwd: PathBuf,
     access: Access,
     folder_delete: bool,
 }
@@ -410,7 +416,7 @@ fn observe_segment(
     let git = segment.git_command();
     let search = segment.search_sources();
     let folder_delete = is_folder_delete_segment(segment);
-    let checks_containment = is_containment_segment(segment);
+    let is_move = is_move_or_rename(segment);
     if matches!(search, Some(Err(()))) {
         observed.mark_opaque(segment_index);
     }
@@ -424,17 +430,25 @@ fn observe_segment(
                 }
                 observed.targets.push(ObservedTarget {
                     target,
+                    cwd: directory.clone(),
                     access: Access::Read,
                     folder_delete: false,
                 });
             }
         }
-        if checks_containment {
+        if folder_delete {
             for raw in subtree_operands(segment) {
                 observed
                     .containment_targets
                     .push(evaluate_target(raw, directory, seat));
             }
+        } else if is_move {
+            push_move_containment_targets(
+                segment,
+                directory,
+                seat,
+                &mut observed.containment_targets,
+            );
         }
 
         let git_paths = git
@@ -494,7 +508,7 @@ fn observe_segment(
             if operand.top_pathspec {
                 if let Some(worktree) = top_pathspec_root.filter(|_| operand.spelling.len() > 2) {
                     operand.spelling = &operand.spelling[2..];
-                    observed.push_operand(&operand, worktree, seat, false);
+                    observed.push_operand(&operand, worktree, seat, false, false);
                 } else {
                     observed.mark_opaque(segment_index);
                 }
@@ -505,13 +519,14 @@ fn observe_segment(
             } else {
                 effective
             };
-            let target_folder_delete = folder_delete && !operand.redirected;
-            observed.push_operand(&operand, cwd, seat, target_folder_delete);
+            let recursive_delete = folder_delete && !operand.redirected;
+            let move_operand = is_move && !operand.redirected;
+            observed.push_operand(&operand, cwd, seat, recursive_delete, move_operand);
             if !operand.redirected {
                 if let Some(worktree) = explicit_worktree
                     .filter(|_| !prefixed_paths || worktree_root_operand(&operand, kind))
                 {
-                    observed.push_operand(&operand, worktree, seat, target_folder_delete);
+                    observed.push_operand(&operand, worktree, seat, recursive_delete, move_operand);
                 }
             }
         }
@@ -557,15 +572,19 @@ impl ObservedPaths {
         operand: &PathOperand<'_>,
         cwd: &Path,
         seat: &SeatState,
-        folder_delete: bool,
+        recursive_delete: bool,
+        move_operand: bool,
     ) {
         let raw = operand.spelling;
         if !operand.required && shell_reference_only(raw) {
             self.references
                 .push((Target::rejected(raw, cwd, seat), operand.access));
         } else {
+            let target = evaluate_target(raw, cwd, seat);
+            let folder_delete = recursive_delete || (move_operand && target_is_directory(&target));
             self.targets.push(ObservedTarget {
-                target: evaluate_target(raw, cwd, seat),
+                target,
+                cwd: cwd.to_path_buf(),
                 access: operand.access,
                 folder_delete,
             });
@@ -711,12 +730,17 @@ impl EvalContext<'_> {
         self.identity.can_write_state(target)
     }
 
-    fn worktree_session_write(&self, target: &Target, folder_delete: bool) -> WorktreeSessionWrite {
+    fn worktree_session_write(
+        &self,
+        target: &Target,
+        cwd: &Path,
+        folder_delete: bool,
+    ) -> WorktreeSessionWrite {
         self.seat.worktree.as_deref().map_or(
             WorktreeSessionWrite::NotOwnWorktreeSession,
             |root| {
                 self.identity
-                    .classify_worktree_session_write(target, root, folder_delete)
+                    .classify_worktree_session_write(target, cwd, root, folder_delete)
             },
         )
     }
@@ -724,7 +748,7 @@ impl EvalContext<'_> {
     fn matches_worktree_session_deny(&self) -> bool {
         self.observed.targets.iter().any(|entry| {
             entry.access == Access::Write
-                && self.worktree_session_write(&entry.target, entry.folder_delete)
+                && self.worktree_session_write(&entry.target, &entry.cwd, entry.folder_delete)
                     == WorktreeSessionWrite::RoutineDeny
         })
     }
@@ -778,16 +802,24 @@ impl EvalContext<'_> {
         self.observed
             .targets
             .iter()
-            .map(|entry| (&entry.target, entry.access, entry.folder_delete, false))
+            .map(|entry| {
+                (
+                    &entry.target,
+                    entry.cwd.as_path(),
+                    entry.access,
+                    entry.folder_delete,
+                    false,
+                )
+            })
             .chain(
                 self.observed
                     .references
                     .iter()
-                    .map(|(target, access)| (target, *access, false, true)),
+                    .map(|(target, access)| (target, Path::new(""), *access, false, true)),
             )
-            .any(|(target, observed, folder_delete, reference)| {
+            .any(|(target, cwd, observed, folder_delete, reference)| {
                 access.is_none_or(|access| access == observed)
-                    && pattern.matches(target, observed, folder_delete, self, reference)
+                    && pattern.matches(target, cwd, observed, folder_delete, self, reference)
             })
     }
 
@@ -868,6 +900,7 @@ impl PathPattern {
     fn matches(
         &self,
         target: &Target,
+        cwd: &Path,
         observed_access: Access,
         folder_delete: bool,
         context: &EvalContext<'_>,
@@ -894,7 +927,11 @@ impl PathPattern {
                                 }) && (reference
                                     || !matches!(
                                         *worktree_session.get_or_init(|| {
-                                            context.worktree_session_write(target, folder_delete)
+                                            context.worktree_session_write(
+                                                target,
+                                                cwd,
+                                                folder_delete,
+                                            )
                                         }),
                                         WorktreeSessionWrite::Allowed
                                             | WorktreeSessionWrite::RoutineDeny
@@ -1143,7 +1180,7 @@ fn agy_hook_cwd_message(seat: &SeatState) -> String {
     }
 }
 
-const AMBIGUOUS_GATE_REQUEST_GUIDANCE: &str = r#" If you need this command, do not end your turn blocked: send your coordinator "GATE REQUEST: <exact command> | why" and continue with other work; never retry it in another form."#;
+pub(super) const AMBIGUOUS_GATE_REQUEST_GUIDANCE: &str = r#" If you need this command, do not end your turn blocked: send your coordinator "GATE REQUEST: <exact command> | why" and continue with other work; never retry it in another form."#;
 
 fn ambiguous_command_message(segments: &[Segment], rejected_indices: &[usize]) -> String {
     let mut message = ambiguous_command_base(segments, rejected_indices);
@@ -1244,13 +1281,239 @@ fn ambiguous_command_base(segments: &[Segment], rejected_indices: &[usize]) -> S
 }
 
 fn is_folder_delete_segment(segment: &Segment) -> bool {
-    matches!(segment.program(), "rd" | "rmdir")
-        || is_recursive_remove(segment)
-        || is_move_or_rename(segment)
+    matches!(segment.program(), "rd" | "rmdir") || is_recursive_remove(segment)
 }
 
-fn is_containment_segment(segment: &Segment) -> bool {
-    is_folder_delete_segment(segment)
+fn target_is_directory(target: &Target) -> bool {
+    target.raw().trim_end().ends_with(['/', '\\'])
+        || target.resolved().is_some_and(Path::is_dir)
+}
+
+fn target_exists_on_disk(target: &Target) -> bool {
+    target
+        .resolved()
+        .is_some_and(|path| path.exists() || std::fs::symlink_metadata(path).is_ok())
+}
+
+enum MoveArgRole {
+    Skip,
+    Source,
+    Dest,
+}
+
+struct MoveOperands<'a> {
+    sources: Vec<&'a str>,
+    destination: Option<&'a str>,
+    no_target_directory: bool,
+    rename_in_place: bool,
+}
+
+fn move_operands(segment: &Segment) -> MoveOperands<'_> {
+    let program = segment.program();
+    let cmd_style = matches!(program, "move" | "ren" | "rename");
+    let rename_in_place = matches!(program, "ren" | "rename" | "rename-item" | "rni");
+    let ps_style = matches!(program, "move-item" | "mi" | "rename-item" | "rni");
+
+    let mut explicit_sources = Vec::new();
+    let mut explicit_dest: Option<&str> = None;
+    let mut positional = Vec::new();
+    let mut next_role: Option<MoveArgRole> = None;
+    let mut after_double_dash = false;
+    let mut no_target_directory = false;
+
+    for arg in segment.command_args() {
+        if let Some(role) = next_role.take() {
+            match role {
+                MoveArgRole::Skip => {}
+                MoveArgRole::Source => explicit_sources.push(arg),
+                MoveArgRole::Dest => explicit_dest = Some(arg),
+            }
+            continue;
+        }
+        if after_double_dash {
+            positional.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if cmd_style && (is_cmd_switch(arg) || arg.eq_ignore_ascii_case("/-y")) {
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if program == "mv" {
+                if arg == "-T" || arg == "--no-target-directory" {
+                    no_target_directory = true;
+                } else if arg == "-t" || arg == "--target-directory" {
+                    next_role = Some(MoveArgRole::Dest);
+                } else if let Some(val) = arg.strip_prefix("--target-directory=") {
+                    if !val.is_empty() {
+                        explicit_dest = Some(val);
+                    }
+                } else if let Some(val) = arg.strip_prefix("-t") {
+                    if !val.is_empty() {
+                        explicit_dest = Some(val);
+                    }
+                } else if arg == "-S" || arg == "--suffix" {
+                    next_role = Some(MoveArgRole::Skip);
+                }
+                continue;
+            }
+            if ps_style {
+                if let Some((flag, value)) = rest.split_once([':', '=']) {
+                    let lower = flag.trim_start_matches('-').to_ascii_lowercase();
+                    if !value.is_empty() {
+                        if matches!(lower.as_str(), "path" | "literalpath" | "lp") {
+                            explicit_sources.push(value);
+                        } else if matches!(lower.as_str(), "destination" | "dest" | "newname") {
+                            explicit_dest = Some(value);
+                        }
+                    }
+                    continue;
+                }
+                let lower = rest.trim_start_matches('-').to_ascii_lowercase();
+                if matches!(lower.as_str(), "path" | "literalpath" | "lp") {
+                    next_role = Some(MoveArgRole::Source);
+                } else if matches!(lower.as_str(), "destination" | "dest" | "newname") {
+                    next_role = Some(MoveArgRole::Dest);
+                } else if matches!(
+                    lower.as_str(),
+                    "filter"
+                        | "include"
+                        | "exclude"
+                        | "credential"
+                        | "erroraction"
+                        | "ea"
+                        | "warningaction"
+                        | "wa"
+                        | "informationaction"
+                        | "outvariable"
+                        | "errorvariable"
+                ) {
+                    next_role = Some(MoveArgRole::Skip);
+                }
+                continue;
+            }
+            continue;
+        }
+        positional.push(arg);
+    }
+
+    let (sources, destination) = if explicit_dest.is_some() {
+        explicit_sources.extend(positional);
+        (explicit_sources, explicit_dest)
+    } else if !explicit_sources.is_empty() {
+        let dest = if positional.is_empty() {
+            (ps_style && !rename_in_place).then_some(".")
+        } else {
+            let last = positional.pop();
+            explicit_sources.extend(positional);
+            last
+        };
+        (explicit_sources, dest)
+    } else if positional.len() >= 2 {
+        let dest = positional.pop();
+        (positional, dest)
+    } else {
+        let dest = (ps_style && !rename_in_place && !positional.is_empty()).then_some(".");
+        (positional, dest)
+    };
+
+    MoveOperands {
+        sources,
+        destination,
+        no_target_directory,
+        rename_in_place,
+    }
+}
+
+fn source_basename(raw: &str, target: &Target) -> Option<String> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if !leaf.is_empty() && !matches!(leaf, "." | "..") && !leaf.ends_with(':') {
+        return Some(leaf.to_owned());
+    }
+    target
+        .requested()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+fn join_raw_entry(dest_raw: &str, leaf: &str) -> String {
+    if dest_raw.ends_with(['/', '\\']) {
+        format!("{dest_raw}{leaf}")
+    } else {
+        format!("{dest_raw}/{leaf}")
+    }
+}
+
+fn push_move_containment_targets(
+    segment: &Segment,
+    directory: &Path,
+    seat: &SeatState,
+    containment_targets: &mut Vec<Target>,
+) {
+    let moves = move_operands(segment);
+    let mut source_targets: Vec<(&str, Target)> = Vec::with_capacity(moves.sources.len());
+    for raw in moves.sources {
+        let target = evaluate_target(raw, directory, seat);
+        source_targets.push((raw, target));
+    }
+
+    if let Some(dest_raw) = moves.destination {
+        if moves.rename_in_place {
+            if source_targets.is_empty() {
+                let dest_target = evaluate_target(dest_raw, directory, seat);
+                if dest_target.resolved().is_none() || target_exists_on_disk(&dest_target) {
+                    containment_targets.push(dest_target);
+                }
+            } else {
+                for (_, src_target) in &source_targets {
+                    let parent = src_target
+                        .requested()
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(directory);
+                    let entry_target = evaluate_target(dest_raw, parent, seat);
+                    if entry_target.resolved().is_none() || target_exists_on_disk(&entry_target) {
+                        containment_targets.push(entry_target);
+                    }
+                }
+            }
+        } else {
+            let dest_target = evaluate_target(dest_raw, directory, seat);
+            if dest_target.resolved().is_none() {
+                containment_targets.push(dest_target);
+            } else if moves.no_target_directory
+                || !dest_target.resolved().is_some_and(Path::is_dir)
+            {
+                if target_exists_on_disk(&dest_target) {
+                    containment_targets.push(dest_target);
+                }
+            } else if source_targets.is_empty() {
+                containment_targets.push(dest_target);
+            } else {
+                for (src_raw, src_target) in &source_targets {
+                    if let Some(leaf) = source_basename(src_raw, src_target) {
+                        let entry_raw = join_raw_entry(dest_raw, &leaf);
+                        let entry_target = evaluate_target(&entry_raw, directory, seat);
+                        if entry_target.resolved().is_none() || target_exists_on_disk(&entry_target)
+                        {
+                            containment_targets.push(entry_target);
+                        }
+                    } else {
+                        containment_targets.push(evaluate_target(dest_raw, directory, seat));
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, src_target) in source_targets {
+        containment_targets.push(src_target);
+    }
 }
 
 fn is_recursive_remove(segment: &Segment) -> bool {

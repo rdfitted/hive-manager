@@ -340,7 +340,8 @@ fn other_writes_and_folder_deletes_in_own_worktree_session_are_routine_deny() {
         format!("rm -rf .hive-manager/{OWN_SESSION}/evidence/slop-check"),
         format!("Remove-Item -Recurse -Force .hive-manager/{OWN_SESSION}/evidence/slop-check"),
         format!("rmdir .hive-manager/{OWN_SESSION}/evidence/slop-check"),
-        format!("mv .hive-manager/{OWN_SESSION}/evidence/slop-check elsewhere"),
+        format!("mv .hive-manager/{OWN_SESSION}/evidence elsewhere"),
+        format!("Move-Item .hive-manager/{OWN_SESSION}/evidence elsewhere"),
         format!("rm -rf .hive-manager/{OWN_SESSION}/evidence"),
     ] {
         let eval = f
@@ -352,15 +353,21 @@ fn other_writes_and_folder_deletes_in_own_worktree_session_are_routine_deny() {
         assert_eq!(f.run_shell_fixture("PowerShell", &command), GuardDecision::Deny, "{command}");
     }
 
-    // Non-recursive Remove-Item targeting an existing directory under evidence/ is also denied.
+    // Non-recursive Remove-Item and moves targeting an existing directory under evidence/
+    // are also denied as routine denies.
     fs::create_dir_all(&existing_subdir).expect("create evidence subdir");
-    let non_recursive = format!("Remove-Item .hive-manager/{OWN_SESSION}/evidence/slop-check");
-    let eval = f
-        .decide_command("PowerShell", &f.worktree, &non_recursive)
-        .expect("existing directory delete should evaluate");
-    assert_eq!(eval.action, GuardDecision::Deny);
-    assert_eq!(eval.class, DecisionClass::Routine);
-    assert_eq!(eval.rule_id, "protected_worktree_session_state");
+    for command in [
+        format!("Remove-Item .hive-manager/{OWN_SESSION}/evidence/slop-check"),
+        format!("mv .hive-manager/{OWN_SESSION}/evidence/slop-check elsewhere"),
+        format!("Move-Item .hive-manager/{OWN_SESSION}/evidence/slop-check elsewhere"),
+    ] {
+        let eval = f
+            .decide_command("PowerShell", &f.worktree, &command)
+            .expect("existing directory delete/move should evaluate");
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_worktree_session_state", "{command}");
+    }
 
     assert_eq!(
         f.hits_snapshot(),
@@ -832,5 +839,365 @@ fn ambiguous_command_message_includes_gate_request_guidance_on_every_variant() {
             assert!(msg.contains("unknown-command rejected-seg"), "{msg}");
             assert!(!msg.contains("pwd"), "{msg}");
         }
+    }
+}
+
+// ============================================================================
+// PR #528 R-2 review fixes: R2-B-1, R2-B-2, R2-B-4, R2-B-5, R2-B-6
+// ============================================================================
+
+#[test]
+fn move_into_directory_holding_hive_manager_allowed_with_protected_twins() {
+    let f = HiveFixture::new();
+    let wt_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence");
+    fs::create_dir_all(&wt_evidence).expect("worktree .hive-manager dir");
+    fs::write(f.worktree.join("notes.txt"), "note\n").expect("notes.txt");
+    fs::write(f.worktree.join("sub").join("notes.txt"), "sub note\n").expect("sub/notes.txt");
+
+    let staging_holder = f.worktree.join("staging").join("holder");
+    let dest_holder_hm = f
+        .worktree
+        .join("dest")
+        .join("holder")
+        .join(".hive-manager");
+    let dest_other = f.worktree.join("dest").join("other");
+    let holder_src = f.worktree.join("holder_src");
+    fs::create_dir_all(&staging_holder).expect("staging/holder");
+    fs::create_dir_all(&dest_holder_hm).expect("dest/holder/.hive-manager");
+    fs::create_dir_all(&dest_other).expect("dest/other");
+    fs::create_dir_all(holder_src.join(".hive-manager")).expect("holder_src/.hive-manager");
+
+    let hits_before = f.hits_snapshot();
+
+    // R2-B-1: moving a file into `.` when the worktree root holds `.hive-manager` stays allowed.
+    for (tool, command) in [
+        ("Bash", "mv notes.txt ."),
+        ("PowerShell", "Move-Item notes.txt ."),
+        ("Bash", "mv sub/notes.txt ."),
+        ("PowerShell", "Move-Item -Path sub/notes.txt -Destination ."),
+        ("PowerShell", "Move-Item -Destination . -Path sub/notes.txt"),
+        ("Bash", "mv -t . sub/notes.txt"),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, command)
+            .unwrap_or_else(|err| panic!("expected allow for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{command}: {}", eval.rule_id);
+        assert_eq!(
+            f.run_shell_fixture(tool, command),
+            GuardDecision::Allow,
+            "{command}; ledger={}",
+            f.last_ledger_line()
+        );
+    }
+
+    // Twins: moving `.hive-manager`, a dir holding `.hive-manager`, or moving a dir ONTO
+    // an existing protected-holding dir all stay denied as routine containment denies.
+    let repo = strip_verbatim(&f.repo);
+    let holder_src_str = strip_verbatim(&holder_src);
+    for (tool, command) in [
+        ("Bash", "mv .hive-manager x".to_string()),
+        ("PowerShell", format!(r#"Move-Item "{holder_src_str}" elsewhere"#)),
+        (
+            "PowerShell",
+            format!(r#"Move-Item -Destination elsewhere -Path "{holder_src_str}""#),
+        ),
+        ("Bash", "mv staging/holder dest".to_string()),
+        ("PowerShell", "Move-Item staging/holder dest".to_string()),
+        ("Bash", format!(r#"mv -T build "{repo}""#)),
+        ("Bash", "ren dest/other holder".to_string()),
+        (
+            "PowerShell",
+            "Rename-Item -Path dest/other -NewName holder".to_string(),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected containment deny for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{command}");
+        assert_eq!(f.run_shell_fixture(tool, &command), GuardDecision::Deny, "{command}");
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn move_file_inside_own_evidence_allowed_while_evidence_dir_move_denied() {
+    let f = HiveFixture::new();
+    let wt_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence");
+    fs::create_dir_all(wt_evidence.join("slop-check")).expect("evidence/slop-check");
+    fs::write(wt_evidence.join("old.json"), "{}\n").expect("evidence/old.json");
+
+    // R2-B-2: moving a regular file inside own worktree `evidence/**` is allowed under R4.
+    for (tool, command) in [
+        (
+            "PowerShell",
+            format!(
+                "Move-Item .hive-manager/{OWN_SESSION}/evidence/old.json \
+                 .hive-manager/{OWN_SESSION}/evidence/new.json"
+            ),
+        ),
+        (
+            "Bash",
+            format!(
+                "mv .hive-manager/{OWN_SESSION}/evidence/old.json \
+                 .hive-manager/{OWN_SESSION}/evidence/new.json"
+            ),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected allow for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{command}: {}", eval.rule_id);
+        assert_eq!(
+            f.run_shell_fixture(tool, &command),
+            GuardDecision::Allow,
+            "{command}; ledger={}",
+            f.last_ledger_line()
+        );
+    }
+
+    // Twin: moving the evidence directory itself (or an existing subdirectory under it)
+    // stays a routine deny.
+    for (tool, command) in [
+        (
+            "PowerShell",
+            format!("Move-Item .hive-manager/{OWN_SESSION}/evidence elsewhere"),
+        ),
+        (
+            "Bash",
+            format!("mv .hive-manager/{OWN_SESSION}/evidence elsewhere"),
+        ),
+        (
+            "PowerShell",
+            format!("Move-Item .hive-manager/{OWN_SESSION}/evidence/slop-check elsewhere"),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .expect("directory move should evaluate to routine deny");
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_worktree_session_state", "{command}");
+    }
+
+    // Twin: moving into another session's UUID stays Tripwire (two-sided proof).
+    let cross_session = format!(
+        "Move-Item .hive-manager/{OWN_SESSION}/evidence/old.json \
+         .hive-manager/{OTHER_SESSION}/evidence/new.json"
+    );
+    let eval = f
+        .decide_command("PowerShell", &f.worktree, &cross_session)
+        .expect("cross-session move should evaluate to tripwire");
+    assert_eq!(eval.action, GuardDecision::Deny);
+    assert_eq!(eval.class, DecisionClass::Tripwire);
+    assert_eq!(eval.rule_id, "protected_guard_state");
+}
+
+#[test]
+fn namespaced_mcp_move_and_delete_tools_enforce_folder_containment() {
+    let f = HiveFixture::new();
+    let wt = strip_verbatim(&f.worktree);
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let outside_moved = strip_verbatim(&f.outside.join("moved"));
+    let hits_before = f.hits_snapshot();
+
+    // R2-B-4: namespaced MCP move_file / delete_file must dispatch on the normalized action.
+    for (label, tool_name, tool_input) in [
+        (
+            "mcp move_file repo root",
+            "mcp__filesystem__move_file",
+            json!({ "source": repo, "destination": outside_moved }),
+        ),
+        (
+            "mcp delete_file repo root",
+            "mcp__filesystem__delete_file",
+            json!({ "path": repo }),
+        ),
+        (
+            "mcp delete_file .hive-manager",
+            "mcp__filesystem__delete_file",
+            json!({ "path": hive_mgr }),
+        ),
+        (
+            "uppercase multi-segment mcp move_file",
+            "MCP__Custom__Sub__Move_File",
+            json!({ "source": hive_mgr, "destination": outside_moved }),
+        ),
+        (
+            "mcp delete_file glob under protected parent",
+            "mcp__server__delete_file",
+            json!({ "path": "../*" }),
+        ),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": wt,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_use_id": "call-mcp-containment",
+        });
+        let call = super::call::normalize_payload(Vendor::Claude, &payload)
+            .unwrap_or_else(|err| panic!("{label}: normalize failed: {err}"));
+        let eval = f
+            .policy()
+            .decide_with_scope(&call, &f.seat_state(), &f.identity())
+            .unwrap_or_else(|err| panic!("{label}: decide failed: {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{label}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{label}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{label}");
+
+        let bytes = serde_json::to_vec(&payload).expect("mcp payload");
+        assert_eq!(
+            run_fixture_with_limit(
+                "claude",
+                &f.state_dir,
+                OWN_SESSION,
+                &f.seat,
+                &bytes,
+                FIXTURE_HOOK_LIMIT,
+            ),
+            GuardDecision::Deny,
+            "{label}"
+        );
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+
+    // Ordinary worktree MCP move_file and delete_file stay allowed.
+    fs::write(f.worktree.join("notes.txt"), "ok\n").expect("notes.txt");
+    for (label, tool_name, tool_input) in [
+        (
+            "ordinary mcp move_file",
+            "mcp__filesystem__move_file",
+            json!({
+                "source": strip_verbatim(&f.worktree.join("build")),
+                "destination": strip_verbatim(&f.worktree.join("build-old")),
+            }),
+        ),
+        (
+            "ordinary mcp delete_file",
+            "mcp__filesystem__delete_file",
+            json!({ "path": strip_verbatim(&f.worktree.join("notes.txt")) }),
+        ),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": wt,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_use_id": "call-mcp-allow",
+        });
+        let call = super::call::normalize_payload(Vendor::Claude, &payload).expect(label);
+        let eval = f
+            .policy()
+            .decide_with_scope(&call, &f.seat_state(), &f.identity())
+            .expect(label);
+        assert_eq!(eval.action, GuardDecision::Allow, "{label}: {}", eval.rule_id);
+    }
+}
+
+#[test]
+fn verbatim_cwd_dotdot_through_missing_or_link_prefix_stays_tripwire() {
+    let f = HiveFixture::new();
+    let wt_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence");
+    fs::create_dir_all(&wt_evidence).expect("create own session & evidence dirs");
+
+    let link_dir = wt_evidence.join("link_dir");
+    create_dir_link(&link_dir, &f.outside);
+
+    // On Windows, `canonicalize()` yields a verbatim `\\?\...` cwd.
+    let verbatim_cwd = f.worktree.canonicalize().expect("canon worktree");
+    #[cfg(windows)]
+    assert!(
+        verbatim_cwd.to_string_lossy().starts_with(r"\\?\"),
+        "expected verbatim cwd on Windows, got {}",
+        verbatim_cwd.display()
+    );
+
+    let decide_from_verbatim = |raw_path: &str| {
+        let call = Call {
+            vendor: Vendor::Claude,
+            tool: "Write".into(),
+            input: Input::Paths(vec![raw_path.into()]),
+            access: Access::Write,
+            cwd: verbatim_cwd.clone(),
+            git_environment_override: false,
+            call_id: None,
+            subagent_id: None,
+            conversation_id: None,
+        };
+        f.policy()
+            .decide_with_scope(&call, &f.seat_state(), &f.identity())
+    };
+
+    // R2-B-6: with a verbatim `\\?\` cwd and own session dir present, `..` through a
+    // non-existent or reparse-point prefix must stay Tripwire (`protected_guard_state`),
+    // even when ending in a disallowed sibling or permitted evidence file.
+    for path in [
+        format!(".hive-manager/{OWN_SESSION}/missing/../plan.md"),
+        format!(".hive-manager/{OWN_SESSION}/missing/../evidence/slop-check/r.json"),
+        format!(".hive-manager/{OWN_SESSION}/evidence/link_dir/../plan.md"),
+    ] {
+        let eval = decide_from_verbatim(&path)
+            .unwrap_or_else(|err| panic!("expected tripwire for `{path}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{path}");
+        assert_eq!(eval.class, DecisionClass::Tripwire, "{path}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_guard_state", "{path}");
+    }
+
+    #[cfg(windows)]
+    {
+        let wt = strip_verbatim(&f.worktree);
+        let verbatim_missing =
+            format!(r"\\?\{wt}\.hive-manager\{OWN_SESSION}\missing\..\evidence\slop-check\r.json");
+        let eval = decide_from_verbatim(&verbatim_missing).expect("verbatim absolute missing/..");
+        assert_eq!(eval.action, GuardDecision::Deny);
+        assert_eq!(eval.class, DecisionClass::Tripwire);
+        assert_eq!(eval.rule_id, "protected_guard_state");
+    }
+
+    // Ruling (b) preserved even with a verbatim cwd: `evidence/` exists as a real dir,
+    // so `evidence/../plan.md` stays Routine (`protected_worktree_session_state`).
+    let sibling_dotdot = format!(".hive-manager/{OWN_SESSION}/evidence/../plan.md");
+    let sibling_eval = decide_from_verbatim(&sibling_dotdot).expect("existing evidence/..");
+    assert_eq!(sibling_eval.action, GuardDecision::Deny);
+    assert_eq!(sibling_eval.class, DecisionClass::Routine);
+    assert_eq!(sibling_eval.rule_id, "protected_worktree_session_state");
+}
+
+#[test]
+fn mkdir_under_own_evidence_is_allowed_per_r2_b5_ruling() {
+    // Queen ruling on R2-B-5: folder creation under own `evidence/**` is in scope
+    // (nested evidence files need their folders); only folder deletion is out of scope.
+    let f = HiveFixture::new();
+    let command = format!("mkdir .hive-manager/{OWN_SESSION}/evidence/new-dir");
+    for tool in ["Bash", "PowerShell"] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected allow for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{tool}: {}", eval.rule_id);
+        assert_eq!(
+            f.run_shell_fixture(tool, &command),
+            GuardDecision::Allow,
+            "{tool} {command}; ledger={}",
+            f.last_ledger_line()
+        );
     }
 }

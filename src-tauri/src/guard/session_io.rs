@@ -1,7 +1,7 @@
 //! Exceptions tied to the application's verified session and launch seat.
 
 use super::paths::{components, long_spelling, reserved_component, within_protected, Target};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_HIVE_API_PORT: u16 = 18800;
 
@@ -37,6 +37,7 @@ impl SeatContext<'_> {
     pub fn classify_worktree_session_write(
         &self,
         target: &Target,
+        cwd: &Path,
         worktree: &Path,
         folder_delete: bool,
     ) -> WorktreeSessionWrite {
@@ -56,6 +57,9 @@ impl SeatContext<'_> {
         let Some(resolved) = target.resolved() else {
             return WorktreeSessionWrite::NotOwnWorktreeSession;
         };
+        if !dotdot_prefixes_are_real_dirs(target.raw(), cwd) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
         let Ok(canonical_worktree) = std::fs::canonicalize(worktree) else {
             return WorktreeSessionWrite::NotOwnWorktreeSession;
         };
@@ -1011,4 +1015,130 @@ fn safe_worktree_state_jsonl_name(file: &str) -> bool {
         && stem
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// If the raw operand string (before any join onto a verbatim `\\?\` Windows `cwd`)
+/// contains a `..` component, require every prefix before each `..` to exist as a
+/// real directory (`symlink_metadata`, not a symlink or Windows reparse point).
+/// Otherwise fail closed as `NotOwnWorktreeSession` (Tripwire).
+fn dotdot_prefixes_are_real_dirs(raw: &str, cwd: &Path) -> bool {
+    if !raw.split(['/', '\\']).any(|part| part == "..") {
+        return true;
+    }
+    if raw.starts_with(['~', '$', '%']) {
+        return false;
+    }
+    let normalized = raw.replace('\\', "/");
+    let (mut current, rest, is_relative) = if let Some(inner) = normalized.strip_prefix("//?/") {
+        if inner
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            let unc = &inner[4..];
+            let mut segs = unc.splitn(3, '/');
+            let (Some(server), Some(share)) = (segs.next(), segs.next()) else {
+                return false;
+            };
+            if server.is_empty() || share.is_empty() {
+                return false;
+            }
+            (
+                PathBuf::from(format!("\\\\?\\UNC\\{server}\\{share}")),
+                segs.next().unwrap_or_default(),
+                false,
+            )
+        } else if inner.as_bytes().len() >= 3
+            && inner.as_bytes()[0].is_ascii_alphabetic()
+            && inner.as_bytes()[1] == b':'
+            && inner.as_bytes()[2] == b'/'
+        {
+            (
+                PathBuf::from(format!("\\\\?\\{}\\", &inner[..2])),
+                &inner[3..],
+                false,
+            )
+        } else {
+            return false;
+        }
+    } else if normalized.starts_with("//./") {
+        return false;
+    } else if let Some(unc) = normalized.strip_prefix("//") {
+        let mut segs = unc.splitn(3, '/');
+        let (Some(server), Some(share)) = (segs.next(), segs.next()) else {
+            return false;
+        };
+        if server.is_empty() || share.is_empty() {
+            return false;
+        }
+        (
+            PathBuf::from(format!("\\\\{server}\\{share}")),
+            segs.next().unwrap_or_default(),
+            false,
+        )
+    } else if normalized.as_bytes().get(1) == Some(&b':')
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+    {
+        if normalized.as_bytes().get(2) == Some(&b'/') {
+            (
+                PathBuf::from(format!("{}\\", &normalized[..2])),
+                &normalized[3..],
+                false,
+            )
+        } else {
+            return false;
+        }
+    } else if let Some(rooted) = normalized.strip_prefix('/') {
+        if cfg!(windows) {
+            return false;
+        }
+        (PathBuf::from("/"), rooted, false)
+    } else {
+        if cwd.as_os_str().is_empty() {
+            return false;
+        }
+        (cwd.to_path_buf(), normalized.as_str(), true)
+    };
+
+    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(last_dotdot) = parts.iter().rposition(|&part| part == "..") else {
+        return true;
+    };
+    for (index, part) in parts.into_iter().enumerate() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if !is_real_directory(&current) {
+                return false;
+            }
+            if !current.pop() {
+                return false;
+            }
+            continue;
+        }
+        current.push(part);
+        if is_relative && index < last_dotdot && !is_real_directory(&current) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
 }
