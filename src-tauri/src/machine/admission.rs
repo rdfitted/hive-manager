@@ -21,8 +21,9 @@ pub(super) struct ReserveInput {
 pub struct LowMemory {
     pub available_bytes: u64,
     pub reserve_bytes: u64,
+    #[serde(skip)]
     pub reserve_source: ProfileSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub profile_path: Option<PathBuf>,
 }
 

@@ -211,11 +211,18 @@ fn probe_gate_occupancy(gates_root: Option<&Path>) -> Option<GateOccupancy> {
     })
 }
 
+fn desktop_low_memory_payload(error: &admission::LowMemory) -> serde_json::Value {
+    serde_json::json!({
+        "available_bytes": error.available_bytes,
+        "reserve_bytes": error.reserve_bytes,
+    })
+}
+
 fn emit_low_memory(agent_id: &str, error: admission::LowMemory, app: Option<&AppHandle>) {
     tracing::warn!(%error, %agent_id, "refused agent spawn");
     let Some(event) = low_memory_event(agent_id, &error) else {
         if let Some(app) = app {
-            if let Err(error) = app.emit("machine-low-memory", &error) {
+            if let Err(error) = app.emit("machine-low-memory", desktop_low_memory_payload(&error)) {
                 tracing::warn!(%error, "could not emit desktop low-memory event");
             }
         }
@@ -377,5 +384,25 @@ mod tests {
             manager.kill(AGENT).unwrap();
         }
         assert!(subscriber.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_low_memory_payload_keeps_two_field_shape() {
+        let error = admission::LowMemory {
+            available_bytes: 99,
+            reserve_bytes: 100,
+            reserve_source: profile::ProfileSource::File,
+            profile_path: Some(PathBuf::from(r"C:\fixture\machine-profile.toml")),
+        };
+        let expected = serde_json::json!({
+            "available_bytes": 99,
+            "reserve_bytes": 100,
+        });
+        assert_eq!(desktop_low_memory_payload(&error), expected);
+        assert_eq!(serde_json::to_value(&error).unwrap(), expected);
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("machine.low_memory:"));
+        assert!(rendered.contains("profile override"));
+        assert!(rendered.contains(r"C:\fixture\machine-profile.toml"));
     }
 }

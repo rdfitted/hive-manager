@@ -869,16 +869,56 @@ pub(crate) struct WindowsSpawnResolution {
 }
 
 #[cfg(windows)]
+fn is_safe_windows_refreshed_path_dir(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return false;
+    }
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), Some(Component::RootDir))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+#[cfg(windows)]
+fn join_windows_paths(entries: &[PathBuf]) -> OsString {
+    std::env::join_paths(entries).unwrap_or_else(|_| {
+        let mut combined = OsString::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if index > 0 {
+                combined.push(";");
+            }
+            combined.push(entry.as_os_str());
+        }
+        combined
+    })
+}
+
+#[cfg(windows)]
+fn sanitize_windows_refreshed_path(raw: &OsStr) -> Option<OsString> {
+    let entries: Vec<PathBuf> = std::env::split_paths(raw)
+        .map(trim_windows_path_quotes)
+        .filter(|path| is_safe_windows_refreshed_path_dir(path))
+        .collect();
+    (!entries.is_empty()).then(|| join_windows_paths(&entries))
+}
+
+#[cfg(windows)]
 pub(crate) fn merge_windows_paths(refreshed: &OsStr, current: &OsStr) -> OsString {
     use std::collections::HashSet;
 
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for path in std::env::split_paths(refreshed).chain(std::env::split_paths(current)) {
-        let trimmed = trim_windows_path_quotes(path);
-        if trimmed.as_os_str().is_empty() {
-            continue;
-        }
+    let safe_refreshed = std::env::split_paths(refreshed)
+        .map(trim_windows_path_quotes)
+        .filter(|path| is_safe_windows_refreshed_path_dir(path));
+    let current_entries = std::env::split_paths(current)
+        .map(trim_windows_path_quotes)
+        .filter(|path| !path.as_os_str().is_empty());
+    for trimmed in safe_refreshed.chain(current_entries) {
         let normalized = trimmed
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
@@ -887,16 +927,7 @@ pub(crate) fn merge_windows_paths(refreshed: &OsStr, current: &OsStr) -> OsStrin
             entries.push(trimmed);
         }
     }
-    std::env::join_paths(&entries).unwrap_or_else(|_| {
-        let mut combined = OsString::new();
-        for (index, entry) in entries.into_iter().enumerate() {
-            if index > 0 {
-                combined.push(";");
-            }
-            combined.push(entry.as_os_str());
-        }
-        combined
-    })
+    join_windows_paths(&entries)
 }
 
 pub(crate) fn resolve_from_refreshed_path_in(
@@ -909,6 +940,12 @@ pub(crate) fn resolve_from_refreshed_path_in(
     if refreshed_path == current_path {
         return None;
     }
+    #[cfg(windows)]
+    {
+        let sanitized = sanitize_windows_refreshed_path(refreshed_path)?;
+        return resolve_executable_in_path(executable, sanitized.as_os_str(), pathext);
+    }
+    #[cfg(not(windows))]
     resolve_executable_in_path(executable, refreshed_path, pathext)
 }
 
@@ -929,14 +966,15 @@ where
     if resolve_executable_in_path(executable, current_path, pathext).is_some() {
         return None;
     }
-    let refreshed_path = refresh_path()?;
+    let raw_refreshed = refresh_path()?;
+    let sanitized_refreshed = sanitize_windows_refreshed_path(raw_refreshed.as_os_str())?;
     let resolved = resolve_from_refreshed_path_in(
         executable,
         current_path,
-        Some(refreshed_path.as_os_str()),
+        Some(sanitized_refreshed.as_os_str()),
         pathext,
     )?;
-    let child_path = merge_windows_paths(&refreshed_path, current_path);
+    let child_path = merge_windows_paths(&sanitized_refreshed, current_path);
     Some(WindowsSpawnResolution {
         executable: resolved,
         child_path,
@@ -944,8 +982,18 @@ where
 }
 
 #[cfg(windows)]
+fn windows_reg_exe_path(system_root: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .map(|value| trim_windows_path_quotes(PathBuf::from(value)))
+        .filter(|path| is_safe_windows_refreshed_path_dir(path))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("reg.exe")
+}
+
+#[cfg(windows)]
 fn default_windows_path_query(key: &'static str) -> Command {
-    let mut command = Command::new("reg.exe");
+    let system_root = std::env::var_os("SystemRoot");
+    let mut command = Command::new(windows_reg_exe_path(system_root.as_deref()));
     command.args(["query", key, "/v", "Path"]);
     crate::process::hide_tokio_console_window(&mut command);
     command
@@ -1847,5 +1895,105 @@ mod tests {
             vec![PathBuf::from("codex.cmd")]
         );
         assert!(executable_candidates(Path::new("cursor.ps1"), Some(OsStr::new(".PS1"))).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refreshed_path_rejects_unsafe_entries_before_probing_and_merging() {
+        let existing_dir = tempfile::tempdir().unwrap();
+        let safe_dir = tempfile::tempdir().unwrap();
+        let safe_bin = safe_dir.path().join("newcli.CMD");
+        std::fs::write(&safe_bin, "@echo off\r\n").unwrap();
+
+        let rejected_entries = [
+            ".",
+            "",
+            r"relative\bin",
+            r".\sub",
+            "C:relative",
+            r"\rooted\bin",
+            r"\\server\share\bin",
+            "//server/share/bin",
+            r"\\?\UNC\server\share\bin",
+            r"\\?\UNC\",
+            r"\\.\C:\bin",
+        ];
+        for entry in rejected_entries {
+            assert!(
+                !is_safe_windows_refreshed_path_dir(Path::new(entry)),
+                "refreshed PATH entry should be rejected: {entry:?}"
+            );
+        }
+        assert!(is_safe_windows_refreshed_path_dir(safe_dir.path()));
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let unsafe_only = rejected_entries.join(";");
+        assert!(sanitize_windows_refreshed_path(OsStr::new(&unsafe_only)).is_none());
+        assert!(resolve_from_refreshed_path_in(
+            "newcli",
+            existing_dir.path().as_os_str(),
+            Some(OsStr::new(&unsafe_only)),
+            pathext,
+        )
+        .is_none());
+        assert!(resolve_windows_spawn_on_miss(
+            "newcli",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || Some(OsString::from(&unsafe_only)),
+        )
+        .is_none());
+
+        let poisoned_refreshed = format!("{unsafe_only};{}", safe_dir.path().display());
+        let resolved = resolve_windows_spawn_on_miss(
+            "newcli",
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || Some(OsString::from(&poisoned_refreshed)),
+        )
+        .expect("valid local drive directory after unsafe entries must still resolve");
+        assert_eq!(resolved.executable, safe_bin);
+
+        let merged_dirs: Vec<PathBuf> = std::env::split_paths(&resolved.child_path).collect();
+        assert_eq!(
+            merged_dirs,
+            vec![safe_dir.path().to_path_buf(), existing_dir.path().to_path_buf()]
+        );
+        let direct_merged: Vec<PathBuf> = std::env::split_paths(&merge_windows_paths(
+            OsStr::new(&poisoned_refreshed),
+            existing_dir.path().as_os_str(),
+        ))
+        .collect();
+        assert_eq!(
+            direct_merged,
+            vec![safe_dir.path().to_path_buf(), existing_dir.path().to_path_buf()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reg_exe_path_uses_system_root_and_falls_back_to_c_windows() {
+        assert_eq!(
+            windows_reg_exe_path(Some(OsStr::new(r"D:\WinNT"))),
+            PathBuf::from(r"D:\WinNT\System32\reg.exe")
+        );
+        for fallback_input in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new(".")),
+            Some(OsStr::new(r"relative\Windows")),
+            Some(OsStr::new(r"\\attacker\share")),
+        ] {
+            assert_eq!(
+                windows_reg_exe_path(fallback_input),
+                PathBuf::from(r"C:\Windows\System32\reg.exe"),
+                "unexpected reg.exe path for SystemRoot={fallback_input:?}"
+            );
+        }
+
+        let command = default_windows_path_query(r"HKCU\Environment");
+        let program = PathBuf::from(command.as_std().get_program());
+        assert!(is_safe_windows_refreshed_path_dir(&program));
+        assert!(program.ends_with(Path::new("System32").join("reg.exe")));
     }
 }
