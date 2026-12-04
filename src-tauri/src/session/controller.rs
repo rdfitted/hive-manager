@@ -5936,7 +5936,7 @@ When reopening a target, first post `LANE_REOPENED | target=<target-id>` in the 
 
 QA is disabled for this session. Tell the operator that the milestone QA gate will not run before push.
 
-1. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
+1. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. The outer agent runs review-gate on the PR head; Hive agents never merge.
 2. You MUST wait 10 minutes, collect PR comments plus any remaining integrity concerns, and use this `gh api` workflow:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -5967,7 +5967,7 @@ Hard rule: The Evaluator AND the Prince are created PROGRAMMATICALLY by the back
    {wait_for_prince}
    - If the Prince verdict is `PASS`/`DONE`, continue to Step 5.
    - If the Prince verdict is `BLOCKED`, surface the stated reason and do NOT push. Fix the cause if it is yours, then rewrite `peer/milestone-ready.json` to re-enter QA. A newer file mtime counts as fresh; HTTP `POST /milestone-ready` is always fresh. Re-entry counts against the iteration limit. At `QaMaxRetriesExceeded`, STOP and surface to the operator. Force-pass and force-fail are operator-only.
-5. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. This triggers CodeRabbit and Gemini external reviewers.
+5. You MUST commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. The outer agent runs review-gate on the PR head; Hive agents never merge.
 6. You MUST wait 10 minutes, then collect EXTERNAL PR review comments and resolve them. The Reconciler/Resolver workers here are for PR review comments ONLY — a separate concern from the QA findings the Prince already handled. Whenever unresolved PR comments remain, spawn the Reconciler, wait for and validate its paired adjudication artifacts, then spawn Resolver workers, integrate their fixes, and return to Step 5:
    ```bash
    gh api repos/<owner>/<repo>/issues/<pr-number>/comments
@@ -21988,6 +21988,42 @@ mod tests {
             assert!(!protocol.contains("while ["));
             assert!(protocol.contains("git push origin <branch>"));
         }
+    }
+
+    #[test]
+    fn queen_post_workers_push_step_names_review_gate_not_retired_bots() {
+        let root = Path::new("/repo/.hive-manager/session-123");
+        // Built from parts so this file never spells the retired bot's name.
+        let retired = ["code", "rabbit"].concat();
+        let retired_spaced = ["code", " rabbit"].concat();
+        let push_line = "commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. The outer agent runs review-gate on the PR head; Hive agents never merge.";
+        for cli in ["claude", "codex", "cursor", "antigravity"] {
+            for has_evaluator in [false, true] {
+                for has_judge_tool in [false, true] {
+                    let protocol = SessionController::queen_post_workers_protocol(
+                        "session-123", root, has_evaluator, has_judge_tool, cli,
+                    );
+                    let ctx = format!("{cli} qa={has_evaluator} judge={has_judge_tool}");
+                    assert_eq!(protocol.matches(push_line).count(), 1, "{ctx}");
+                    let lower = protocol.to_lowercase();
+                    assert!(lower.contains("review-gate"), "{ctx}");
+                    assert!(!lower.contains(&retired), "{ctx}");
+                    assert!(!lower.contains(&retired_spaced), "{ctx}");
+                    let push_step = protocol
+                        .lines()
+                        .find(|line| line.contains("git push origin <branch>"))
+                        .expect("push step")
+                        .to_lowercase();
+                    assert!(push_step.ends_with("hive agents never merge."), "{ctx}: {push_step}");
+                    assert!(!push_step.contains("trigger"), "{ctx}: push must not claim to trigger bot reviewers");
+                    assert!(!lower.contains("gemini external reviewer"), "{ctx}");
+                }
+            }
+        }
+        // That bot reviewer was retired on 2026-11-25; keep its name out of every prompt template in this file.
+        let source = include_str!("controller.rs").to_lowercase();
+        assert!(!source.contains(&retired));
+        assert!(!source.contains(&retired_spaced));
     }
 
     #[test]
