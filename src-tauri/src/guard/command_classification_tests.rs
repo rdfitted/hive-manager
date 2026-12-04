@@ -112,13 +112,10 @@ allowed_cases!(worktree;
     git_tag_short_list => "git tag -l",
     git_tag_long_list => "git tag --list",
     git_tag_list_pattern => "git tag --list 'v*'",
-    git_ls_remote => "git ls-remote",
     git_worktree_list => "git worktree list",
     git_archive_stdout => "git archive HEAD",
     git_archive_short_output => "git archive -o release.tar HEAD",
     git_archive_attached_output => "git archive --output='my release.tar' HEAD",
-    git_tag_local => "git tag v1",
-    git_tag_annotated => "git tag -a v1 -m release",
     get_item => "Get-Item .",
     get_item_property => "Get-ItemProperty .",
     get_ps_drive => "Get-PSDrive",
@@ -333,6 +330,40 @@ fn package_install_requires_a_local_worktree_manifest() {
 }
 
 #[test]
+fn package_install_declines_workspace_markers_above_the_worktree() {
+    let temp = worktree();
+    let parent = temp.path().join("repo");
+    let root = parent.join("worktree");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(parent.join("package.json"), r#"{"name":"plain"}"#).unwrap();
+    let commands = [
+        "npm install", "npm i", "npm ci",
+        "pnpm install", "pnpm i", "pnpm ci",
+        "yarn install", "yarn i", "yarn ci",
+    ];
+    for command in commands {
+        assert_eq!(
+            decision(&root, &sub, command),
+            (GuardDecision::Allow, "project_runner".into()),
+            "{command}",
+        );
+    }
+
+    let pnpm_workspace = temp.path().join("pnpm-workspace.yaml");
+    fs::write(&pnpm_workspace, "packages: []\n").unwrap();
+    for command in commands {
+        assert_denied(&root, &sub, command, "command_ambiguous");
+    }
+    fs::remove_file(pnpm_workspace).unwrap();
+    fs::write(parent.join("package.json"), r#"{"workspaces":["worktree"]}"#).unwrap();
+    for command in commands {
+        assert_denied(&root, &sub, command, "command_ambiguous");
+    }
+}
+
+#[test]
 fn npm_ci_preserves_existing_option_admission() {
     let temp = installed_runner();
     let root = temp.path();
@@ -355,6 +386,15 @@ fn pnpm_run_rejects_directory_overrides() {
     let temp = worktree();
     let root = temp.path();
     for command in ["pnpm run --dir ../.. build", "pnpm run --dir=../.. build"] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+}
+
+#[test]
+fn git_ls_remote() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in ["git ls-remote", "git ls-remote origin"] {
         assert_denied(root, root, command, "command_ambiguous");
     }
 }
@@ -444,10 +484,13 @@ fn tag_creation_does_not_admit_protected_pushes() {
 }
 
 #[test]
-fn annotated_git_tag_requires_an_explicit_message() {
+fn git_tag_writes_require_a_gate_request() {
     let temp = worktree();
     let root = temp.path();
     for command in [
+        "git tag v1",
+        "git tag -m release v1",
+        "git tag -a v1 -m release",
         "git tag -a v1",
         "git tag --annotate v1",
         "git tag -a v1 --message=",
@@ -461,7 +504,7 @@ fn annotated_git_tag_requires_an_explicit_message() {
         "git tag -a v1 -F message.txt",
         "git tag -a v1 --file=message.txt",
     ] {
-        assert_allowed(root, command);
+        assert_denied(root, root, command, "command_ambiguous");
     }
     fs::create_dir(root.join(".secrets")).unwrap();
     fs::write(root.join(".secrets/message.txt"), "fixture").unwrap();
@@ -496,7 +539,7 @@ fn git_tag_writes_reject_environment_override() {
     let temp = worktree();
     let root = temp.path();
     for command in ["git tag v1", "git tag -a v1 -m release"] {
-        assert_allowed(root, command);
+        assert_denied(root, root, command, "command_ambiguous");
         assert!(
             matches!(
                 decide_with_git_environment(root, root, command, true),

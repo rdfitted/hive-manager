@@ -165,6 +165,7 @@ fn worktree_package_manifest(cwd: &Path, seat: &SeatState) -> bool {
     directory.inside(Some(root))
         && nearest_package_manifest(requested, root, seat)
         && (requested == resolved || nearest_package_manifest(resolved, root, seat))
+        && !directory.either(|path| outside_workspace_root(path, root, seat))
 }
 
 fn nearest_package_manifest(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
@@ -175,6 +176,29 @@ fn nearest_package_manifest(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
             Ok(_) => true,
         })
         .is_some_and(|directory| worktree_file("package.json", directory, seat))
+}
+
+fn outside_workspace_root(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
+    cwd.ancestors()
+        .skip_while(|directory| {
+            within(directory, root)
+                || seat
+                    .worktree_spelling
+                    .as_deref()
+                    .is_some_and(|spelling| within(directory, spelling))
+        })
+        .any(|directory| {
+            if fs::symlink_metadata(directory.join("pnpm-workspace.yaml")).is_ok() {
+                return true;
+            }
+            let manifest = directory.join("package.json");
+            manifest.is_file()
+                && fs::read(manifest).is_ok_and(|bytes| {
+                    let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+                    serde_json::from_slice::<serde_json::Value>(json)
+                        .is_ok_and(|package| package.get("workspaces").is_some())
+                })
+        })
 }
 
 fn worktree_python(segment: &Segment, raw: &str, cwd: &Path, seat: &SeatState) -> bool {

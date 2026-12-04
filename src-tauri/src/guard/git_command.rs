@@ -85,7 +85,6 @@ impl<'a> GitCommand<'a> {
         match self.verb {
             Some("tag") => return matches!(tag_operation(&self.operands), Some((Access::Read, _))),
             Some("worktree") => return worktree_list(&self.operands),
-            Some("ls-remote") => return ls_remote(&self.operands),
             Some("archive") => return self.archive_output().is_some(),
             _ => {}
         }
@@ -164,14 +163,7 @@ impl<'a> GitCommand<'a> {
         shell_arguments: &[&str],
     ) -> Option<bool> {
         match self.verb? {
-            "tag" => Some(match tag_operation(&self.operands) {
-                Some((Access::Read, _)) => true,
-                Some((Access::Write, _)) => {
-                    !self.environment_override && scoped_directory(".", cwd, seat).is_some()
-                }
-                None => false,
-            }),
-            "ls-remote" | "worktree" => Some(self.read_only()),
+            "tag" | "worktree" => Some(self.read_only()),
             "archive" => Some(
                 !self.environment_override
                     && self.archive_output().is_some_and(|output| {
@@ -333,17 +325,6 @@ fn tag_operation<'a>(args: &[&'a str]) -> Option<(Access, Option<&'a str>)> {
 fn worktree_list(args: &[&str]) -> bool {
     matches!(args, ["list", options @ ..] if options.iter().all(|arg|
         matches!(*arg, "--porcelain" | "-z" | "-v" | "--verbose")))
-}
-
-fn ls_remote(args: &[&str]) -> bool {
-    args.iter().all(|arg| {
-        matches!(
-            *arg,
-            "--branches" | "--heads" | "-h" | "--tags" | "-t" | "--refs" | "--get-url"
-                | "--exit-code" | "--symref" | "--quiet" | "-q"
-        ) || arg.starts_with("--sort=")
-            || !arg.starts_with('-') && !arg.contains("::")
-    })
 }
 
 fn scoped_directory(raw: &str, cwd: &Path, seat: &SeatState) -> Option<PathBuf> {
