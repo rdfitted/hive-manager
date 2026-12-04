@@ -340,7 +340,11 @@ fn has_explicit_effort_flag(cli: &str, flags: &[String]) -> bool {
                 || flag.starts_with("--config=model_reasoning_effort=")
         }),
         "claude" => flags.windows(2).any(|pair| {
-            pair[0] == "--settings" && pair[1].contains("\"effortLevel\"")
+            pair[0] == "--settings"
+                && serde_json::from_str::<Value>(&pair[1])
+                    .ok()
+                    .and_then(|value| value.as_object().map(|map| map.contains_key("effortLevel")))
+                    .unwrap_or(false)
         }),
         _ => false,
     }
@@ -375,13 +379,19 @@ fn strip_inherited_effort_flags(cli: &str, flags: &mut Vec<String>) {
             let mut filtered = Vec::with_capacity(flags.len());
             let mut index = 0;
             while index < flags.len() {
-                if flags[index] == "--settings"
-                    && flags
-                        .get(index + 1)
-                        .is_some_and(|next| next.contains("\"effortLevel\""))
-                {
-                    index += 2;
-                    continue;
+                if flags[index] == "--settings" {
+                    if let Some(next) = flags.get(index + 1) {
+                        if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(next) {
+                            if map.remove("effortLevel").is_some() {
+                                if !map.is_empty() {
+                                    filtered.push(flags[index].clone());
+                                    filtered.push(Value::Object(map).to_string());
+                                }
+                                index += 2;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 filtered.push(flags[index].clone());
                 index += 1;
@@ -567,6 +577,27 @@ fn validate_effort_against_pin(
     Err(conflict())
 }
 
+fn append_or_merge_effort_flags(cli: &str, flags: &mut Vec<String>, effort_flags: Vec<String>) {
+    if cli == "claude" {
+        if let Some(level) = extract_effort_flag_value("claude", &effort_flags) {
+            let mut index = 0;
+            while index + 1 < flags.len() {
+                if flags[index] == "--settings" {
+                    if let Ok(Value::Object(mut map)) =
+                        serde_json::from_str::<Value>(&flags[index + 1])
+                    {
+                        map.insert("effortLevel".to_string(), json!(level));
+                        flags[index + 1] = Value::Object(map).to_string();
+                        return;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    flags.extend(effort_flags);
+}
+
 fn apply_worker_effort_override(
     cli: &str,
     effort: Option<&str>,
@@ -583,11 +614,47 @@ fn apply_worker_effort_override(
     *model = Some(resolved_model);
     if !explicit_flags {
         strip_inherited_effort_flags(cli, flags);
-        flags.extend(effort_flags);
+        append_or_merge_effort_flags(cli, flags, effort_flags);
     } else if !has_explicit_effort_flag(cli, flags) {
-        flags.extend(effort_flags);
+        append_or_merge_effort_flags(cli, flags, effort_flags);
     }
     Ok(true)
+}
+
+fn sync_executed_as_after_effort_override(
+    tier_execution: &mut Option<ResolvedWorkerExecution>,
+    model: Option<&str>,
+    flags: &[String],
+) {
+    if let Some(execution) = tier_execution.as_mut() {
+        if let Some(resolved_model) = model {
+            execution.executed_as.model = resolved_model.to_string();
+        }
+        execution.executed_as.flags = flags.to_vec();
+        execution.executed_as.source = TierResolutionSource::Override;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_effort_to_launch_config(
+    cli: &str,
+    effort: Option<&str>,
+    requested_model: Option<&str>,
+    explicit_flags: bool,
+    pin: Option<&PinnedPreset>,
+    model: &mut Option<String>,
+    flags: &mut Vec<String>,
+    tier_execution: &mut Option<ResolvedWorkerExecution>,
+) -> Result<(), ApiError> {
+    let Some(effort) = effort else {
+        return Ok(());
+    };
+    if let Some(pin) = pin {
+        validate_effort_against_pin(cli, pin, requested_model, flags, effort)?;
+    } else if apply_worker_effort_override(cli, Some(effort), explicit_flags, model, flags)? {
+        sync_executed_as_after_effort_override(tier_execution, model.as_deref(), flags);
+    }
+    Ok(())
 }
 
 fn resolve_worker_execution_for_request(
@@ -1120,7 +1187,7 @@ pub async fn add_worker(
     let bound_selection = bound_slot
         .and(model.as_deref())
         .map(|m| (cli.as_str(), m, flags.as_slice()));
-    let tier_execution = resolve_worker_execution_for_request(
+    let mut tier_execution = resolve_worker_execution_for_request(
         &state,
         &session,
         graph.as_ref(),
@@ -1133,19 +1200,20 @@ pub async fn add_worker(
         flags = execution.executed_as.flags.clone();
     }
     validate_cli(&cli)?;
-    if let Some(effort) = req.effort.as_deref() {
-        if let Some(pin) = resolve_pinned_preset(&session, bound_slot, tier_execution.as_ref()) {
-            validate_effort_against_pin(&cli, &pin, req.model.as_deref(), &flags, effort)?;
-        } else {
-            let _ = apply_worker_effort_override(
-                &cli,
-                Some(effort),
-                req.flags.is_some(),
-                &mut model,
-                &mut flags,
-            )?;
-        }
-    }
+    let pinned_preset = req
+        .effort
+        .as_deref()
+        .and_then(|_| resolve_pinned_preset(&session, bound_slot, tier_execution.as_ref()));
+    apply_effort_to_launch_config(
+        &cli,
+        req.effort.as_deref(),
+        req.model.as_deref(),
+        req.flags.is_some(),
+        pinned_preset.as_ref(),
+        &mut model,
+        &mut flags,
+        &mut tier_execution,
+    )?;
     let dispatch_tiers = tier_execution
         .as_ref()
         .map(|execution| (execution.parent_tier, execution.executed_as.tier));
@@ -3434,5 +3502,112 @@ mod tests {
         .expect_err("conflicting effort on Claude opus-high tier must reject");
         assert_eq!(conflict.status, StatusCode::CONFLICT);
         assert!(conflict.message.contains("opus-high"), "{}", conflict.message);
+    }
+
+    #[test]
+    fn claude_effort_override_preserves_other_settings_keys_and_leaves_unparseable_json_unchanged() {
+        let mut strip_only = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\",\"theme\":\"dark\"}".to_string(),
+        ];
+        strip_inherited_effort_flags("claude", &mut strip_only);
+        assert_eq!(strip_only.len(), 2);
+        assert_eq!(strip_only[0], "--settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(&strip_only[1]).unwrap(),
+            json!({ "theme": "dark" })
+        );
+
+        let mut effort_only = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\"}".to_string(),
+        ];
+        strip_inherited_effort_flags("claude", &mut effort_only);
+        assert!(effort_only.is_empty());
+
+        let mut model = Some("opus".to_string());
+        let mut flags = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\",\"theme\":\"dark\"}".to_string(),
+        ];
+        assert!(
+            apply_worker_effort_override("claude", Some("high"), false, &mut model, &mut flags)
+                .unwrap_or_else(|error| panic!("claude effort override failed: {}", error.message))
+        );
+        assert_eq!(model.as_deref(), Some("opus"));
+        assert_eq!(flags.len(), 2);
+        assert_eq!(flags[0], "--settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(&flags[1]).unwrap(),
+            json!({ "effortLevel": "high", "theme": "dark" })
+        );
+
+        // Unparseable JSON is kept unchanged and requested effort is still applied normally.
+        let mut unparseable_model = Some("opus".to_string());
+        let mut unparseable_flags = vec!["--settings".to_string(), "{not-json".to_string()];
+        assert!(apply_worker_effort_override(
+            "claude",
+            Some("high"),
+            false,
+            &mut unparseable_model,
+            &mut unparseable_flags,
+        )
+        .unwrap_or_else(|error| panic!(
+            "claude effort override with unparseable settings failed: {}",
+            error.message
+        )));
+        assert_eq!(
+            unparseable_flags,
+            vec![
+                "--settings",
+                "{not-json",
+                "--settings",
+                "{\"effortLevel\":\"high\"}",
+            ]
+        );
+    }
+
+    #[test]
+    fn effort_override_updates_executed_as_model_flags_and_source() {
+        let medium_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"medium\"".to_string(),
+        ];
+        let high_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ];
+        let mut model = Some("gpt-6.2-sol".to_string());
+        let mut flags = medium_flags.clone();
+        let mut tier_execution = Some(ResolvedWorkerExecution {
+            executed_as: ExecutedAs {
+                provider: "codex".to_string(),
+                tier: TaskTier::Medium,
+                model: "gpt-6.2-sol".to_string(),
+                flags: medium_flags,
+                channel: ExecutionChannel::Hive,
+                source: TierResolutionSource::Node,
+            },
+            parent_tier: TaskTier::Critical,
+        });
+
+        apply_effort_to_launch_config(
+            "codex",
+            Some("high"),
+            None,
+            false,
+            None,
+            &mut model,
+            &mut flags,
+            &mut tier_execution,
+        )
+        .unwrap_or_else(|error| panic!("effort override should update executed_as: {}", error.message));
+
+        assert_eq!(model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(flags, high_flags);
+        let executed_as = tier_execution.expect("tier_execution preserved").executed_as;
+        assert_eq!(executed_as.model, "gpt-6.2-sol");
+        assert_eq!(executed_as.flags, high_flags);
+        assert_eq!(executed_as.source, TierResolutionSource::Override);
     }
 }

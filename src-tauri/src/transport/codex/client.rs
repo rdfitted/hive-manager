@@ -98,24 +98,30 @@ where
                 refreshed_path: None,
             };
         }
-        if let Some(refreshed) = refresh_path() {
-            if refreshed != current_path {
-                if let Some(found) = find_codex_in_roots(command, std::env::split_paths(&refreshed))
-                    .or_else(|| {
-                        crate::cli::health::resolve_from_refreshed_path_in(
-                            command,
-                            current_path,
-                            Some(refreshed.as_os_str()),
-                            pathext,
+        if let Some(raw_refreshed) = refresh_path() {
+            if let Some(refreshed) =
+                crate::cli::health::sanitize_windows_refreshed_path(raw_refreshed.as_os_str())
+            {
+                if refreshed != current_path {
+                    if let Some(found) =
+                        find_codex_in_roots(command, std::env::split_paths(&refreshed)).or_else(
+                            || {
+                                crate::cli::health::resolve_from_refreshed_path_in(
+                                    command,
+                                    current_path,
+                                    Some(refreshed.as_os_str()),
+                                    pathext,
+                                )
+                            },
                         )
-                    })
-                {
-                    let child_path =
-                        crate::cli::health::merge_windows_paths(&refreshed, current_path);
-                    return ResolvedCommand {
-                        executable: found,
-                        refreshed_path: Some(child_path),
-                    };
+                    {
+                        let child_path =
+                            crate::cli::health::merge_windows_paths(&refreshed, current_path);
+                        return ResolvedCommand {
+                            executable: found,
+                            refreshed_path: Some(child_path),
+                        };
+                    }
                 }
             }
         }
@@ -450,5 +456,49 @@ mod tests {
         let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(dirs.first(), Some(&refreshed_dir.path().to_path_buf()));
         assert!(dirs.contains(&empty_dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn codex_resolution_sanitizes_dot_and_unc_entries_before_probing_and_merging() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let safe_dir = tempfile::tempdir().unwrap();
+        let safe_cmd = safe_dir.path().join("codex.cmd");
+        std::fs::write(&safe_cmd, "@echo off\r\n").unwrap();
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let unsafe_entries = [
+            ".",
+            "",
+            r"relative\bin",
+            r"\\server\share\bin",
+            r"\\?\UNC\server\share\bin",
+        ];
+        let unsafe_only = unsafe_entries.join(";");
+
+        let rejected = resolve_command_with_refresher(
+            "codex",
+            Some(empty_dir.path().as_os_str()),
+            pathext,
+            || Some(std::ffi::OsString::from(&unsafe_only)),
+        );
+        assert_eq!(rejected.executable, PathBuf::from("codex"));
+        assert!(rejected.refreshed_path.is_none());
+
+        let poisoned = format!("{unsafe_only};{}", safe_dir.path().display());
+        let resolved = resolve_command_with_refresher(
+            "codex",
+            Some(empty_dir.path().as_os_str()),
+            pathext,
+            || Some(std::ffi::OsString::from(&poisoned)),
+        );
+        assert_eq!(resolved.executable, safe_cmd);
+        let merged = resolved
+            .refreshed_path
+            .expect("sanitized refreshed PATH should be returned");
+        let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            dirs,
+            vec![safe_dir.path().to_path_buf(), empty_dir.path().to_path_buf()]
+        );
     }
 }

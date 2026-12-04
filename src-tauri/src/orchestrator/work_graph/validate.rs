@@ -20,6 +20,10 @@ use super::toposort::topological_sort;
 
 pub const DEFAULT_TIER_CEILING_PERCENT: u8 = 34;
 
+/// Policy governing tier-ceiling validation before a plan becomes `PlanReady`.
+///
+/// When `enabled` is `false` (including sessions using `TierPolicy::default()`),
+/// `validate_plan_ready` intentionally skips the tier-ceiling check (#516).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanReadyPolicy {
     pub enabled: bool,

@@ -898,7 +898,7 @@ fn join_windows_paths(entries: &[PathBuf]) -> OsString {
 }
 
 #[cfg(windows)]
-fn sanitize_windows_refreshed_path(raw: &OsStr) -> Option<OsString> {
+pub(crate) fn sanitize_windows_refreshed_path(raw: &OsStr) -> Option<OsString> {
     let entries: Vec<PathBuf> = std::env::split_paths(raw)
         .map(trim_windows_path_quotes)
         .filter(|path| is_safe_windows_refreshed_path_dir(path))
