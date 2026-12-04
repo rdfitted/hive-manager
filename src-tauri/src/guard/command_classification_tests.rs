@@ -294,9 +294,9 @@ fn package_install_requires_a_local_worktree_manifest() {
     let root = temp.path().join("worktree");
     let sub = root.join("sub");
     fs::create_dir_all(&sub).unwrap();
+    assert_denied(&root, &sub, "npm ci", "command_ambiguous");
     fs::write(temp.path().join("package.json"), "{}\n").unwrap();
     assert_denied(&root, &root, "npm ci", "command_ambiguous");
-    fs::write(root.join("package.json"), "{}\n").unwrap();
     let commands = [
         "npm install",
         "npm i",
@@ -311,13 +311,24 @@ fn package_install_requires_a_local_worktree_manifest() {
     for command in commands {
         assert_denied(&root, &sub, command, "command_ambiguous");
     }
-    fs::write(sub.join("package.json"), "{}\n").unwrap();
+    fs::remove_file(temp.path().join("package.json")).unwrap();
+    fs::write(root.join("package.json"), "{}\n").unwrap();
     for command in commands {
         assert_eq!(
             decision(&root, &sub, command),
             (GuardDecision::Allow, "project_runner".into()),
             "{command}",
         );
+    }
+    fs::create_dir(sub.join("package.json")).unwrap();
+    assert_denied(&root, &sub, "npm ci", "command_ambiguous");
+    #[cfg(unix)]
+    {
+        let outside = temp.path().join("package.json");
+        fs::write(&outside, "{}\n").unwrap();
+        fs::remove_dir(sub.join("package.json")).unwrap();
+        std::os::unix::fs::symlink(outside, sub.join("package.json")).unwrap();
+        assert_denied(&root, &sub, "npm ci", "command_ambiguous");
     }
 }
 
@@ -367,12 +378,50 @@ fn git_archive_outputs_outside_the_worktree_and_opaque_verbs_stay_ambiguous() {
 }
 
 #[test]
+fn git_archive_requires_builtin_formats_without_config_overrides() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in [
+        "git archive -o release.zip HEAD",
+        "git archive -o release.tar HEAD",
+        "git archive --format=zip -o release.custom HEAD",
+        "git archive --format tar -o release HEAD -- scripts",
+    ] {
+        assert_allowed(root, command);
+    }
+    for command in [
+        "git archive -o release.tgz HEAD -- scripts",
+        "git archive -o release.tar.gz HEAD",
+        "git archive -o release.custom HEAD",
+        "git archive -o release HEAD",
+        "git archive --format=tgz -o release.tar HEAD",
+        "git archive --format=tar.gz -o release.zip HEAD",
+        "git archive --format=custom -o release.tar HEAD",
+        "git archive --format=tgz HEAD",
+        "git -c core.abbrev=8 archive -o release.tar HEAD",
+        "git --config core.abbrev=8 archive -o release.zip HEAD",
+        "git --config-env=core.abbrev=FIXTURE_ABBREV archive -o release.zip HEAD",
+    ] {
+        assert_denied(root, root, command, "command_ambiguous");
+    }
+    for command in ["git archive -o release.tar HEAD", "git archive HEAD"] {
+        assert!(
+            matches!(
+                decide_with_git_environment(root, root, command, true),
+                Err(error) if error.code == "command_ambiguous"
+            ),
+            "{command}",
+        );
+    }
+}
+
+#[test]
 fn explicit_archive_output_is_inspected_as_a_write() {
     let temp = worktree();
     assert_denied(
         temp.path(),
         temp.path(),
-        "git archive --output=guard-state HEAD",
+        "git archive --format=tar --output=guard-state HEAD",
         "protected_guard_state",
     );
 }

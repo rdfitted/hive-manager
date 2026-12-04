@@ -1,6 +1,9 @@
 //! Explicitly classified shell operations. Protected policy rules run first.
 
 use super::{executable, SeatContext, SeatState, Segment, Target};
+use crate::guard::paths::within;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -141,10 +144,37 @@ pub(super) fn command_context_allowed(
     if matches!(segment.program(), "npm" | "pnpm" | "yarn")
         && matches!(segment.command_args().next(), Some("install" | "i" | "ci"))
     {
-        return worktree_file("package.json", cwd, seat);
+        return worktree_package_manifest(cwd, seat);
     }
     !segment.rg_file_listing()
         || Target::new(".", cwd, seat).is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+}
+
+fn worktree_package_manifest(cwd: &Path, seat: &SeatState) -> bool {
+    let Some(root) = seat.worktree.as_deref() else {
+        return false;
+    };
+    let Ok(directory) = Target::new(".", cwd, seat) else {
+        return false;
+    };
+    let Some(resolved) = directory.resolved().filter(|path| path.is_dir()) else {
+        return false;
+    };
+    let requested = directory.requested();
+    // A linked directory may have different requested and physical ancestors.
+    directory.inside(Some(root))
+        && nearest_package_manifest(requested, root, seat)
+        && (requested == resolved || nearest_package_manifest(resolved, root, seat))
+}
+
+fn nearest_package_manifest(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
+    cwd.ancestors()
+        .take_while(|directory| within(directory, root))
+        .find(|directory| match fs::symlink_metadata(directory.join("package.json")) {
+            Err(error) => error.kind() != ErrorKind::NotFound,
+            Ok(_) => true,
+        })
+        .is_some_and(|directory| worktree_file("package.json", directory, seat))
 }
 
 fn worktree_python(segment: &Segment, raw: &str, cwd: &Path, seat: &SeatState) -> bool {

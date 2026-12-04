@@ -173,15 +173,17 @@ impl<'a> GitCommand<'a> {
             }),
             "ls-remote" | "worktree" => Some(self.read_only()),
             "archive" => Some(
-                self.archive_output().is_some_and(|output| {
-                    output.is_none_or(|path| {
-                        !path.contains(['[', ']'])
-                            && Target::new(path, cwd, seat)
-                                .is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+                !self.environment_override
+                    && self.archive_output().is_some_and(|output| {
+                        output.is_none_or(|path| {
+                            !path.contains(['[', ']'])
+                                && Target::new(path, cwd, seat)
+                                    .is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+                        })
                     })
-                }) && !shell_arguments
-                    .iter()
-                    .any(|arg| matches!(*arg, ">" | ">>")),
+                    && !shell_arguments
+                        .iter()
+                        .any(|arg| matches!(*arg, ">" | ">>")),
             ),
             _ => None,
         }
@@ -195,7 +197,7 @@ impl<'a> GitCommand<'a> {
         }
     }
 
-    /// A valid archive takes at most one explicit output path. Other operands
+    /// A valid archive uses a built-in format and at most one output path. Other operands
     /// select tree contents and must stay reads in the path policy.
     fn archive_output(&self) -> Option<Option<&'a str>> {
         if self.verb != Some("archive") {
@@ -203,13 +205,17 @@ impl<'a> GitCommand<'a> {
         }
         let mut args = self.operands.iter().copied();
         let mut output = None;
+        let mut explicit_format = false;
         let mut tree = false;
         while let Some(arg) = args.next() {
             let (flag, attached) = arg
                 .split_once('=')
                 .map_or((arg, None), |(flag, value)| (flag, Some(value)));
             match flag {
-                "--" if arg == flag => return (tree || args.next().is_some()).then_some(output),
+                "--" if arg == flag => {
+                    tree = tree || args.next().is_some();
+                    break;
+                }
                 "--output" if output.is_none() => {
                     output = Some(
                         attached
@@ -221,9 +227,10 @@ impl<'a> GitCommand<'a> {
                     output = Some(args.next().filter(|path| !path.is_empty())?);
                 }
                 "--format" => {
-                    if !matches!(attached.or_else(|| args.next())?, "tar" | "tar.gz" | "tgz" | "zip") {
+                    if !matches!(attached.or_else(|| args.next())?, "tar" | "zip") {
                         return None;
                     }
+                    explicit_format = true;
                 }
                 "--prefix" => {
                     attached.or_else(|| args.next())?;
@@ -235,7 +242,14 @@ impl<'a> GitCommand<'a> {
                 _ => return None,
             }
         }
-        tree.then_some(output)
+        let builtin_format = explicit_format
+            || output.is_none_or(|path| {
+                matches!(
+                    Path::new(path).extension().and_then(|ext| ext.to_str()),
+                    Some("tar" | "zip")
+                )
+            });
+        (tree && builtin_format).then_some(output)
     }
 
     pub fn selects_repository(&self) -> bool {
