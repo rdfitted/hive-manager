@@ -2522,6 +2522,9 @@ fn issue_522_ordinary_toolchain_commands_are_admitted_in_worktree_and_opaque_sta
     fs::create_dir_all(sub.join("scripts")).unwrap();
     fs::create_dir_all(cwd.join("scripts")).unwrap();
     fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
+    // Since PR #528 review round 2, install/ci need a manifest in the cwd itself.
+    fs::write(cwd.join("package.json"), "{}").unwrap();
+    fs::write(sub.join("package.json"), "{}").unwrap();
     fs::write(cwd.join("node_modules/.bin/vitest"), "").unwrap();
     fs::write(cwd.join("scripts/x.js"), "console.log('ok')\n").unwrap();
     fs::write(cwd.join("scripts/check.py"), "print('ok')\n").unwrap();

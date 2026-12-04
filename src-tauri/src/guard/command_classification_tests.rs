@@ -10,6 +10,15 @@ use super::{
 use std::{fs, path::Path};
 
 fn decide(root: &Path, cwd: &Path, command: &str) -> Result<Evaluated, DecisionError> {
+    decide_with_git_environment(root, cwd, command, false)
+}
+
+fn decide_with_git_environment(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    git_environment_override: bool,
+) -> Result<Evaluated, DecisionError> {
     Policy::parse(DEFAULT_POLICY.as_bytes())
         .unwrap()
         .decide_with_scope(
@@ -19,7 +28,7 @@ fn decide(root: &Path, cwd: &Path, command: &str) -> Result<Evaluated, DecisionE
                 input: Input::Command(command.into()),
                 access: Access::Write,
                 cwd: cwd.into(),
-                git_environment_override: false,
+                git_environment_override,
                 call_id: None,
                 subagent_id: None,
                 conversation_id: None,
@@ -62,6 +71,7 @@ fn worktree() -> tempfile::TempDir {
 
 fn installed_runner() -> tempfile::TempDir {
     let temp = worktree();
+    fs::write(temp.path().join("package.json"), "{}\n").unwrap();
     let bins = temp.path().join("node_modules/.bin");
     fs::create_dir_all(&bins).unwrap();
     fs::write(bins.join("vitest"), "").unwrap();
@@ -261,6 +271,8 @@ fn package_operands_external_tools_and_root_overrides_stay_ambiguous() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("worktree");
     fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    fs::write(root.join("package.json"), "{}\n").unwrap();
+    fs::write(temp.path().join("package.json"), "{}\n").unwrap();
     fs::write(root.join("node_modules/.bin/vitest"), "").unwrap();
     fs::write(root.join("node_modules/.bin/unknown-tool"), "").unwrap();
     for command in [
@@ -277,8 +289,41 @@ fn package_operands_external_tools_and_root_overrides_stay_ambiguous() {
 }
 
 #[test]
-fn npm_ci_preserves_existing_option_admission() {
+fn package_install_requires_a_local_worktree_manifest() {
     let temp = worktree();
+    let root = temp.path().join("worktree");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(temp.path().join("package.json"), "{}\n").unwrap();
+    assert_denied(&root, &root, "npm ci", "command_ambiguous");
+    fs::write(root.join("package.json"), "{}\n").unwrap();
+    let commands = [
+        "npm install",
+        "npm i",
+        "npm ci --loglevel=error",
+        "pnpm install --frozen-lockfile",
+        "pnpm i",
+        "pnpm ci",
+        "yarn install",
+        "yarn i",
+        "yarn ci",
+    ];
+    for command in commands {
+        assert_denied(&root, &sub, command, "command_ambiguous");
+    }
+    fs::write(sub.join("package.json"), "{}\n").unwrap();
+    for command in commands {
+        assert_eq!(
+            decision(&root, &sub, command),
+            (GuardDecision::Allow, "project_runner".into()),
+            "{command}",
+        );
+    }
+}
+
+#[test]
+fn npm_ci_preserves_existing_option_admission() {
+    let temp = installed_runner();
     let root = temp.path();
     for command in [
         "npm ci --loglevel=error",
@@ -398,6 +443,31 @@ fn powershell_read_cmdlets_keep_protected_writes_and_aliases_denied() {
 }
 
 #[test]
+fn git_tag_writes_reject_environment_override() {
+    let temp = worktree();
+    let root = temp.path();
+    for command in ["git tag v1", "git tag -a v1 -m release"] {
+        assert_allowed(root, command);
+        assert!(
+            matches!(
+                decide_with_git_environment(root, root, command, true),
+                Err(error) if error.code == "command_ambiguous"
+            ),
+            "{command}",
+        );
+    }
+    for command in ["git tag", "git tag --list", "git status"] {
+        assert_eq!(
+            decide_with_git_environment(root, root, command, true)
+                .ok()
+                .map(|evaluated| evaluated.action),
+            Some(GuardDecision::Allow),
+            "{command}",
+        );
+    }
+}
+
+#[test]
 fn python_paths_require_both_requested_and_resolved_worktree_containment() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("worktree");
@@ -408,6 +478,10 @@ fn python_paths_require_both_requested_and_resolved_worktree_containment() {
     fs::create_dir_all(&outside_scripts).unwrap();
     fs::write(inside_scripts.join("python.exe"), "").unwrap();
     fs::write(outside_scripts.join("python.exe"), "").unwrap();
+    fs::write(inside_scripts.join("ok.py"), "").unwrap();
+    let absolute_outside = outside_scripts.join("outside.py");
+    fs::write(&absolute_outside, "").unwrap();
+    fs::write(temp.path().join("outside.py"), "").unwrap();
     fs::write(root.join("node.exe"), "").unwrap();
     #[cfg(unix)]
     {
@@ -441,7 +515,21 @@ fn python_paths_require_both_requested_and_resolved_worktree_containment() {
         outside.join("linked-python").canonicalize().unwrap(),
         inside_scripts.canonicalize().unwrap(),
     );
+    assert_allowed(&root, "./scripts/python.exe scripts/ok.py");
+    assert_eq!(
+        decision(&root, &inside_scripts, "./python.exe ok.py"),
+        (GuardDecision::Allow, "project_runner".into()),
+    );
+    assert_denied(
+        &root,
+        &root,
+        &format!("./scripts/python.exe '{}'", absolute_outside.display()),
+        "command_ambiguous",
+    );
     for command in [
+        r"./scripts/python.exe ..\outside.py",
+        "./scripts/python.exe ../outside.py",
+        "./scripts/python.exe linked-python/outside.py",
         "../outside/scripts/python.exe -m pytest",
         "& './linked-python/python.exe' -m pytest",
         "& '../outside/linked-python/python.exe' -m pytest",

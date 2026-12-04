@@ -138,14 +138,36 @@ pub(super) fn command_context_allowed(
     if segment.has_program_path() {
         return worktree_python(segment, raw, cwd, seat);
     }
+    if matches!(segment.program(), "npm" | "pnpm" | "yarn")
+        && matches!(segment.command_args().next(), Some("install" | "i" | "ci"))
+    {
+        return worktree_file("package.json", cwd, seat);
+    }
     !segment.rg_file_listing()
         || Target::new(".", cwd, seat).is_ok_and(|target| target.inside(seat.worktree.as_deref()))
 }
 
 fn worktree_python(segment: &Segment, raw: &str, cwd: &Path, seat: &SeatState) -> bool {
-    matches!(segment.program(), "python" | "python3" | "py")
-        && segment.command_args().all(literal_argument)
-        && !raw.starts_with('~')
+    if !matches!(segment.program(), "python" | "python3" | "py")
+        || !worktree_file(raw, cwd, seat)
+    {
+        return false;
+    }
+    let mut args = segment.command_args();
+    let operand = match args.next() {
+        Some("-I") => args.next(),
+        operand => operand,
+    };
+    let Some(operand) = operand else {
+        return false;
+    };
+    literal_argument(operand)
+        && args.all(literal_argument)
+        && (operand == "-m" || worktree_file(operand, cwd, seat))
+}
+
+fn worktree_file(raw: &str, cwd: &Path, seat: &SeatState) -> bool {
+    !raw.starts_with('~')
         && !raw.contains(['[', ']'])
         && (cfg!(windows) || !raw.contains('\\'))
         && Target::new(raw, cwd, seat).is_ok_and(|target| {

@@ -17,9 +17,15 @@ pub(super) struct GitCommand<'a> {
     namespace: bool,
     bare: bool,
     forced_pager: bool,
+    environment_override: bool,
 }
 
 impl<'a> GitCommand<'a> {
+    pub fn with_environment_override(mut self, environment_override: bool) -> Self {
+        self.environment_override = environment_override;
+        self
+    }
+
     pub fn parse(mut args: impl Iterator<Item = &'a str>) -> Self {
         let mut command = Self::default();
         while let Some(argument) = args.next() {
@@ -160,7 +166,9 @@ impl<'a> GitCommand<'a> {
         match self.verb? {
             "tag" => Some(match tag_operation(&self.operands) {
                 Some((Access::Read, _)) => true,
-                Some((Access::Write, _)) => scoped_directory(".", cwd, seat).is_some(),
+                Some((Access::Write, _)) => {
+                    !self.environment_override && scoped_directory(".", cwd, seat).is_some()
+                }
                 None => false,
             }),
             "ls-remote" | "worktree" => Some(self.read_only()),
