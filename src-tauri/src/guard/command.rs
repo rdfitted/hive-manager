@@ -13,6 +13,13 @@ mod admission;
 mod options;
 pub(super) use admission::{safe_worktree_relative_script, Kind};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExecutionShell {
+    PowerShell,
+    Posix,
+    Unknown,
+}
+
 pub(super) struct Segment {
     words: Vec<String>,
     piped: bool,
@@ -26,6 +33,7 @@ pub(super) struct Segment {
     variable_expansion: bool,
     local_http_helper: bool,
     powershell_source: bool,
+    shell: ExecutionShell,
     sole_segment: bool,
     env_tainted: bool,
 }
@@ -58,6 +66,7 @@ impl Segment {
             variable_expansion: false,
             local_http_helper: false,
             powershell_source: false,
+            shell: ExecutionShell::Unknown,
             sole_segment: false,
             env_tainted: false,
         }
@@ -82,10 +91,26 @@ impl Segment {
         identity: Option<&SeatContext<'_>>,
         hive_api_port: u16,
     ) -> Result<Vec<Self>, &'static str> {
+        let shell = if powershell {
+            ExecutionShell::PowerShell
+        } else {
+            ExecutionShell::Unknown
+        };
+        Self::parse_for_shell(command, shell, identity, hive_api_port)
+    }
+
+    pub fn parse_for_shell(
+        command: &str,
+        shell: ExecutionShell,
+        identity: Option<&SeatContext<'_>>,
+        hive_api_port: u16,
+    ) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
+        let powershell = shell == ExecutionShell::PowerShell;
         let mut expanded = Vec::new();
         for mut segment in Self::tokenize(command)? {
             segment.powershell_source = powershell;
+            segment.shell = shell;
             segment.expand(0, &mut expanded, identity)?;
         }
         let single = expanded.len() == 1;
@@ -202,6 +227,7 @@ impl Segment {
         };
         match wrapper {
             Some(Wrapped::Text(command)) => {
+                let child_shell = self.unwrapped_shell();
                 let mut children = Self::tokenize(&command)?;
                 if let Some(first) = children.first_mut() {
                     first.piped |= self.piped;
@@ -218,6 +244,7 @@ impl Segment {
                     // different text than the one pwsh runs.
                     child.powershell_source = matches!(self.program(), "pwsh" | "powershell")
                         && !self.variable_expansion;
+                    child.shell = child_shell;
                     child.expand(depth + 1, expanded, identity)?;
                 }
             }
@@ -227,12 +254,21 @@ impl Segment {
                 child.live_expansion = self.live_expansion;
                 child.variable_expansion = self.variable_expansion;
                 child.powershell_source = self.powershell_source;
+                child.shell = self.unwrapped_shell();
                 child.opaque_wrapper = self.unsafe_wrapper();
                 child.expand(depth + 1, expanded, identity)?;
             }
             None => expanded.push(self),
         }
         Ok(())
+    }
+
+    fn unwrapped_shell(&self) -> ExecutionShell {
+        match self.program() {
+            "pwsh" | "powershell" => ExecutionShell::PowerShell,
+            "sh" | "bash" | "zsh" => ExecutionShell::Posix,
+            _ => ExecutionShell::Unknown,
+        }
     }
 
     fn unsafe_wrapper(&self) -> bool {
@@ -687,6 +723,10 @@ impl Segment {
 
     pub(super) fn program(&self) -> &str {
         &self.program
+    }
+
+    pub(super) fn shell(&self) -> ExecutionShell {
+        self.shell
     }
 
     pub(super) fn command_args(&self) -> impl Iterator<Item = &str> {

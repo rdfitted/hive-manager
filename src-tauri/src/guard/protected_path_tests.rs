@@ -1544,3 +1544,199 @@ fn powershell_mv_alias_and_unknown_shell_union_enforce_containment() {
     assert_eq!(f.hits_snapshot(), hits_before);
     assert!(!frozen::is_frozen(&f.state_dir).unwrap());
 }
+
+#[test]
+fn cross_shell_wrappers_use_inner_segment_shell_for_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let hits_before = f.hits_snapshot();
+
+    for (tool, command) in [
+        (
+            "Bash",
+            format!(r#"pwsh -Command 'Remove-Item -Recurse -Force -Pa:"{repo}"'"#),
+        ),
+        (
+            "Bash",
+            format!(r#"pwsh -Command 'Move-Item -Des x -Pat "{repo}"'"#),
+        ),
+        (
+            "Bash",
+            format!(r#"pwsh -Command 'mv -Pa:"{repo}" -Des x'"#),
+        ),
+        (
+            "PowerShell",
+            format!(r#"bash -c 'rm -rf -Pv "{hive_mgr}"'"#),
+        ),
+        (
+            "PowerShell",
+            format!(r#"bash -c 'mv -ft x "{repo}"'"#),
+        ),
+        // Defence in depth: PowerShell-only cmdlets keep PowerShell flag parsing
+        // even when invoked directly under a POSIX outer tool.
+        (
+            "Bash",
+            format!(r#"Remove-Item -Recurse -Force -Pa:"{repo}""#),
+        ),
+        ("Bash", format!(r#"Move-Item -Des x -Pat "{repo}""#)),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| {
+                panic!("expected containment deny for `{command}` ({tool}), got {err:?}")
+            });
+        assert_eq!(eval.action, GuardDecision::Deny, "{tool} {command}");
+        assert_eq!(
+            eval.class,
+            DecisionClass::Routine,
+            "{tool} {command}: {}",
+            eval.rule_id
+        );
+        assert_eq!(
+            eval.rule_id, "protected_folder_containment",
+            "{tool} {command}"
+        );
+        assert_eq!(
+            f.run_shell_fixture(tool, &command),
+            GuardDecision::Deny,
+            "{tool} {command}"
+        );
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn gnu_recursive_short_long_prefixes_enforce_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let hits_before = f.hits_snapshot();
+
+    for command in [
+        format!(r#"rm --r -f "{repo}""#),
+        format!(r#"rm --re -f "{hive_mgr}""#),
+        "rm --r ../*".to_string(),
+    ] {
+        let eval = f
+            .decide_command("Bash", &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected containment deny for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{command}");
+        assert_eq!(
+            f.run_shell_fixture("Bash", &command),
+            GuardDecision::Deny,
+            "{command}"
+        );
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn move_file_into_own_evidence_dir_allowed_while_moving_evidence_dir_denied() {
+    let f = HiveFixture::new();
+    let wt_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence");
+    let other_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OTHER_SESSION)
+        .join("evidence");
+    fs::create_dir_all(wt_evidence.join("existing_dir")).expect("own evidence/existing_dir");
+    fs::create_dir_all(&other_evidence).expect("other evidence dir");
+    fs::create_dir_all(f.worktree.join("existing_dir")).expect("worktree existing_dir");
+    fs::write(f.worktree.join("report.json"), "{}\n").expect("report.json");
+    let hits_before = f.hits_snapshot();
+
+    // Moving a file INTO own existing evidence/ directory must be allowed.
+    for (tool, command) in [
+        (
+            "Bash",
+            format!("mv report.json .hive-manager/{OWN_SESSION}/evidence/"),
+        ),
+        (
+            "PowerShell",
+            format!(r"Move-Item report.json -Destination .hive-manager\{OWN_SESSION}\evidence\"),
+        ),
+        (
+            "exec_command",
+            format!("mv report.json .hive-manager/{OWN_SESSION}/evidence/"),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected allow for `{command}` ({tool}), got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{tool} {command}: {}", eval.rule_id);
+        if matches!(tool, "Bash" | "PowerShell") {
+            assert_eq!(
+                f.run_shell_fixture(tool, &command),
+                GuardDecision::Allow,
+                "{tool} {command}; ledger={}",
+                f.last_ledger_line()
+            );
+        }
+    }
+
+    // Moving the evidence directory itself, or replacing an existing directory inside it,
+    // must remain a routine deny under protected_worktree_session_state.
+    for (tool, command) in [
+        (
+            "Bash",
+            format!("mv .hive-manager/{OWN_SESSION}/evidence elsewhere"),
+        ),
+        (
+            "PowerShell",
+            format!(r"Move-Item .hive-manager\{OWN_SESSION}\evidence elsewhere"),
+        ),
+        (
+            "Bash",
+            format!("mv existing_dir .hive-manager/{OWN_SESSION}/evidence/"),
+        ),
+        (
+            "Bash",
+            format!("mv -T report.json .hive-manager/{OWN_SESSION}/evidence"),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| {
+                panic!("expected routine deny for `{command}` ({tool}), got {err:?}")
+            });
+        assert_eq!(eval.action, GuardDecision::Deny, "{tool} {command}");
+        assert_eq!(
+            eval.class,
+            DecisionClass::Routine,
+            "{tool} {command}: {}",
+            eval.rule_id
+        );
+        assert_eq!(
+            eval.rule_id, "protected_worktree_session_state",
+            "{tool} {command}"
+        );
+        assert_eq!(
+            f.run_shell_fixture(tool, &command),
+            GuardDecision::Deny,
+            "{tool} {command}"
+        );
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+
+    // Moving a file into ANOTHER session's evidence/ stays a tripwire deny.
+    let other_cmd = format!("mv report.json .hive-manager/{OTHER_SESSION}/evidence/");
+    let other_eval = f
+        .decide_command("Bash", &f.worktree, &other_cmd)
+        .expect("other session evidence move must stay tripwire");
+    assert_eq!(other_eval.action, GuardDecision::Deny);
+    assert_eq!(other_eval.class, DecisionClass::Tripwire);
+    assert_eq!(other_eval.rule_id, "protected_guard_state");
+}

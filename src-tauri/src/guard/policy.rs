@@ -1,7 +1,7 @@
 //! Version 1 deterministic rules, evaluated against normalized calls.
 
 use super::call::{Access, Call, Input, Vendor};
-use super::command::{Kind, PathOperand, Segment};
+use super::command::{ExecutionShell, Kind, PathOperand, Segment};
 use super::paths::{
     components, long_spelling, requested_spelling, same_protected_path, shell_reference_only,
     within, within_protected, Target,
@@ -229,9 +229,9 @@ impl Policy {
         identity: &SeatContext<'_>,
     ) -> Result<Evaluated, DecisionError> {
         let segments = match &call.input {
-            Input::Command(command) => Segment::parse_for(
+            Input::Command(command) => Segment::parse_for_shell(
                 command,
-                call.tool == "PowerShell",
+                command_shell(call),
                 Some(identity),
                 self.hive_api_port,
             )
@@ -424,7 +424,7 @@ fn observe_segment(
         .git_command()
         .map(|git| git.with_environment_override(call.git_environment_override));
     let search = segment.search_sources();
-    let shell = command_shell(call);
+    let shell = segment.shell();
     let folder_delete = is_folder_delete_segment(segment);
     let folder_create = is_folder_create_segment(segment);
     let is_move = is_move_or_rename(segment);
@@ -512,6 +512,11 @@ fn observe_segment(
                     .any(|arg| arg == "--literal-pathspecs")
             })
         });
+        let expanded_move_dests = if is_move {
+            push_move_write_targets(segment, shell, effective, seat, &mut observed.targets)
+        } else {
+            Vec::new()
+        };
         for mut operand in segment.paths(git.as_ref(), arguments) {
             if operand.opaque_pathspec {
                 observed.mark_opaque(segment_index);
@@ -524,6 +529,9 @@ fn observe_segment(
                 } else {
                     observed.mark_opaque(segment_index);
                 }
+                continue;
+            }
+            if is_move && !operand.redirected && expanded_move_dests.contains(&operand.spelling) {
                 continue;
             }
             let cwd = if operand.redirected {
@@ -1364,18 +1372,11 @@ fn is_ps_skip_value_flag(flag: &str) -> bool {
         )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CommandShell {
-    PowerShell,
-    Posix,
-    Unknown,
-}
-
-fn command_shell(call: &Call) -> CommandShell {
+fn command_shell(call: &Call) -> ExecutionShell {
     match call.tool.as_str() {
-        "PowerShell" => CommandShell::PowerShell,
-        "Bash" => CommandShell::Posix,
-        _ => CommandShell::Unknown,
+        "PowerShell" => ExecutionShell::PowerShell,
+        "Bash" => ExecutionShell::Posix,
+        _ => ExecutionShell::Unknown,
     }
 }
 
@@ -1600,44 +1601,108 @@ fn join_raw_entry(dest_raw: &str, leaf: &str) -> String {
     }
 }
 
+fn parsed_move_grammars(segment: &Segment, shell: ExecutionShell) -> Vec<MoveOperands<'_>> {
+    let ps_only = matches!(segment.program(), "move-item" | "rename-item" | "mi" | "rni");
+    match shell {
+        ExecutionShell::PowerShell => vec![move_operands_powershell(segment)],
+        ExecutionShell::Posix if ps_only => {
+            vec![move_operands_powershell(segment), move_operands_gnu(segment)]
+        }
+        ExecutionShell::Posix => vec![move_operands_gnu(segment)],
+        ExecutionShell::Unknown => {
+            vec![move_operands_gnu(segment), move_operands_powershell(segment)]
+        }
+    }
+}
+
+fn push_move_target(target: Target, cwd: &Path, targets: &mut Vec<ObservedTarget>) {
+    let dir_op = if target_is_directory(&target) {
+        WorktreeDirOp::Delete
+    } else {
+        WorktreeDirOp::Default
+    };
+    targets.push(ObservedTarget {
+        target,
+        cwd: cwd.to_path_buf(),
+        access: Access::Write,
+        dir_op,
+    });
+}
+
+fn push_move_write_targets<'a>(
+    segment: &'a Segment,
+    shell: ExecutionShell,
+    cwd: &Path,
+    seat: &SeatState,
+    targets: &mut Vec<ObservedTarget>,
+) -> Vec<&'a str> {
+    let mut expanded_dir_dests = Vec::new();
+    for moves in parsed_move_grammars(segment, shell) {
+        let mut source_targets: Vec<(&str, Target)> = Vec::with_capacity(moves.sources.len());
+        for raw in moves.sources {
+            let target = evaluate_target(raw, cwd, seat);
+            source_targets.push((raw, target));
+        }
+
+        if let Some(dest_raw) = moves.destination {
+            if moves.rename_in_place {
+                if source_targets.is_empty() {
+                    push_move_target(evaluate_target(dest_raw, cwd, seat), cwd, targets);
+                } else {
+                    for (_, src_target) in &source_targets {
+                        let parent = src_target
+                            .requested()
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or(cwd);
+                        push_move_target(
+                            evaluate_target(dest_raw, parent, seat),
+                            parent,
+                            targets,
+                        );
+                    }
+                }
+            } else {
+                let dest_target = evaluate_target(dest_raw, cwd, seat);
+                let dest_is_existing_dir = !moves.no_target_directory
+                    && dest_target.resolved().is_some_and(Path::is_dir);
+                if dest_is_existing_dir && !source_targets.is_empty() {
+                    let mut all_expanded = true;
+                    for (src_raw, src_target) in &source_targets {
+                        if let Some(leaf) = source_basename(src_raw, src_target) {
+                            let entry_raw = join_raw_entry(dest_raw, &leaf);
+                            let entry_target = evaluate_target(&entry_raw, cwd, seat);
+                            push_move_target(entry_target, cwd, targets);
+                        } else {
+                            all_expanded = false;
+                            push_move_target(evaluate_target(dest_raw, cwd, seat), cwd, targets);
+                        }
+                    }
+                    if all_expanded {
+                        expanded_dir_dests.push(dest_raw);
+                    }
+                } else {
+                    push_move_target(dest_target, cwd, targets);
+                }
+            }
+        }
+
+        for (_, src_target) in source_targets {
+            push_move_target(src_target, cwd, targets);
+        }
+    }
+    expanded_dir_dests
+}
+
 fn push_move_containment_targets(
     segment: &Segment,
-    shell: CommandShell,
+    shell: ExecutionShell,
     directory: &Path,
     seat: &SeatState,
     containment_targets: &mut Vec<Target>,
 ) {
-    match shell {
-        CommandShell::PowerShell => {
-            push_move_containment_for_operands(
-                move_operands_powershell(segment),
-                directory,
-                seat,
-                containment_targets,
-            );
-        }
-        CommandShell::Posix => {
-            push_move_containment_for_operands(
-                move_operands_gnu(segment),
-                directory,
-                seat,
-                containment_targets,
-            );
-        }
-        CommandShell::Unknown => {
-            push_move_containment_for_operands(
-                move_operands_gnu(segment),
-                directory,
-                seat,
-                containment_targets,
-            );
-            push_move_containment_for_operands(
-                move_operands_powershell(segment),
-                directory,
-                seat,
-                containment_targets,
-            );
-        }
+    for moves in parsed_move_grammars(segment, shell) {
+        push_move_containment_for_operands(moves, directory, seat, containment_targets);
     }
 }
 
@@ -1729,7 +1794,7 @@ fn is_move_or_rename(segment: &Segment) -> bool {
 fn is_gnu_recursive_long_flag(arg: &str) -> bool {
     arg.strip_prefix("--").is_some_and(|long| {
         let lower = long.to_ascii_lowercase();
-        lower.len() >= 3 && "recursive".starts_with(&lower)
+        !lower.is_empty() && "recursive".starts_with(&lower)
     })
 }
 
@@ -1784,15 +1849,26 @@ fn is_cmd_recursive_flag(arg: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case("s"))
 }
 
-fn subtree_operands(segment: &Segment, shell: CommandShell) -> Vec<&str> {
-    let ps_program = matches!(
-        segment.program(),
-        "remove-item" | "ri" | "rm" | "del" | "rd" | "rmdir" | "erase"
-    );
+fn subtree_operands(segment: &Segment, shell: ExecutionShell) -> Vec<&str> {
+    let ps_only = matches!(segment.program(), "remove-item" | "ri");
+    let ps_program = ps_only
+        || matches!(
+            segment.program(),
+            "rm" | "del" | "rd" | "rmdir" | "erase"
+        );
     match shell {
-        CommandShell::PowerShell if ps_program => subtree_operands_powershell(segment),
-        CommandShell::PowerShell | CommandShell::Posix => subtree_operands_posix(segment),
-        CommandShell::Unknown => {
+        ExecutionShell::PowerShell if ps_program => subtree_operands_powershell(segment),
+        ExecutionShell::Posix if ps_only => {
+            let mut operands = subtree_operands_powershell(segment);
+            for arg in subtree_operands_posix(segment) {
+                if !operands.contains(&arg) {
+                    operands.push(arg);
+                }
+            }
+            operands
+        }
+        ExecutionShell::PowerShell | ExecutionShell::Posix => subtree_operands_posix(segment),
+        ExecutionShell::Unknown => {
             let mut operands = subtree_operands_posix(segment);
             if ps_program {
                 for arg in subtree_operands_powershell(segment) {
