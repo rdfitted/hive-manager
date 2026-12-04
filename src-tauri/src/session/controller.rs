@@ -21997,7 +21997,7 @@ mod tests {
         let retired = ["code", "rabbit"].concat();
         let retired_spaced = ["code", " rabbit"].concat();
         let push_line = "commit and push the PR branch with `git push origin <branch>`. Substitute the checked-out PR branch name for `<branch>`. The outer agent runs review-gate on the PR head; Hive agents never merge.";
-        for cli in ["claude", "codex", "cursor"] {
+        for cli in ["claude", "codex", "cursor", "antigravity"] {
             for has_evaluator in [false, true] {
                 for has_judge_tool in [false, true] {
                     let protocol = SessionController::queen_post_workers_protocol(
@@ -22009,13 +22009,21 @@ mod tests {
                     assert!(lower.contains("review-gate"), "{ctx}");
                     assert!(!lower.contains(&retired), "{ctx}");
                     assert!(!lower.contains(&retired_spaced), "{ctx}");
-                    assert!(!lower.contains("triggers"), "{ctx}: push must not claim to trigger bot reviewers");
+                    let push_step = protocol
+                        .lines()
+                        .find(|line| line.contains("git push origin <branch>"))
+                        .expect("push step")
+                        .to_lowercase();
+                    assert!(push_step.ends_with("hive agents never merge."), "{ctx}: {push_step}");
+                    assert!(!push_step.contains("trigger"), "{ctx}: push must not claim to trigger bot reviewers");
                     assert!(!lower.contains("gemini external reviewer"), "{ctx}");
                 }
             }
         }
         // That bot reviewer was retired on 2026-11-25; keep its name out of every prompt template in this file.
-        assert!(!include_str!("controller.rs").to_lowercase().contains(&retired));
+        let source = include_str!("controller.rs").to_lowercase();
+        assert!(!source.contains(&retired));
+        assert!(!source.contains(&retired_spaced));
     }
 
     #[test]
