@@ -12,6 +12,13 @@ pub(super) enum WorktreeSessionWrite {
     RoutineDeny,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorktreeDirOp {
+    Default,
+    Create,
+    Delete,
+}
+
 pub(super) struct SeatContext<'a> {
     pub session: &'a str,
     pub seat: &'a str,
@@ -39,7 +46,7 @@ impl SeatContext<'_> {
         target: &Target,
         cwd: &Path,
         worktree: &Path,
-        folder_delete: bool,
+        dir_op: WorktreeDirOp,
     ) -> WorktreeSessionWrite {
         let Some(role) = self.role() else {
             return WorktreeSessionWrite::NotOwnWorktreeSession;
@@ -83,16 +90,27 @@ impl SeatContext<'_> {
         {
             return WorktreeSessionWrite::NotOwnWorktreeSession;
         }
-        if !folder_delete && !is_directory_target(target, resolved) {
-            if learning_role(role)
-                && req_rel == ["learnings.pending.jsonl"]
-                && res_rel == ["learnings.pending.jsonl"]
-            {
-                return WorktreeSessionWrite::Allowed;
+        match dir_op {
+            WorktreeDirOp::Create => {
+                if permits_worktree_evidence_dir(req_rel) && permits_worktree_evidence_dir(res_rel)
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
             }
-            if permits_worktree_session_file(req_rel) && permits_worktree_session_file(res_rel) {
-                return WorktreeSessionWrite::Allowed;
+            WorktreeDirOp::Default if !is_directory_target(target, resolved) => {
+                if learning_role(role)
+                    && req_rel == ["learnings.pending.jsonl"]
+                    && res_rel == ["learnings.pending.jsonl"]
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
+                if permits_worktree_session_file(req_rel)
+                    && permits_worktree_session_file(res_rel)
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
             }
+            WorktreeDirOp::Default | WorktreeDirOp::Delete => {}
         }
         WorktreeSessionWrite::RoutineDeny
     }
@@ -990,6 +1008,15 @@ fn permits_worktree_session_file(relative: &[String]) -> bool {
         [folder, file] if folder == "state" => safe_worktree_state_jsonl_name(file),
         _ => false,
     }
+}
+
+fn permits_worktree_evidence_dir(relative: &[String]) -> bool {
+    matches!(
+        relative,
+        [folder, rest @ ..]
+            if folder == "evidence"
+                && rest.iter().all(|part| safe_worktree_evidence_component(part))
+    )
 }
 
 fn safe_worktree_evidence_component(part: &str) -> bool {

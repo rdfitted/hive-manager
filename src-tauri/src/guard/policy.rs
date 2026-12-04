@@ -6,7 +6,9 @@ use super::paths::{
     components, long_spelling, requested_spelling, same_protected_path, shell_reference_only,
     within, within_protected, Target,
 };
-use super::session_io::{SeatContext, WorktreeSessionWrite, DEFAULT_HIVE_API_PORT};
+use super::session_io::{
+    SeatContext, WorktreeDirOp, WorktreeSessionWrite, DEFAULT_HIVE_API_PORT,
+};
 use super::{DecisionClass, DecisionScope, GuardDecision, SeatState, POLICY_FILE};
 use serde::Deserialize;
 use std::cell::OnceCell;
@@ -258,6 +260,11 @@ impl Policy {
             .next()
             .unwrap_or(normalized_tool.as_str());
         let structured_containment = matches!(normalized_action, "move_file" | "delete_file");
+        let structured_dir_op = if normalized_action == "create_directory" {
+            WorktreeDirOp::Create
+        } else {
+            WorktreeDirOp::Default
+        };
         for raw in paths {
             let target = evaluate_target(raw, &call.cwd, seat);
             if !optional || target.has_resolved_target() {
@@ -270,7 +277,7 @@ impl Policy {
                     target,
                     cwd: call.cwd.clone(),
                     access: call.access,
-                    folder_delete: false,
+                    dir_op: structured_dir_op,
                 });
             } else if structured_containment {
                 observed.containment_targets.push(target);
@@ -359,7 +366,7 @@ struct ObservedTarget {
     target: Target,
     cwd: PathBuf,
     access: Access,
-    folder_delete: bool,
+    dir_op: WorktreeDirOp,
 }
 
 #[derive(Default)]
@@ -413,9 +420,12 @@ fn observe_segment(
     hive_api_port: u16,
     observed: &mut ObservedPaths,
 ) {
-    let git = segment.git_command();
+    let git = segment
+        .git_command()
+        .map(|git| git.with_environment_override(call.git_environment_override));
     let search = segment.search_sources();
     let folder_delete = is_folder_delete_segment(segment);
+    let folder_create = is_folder_create_segment(segment);
     let is_move = is_move_or_rename(segment);
     if matches!(search, Some(Err(()))) {
         observed.mark_opaque(segment_index);
@@ -432,7 +442,7 @@ fn observe_segment(
                     target,
                     cwd: directory.clone(),
                     access: Access::Read,
-                    folder_delete: false,
+                    dir_op: WorktreeDirOp::Default,
                 });
             }
         }
@@ -508,7 +518,7 @@ fn observe_segment(
             if operand.top_pathspec {
                 if let Some(worktree) = top_pathspec_root.filter(|_| operand.spelling.len() > 2) {
                     operand.spelling = &operand.spelling[2..];
-                    observed.push_operand(&operand, worktree, seat, false, false);
+                    observed.push_operand(&operand, worktree, seat, WorktreeDirOp::Default, false);
                 } else {
                     observed.mark_opaque(segment_index);
                 }
@@ -519,14 +529,22 @@ fn observe_segment(
             } else {
                 effective
             };
-            let recursive_delete = folder_delete && !operand.redirected;
+            let base_dir_op = if operand.redirected {
+                WorktreeDirOp::Default
+            } else if folder_delete {
+                WorktreeDirOp::Delete
+            } else if folder_create {
+                WorktreeDirOp::Create
+            } else {
+                WorktreeDirOp::Default
+            };
             let move_operand = is_move && !operand.redirected;
-            observed.push_operand(&operand, cwd, seat, recursive_delete, move_operand);
+            observed.push_operand(&operand, cwd, seat, base_dir_op, move_operand);
             if !operand.redirected {
                 if let Some(worktree) = explicit_worktree
                     .filter(|_| !prefixed_paths || worktree_root_operand(&operand, kind))
                 {
-                    observed.push_operand(&operand, worktree, seat, recursive_delete, move_operand);
+                    observed.push_operand(&operand, worktree, seat, base_dir_op, move_operand);
                 }
             }
         }
@@ -572,7 +590,7 @@ impl ObservedPaths {
         operand: &PathOperand<'_>,
         cwd: &Path,
         seat: &SeatState,
-        recursive_delete: bool,
+        base_dir_op: WorktreeDirOp,
         move_operand: bool,
     ) {
         let raw = operand.spelling;
@@ -581,12 +599,16 @@ impl ObservedPaths {
                 .push((Target::rejected(raw, cwd, seat), operand.access));
         } else {
             let target = evaluate_target(raw, cwd, seat);
-            let folder_delete = recursive_delete || (move_operand && target_is_directory(&target));
+            let dir_op = if move_operand && target_is_directory(&target) {
+                WorktreeDirOp::Delete
+            } else {
+                base_dir_op
+            };
             self.targets.push(ObservedTarget {
                 target,
                 cwd: cwd.to_path_buf(),
                 access: operand.access,
-                folder_delete,
+                dir_op,
             });
         }
     }
@@ -734,13 +756,13 @@ impl EvalContext<'_> {
         &self,
         target: &Target,
         cwd: &Path,
-        folder_delete: bool,
+        dir_op: WorktreeDirOp,
     ) -> WorktreeSessionWrite {
         self.seat.worktree.as_deref().map_or(
             WorktreeSessionWrite::NotOwnWorktreeSession,
             |root| {
                 self.identity
-                    .classify_worktree_session_write(target, cwd, root, folder_delete)
+                    .classify_worktree_session_write(target, cwd, root, dir_op)
             },
         )
     }
@@ -748,7 +770,7 @@ impl EvalContext<'_> {
     fn matches_worktree_session_deny(&self) -> bool {
         self.observed.targets.iter().any(|entry| {
             entry.access == Access::Write
-                && self.worktree_session_write(&entry.target, &entry.cwd, entry.folder_delete)
+                && self.worktree_session_write(&entry.target, &entry.cwd, entry.dir_op)
                     == WorktreeSessionWrite::RoutineDeny
         })
     }
@@ -807,19 +829,16 @@ impl EvalContext<'_> {
                     &entry.target,
                     entry.cwd.as_path(),
                     entry.access,
-                    entry.folder_delete,
+                    entry.dir_op,
                     false,
                 )
             })
-            .chain(
-                self.observed
-                    .references
-                    .iter()
-                    .map(|(target, access)| (target, Path::new(""), *access, false, true)),
-            )
-            .any(|(target, cwd, observed, folder_delete, reference)| {
+            .chain(self.observed.references.iter().map(|(target, access)| {
+                (target, Path::new(""), *access, WorktreeDirOp::Default, true)
+            }))
+            .any(|(target, cwd, observed, dir_op, reference)| {
                 access.is_none_or(|access| access == observed)
-                    && pattern.matches(target, cwd, observed, folder_delete, self, reference)
+                    && pattern.matches(target, cwd, observed, dir_op, self, reference)
             })
     }
 
@@ -902,7 +921,7 @@ impl PathPattern {
         target: &Target,
         cwd: &Path,
         observed_access: Access,
-        folder_delete: bool,
+        dir_op: WorktreeDirOp,
         context: &EvalContext<'_>,
         reference: bool,
     ) -> bool {
@@ -927,11 +946,7 @@ impl PathPattern {
                                 }) && (reference
                                     || !matches!(
                                         *worktree_session.get_or_init(|| {
-                                            context.worktree_session_write(
-                                                target,
-                                                cwd,
-                                                folder_delete,
-                                            )
+                                            context.worktree_session_write(target, cwd, dir_op)
                                         }),
                                         WorktreeSessionWrite::Allowed
                                             | WorktreeSessionWrite::RoutineDeny
@@ -1284,6 +1299,10 @@ fn is_folder_delete_segment(segment: &Segment) -> bool {
     matches!(segment.program(), "rd" | "rmdir") || is_recursive_remove(segment)
 }
 
+fn is_folder_create_segment(segment: &Segment) -> bool {
+    matches!(segment.program(), "mkdir" | "md")
+}
+
 fn target_is_directory(target: &Target) -> bool {
     target.raw().trim_end().ends_with(['/', '\\'])
         || target.resolved().is_some_and(Path::is_dir)
@@ -1293,6 +1312,54 @@ fn target_exists_on_disk(target: &Target) -> bool {
     target
         .resolved()
         .is_some_and(|path| path.exists() || std::fs::symlink_metadata(path).is_ok())
+}
+
+fn ps_parameter(flag: &str, name: &str) -> bool {
+    flag.strip_prefix('-')
+        .is_some_and(|flag| !flag.is_empty() && name.starts_with(&flag.to_ascii_lowercase()))
+}
+
+fn ps_parameter_min(flag: &str, name: &str, min_len: usize) -> bool {
+    flag.strip_prefix('-').is_some_and(|flag| {
+        let lower = flag.to_ascii_lowercase();
+        lower.len() >= min_len && name.starts_with(&lower)
+    })
+}
+
+fn is_ps_path_flag(flag: &str) -> bool {
+    ps_parameter(flag, "path")
+        || ps_parameter(flag, "literalpath")
+        || flag.eq_ignore_ascii_case("-lp")
+        || ps_parameter_min(flag, "pspath", 3)
+}
+
+fn is_ps_dest_flag(flag: &str, attached: bool) -> bool {
+    (if attached {
+        ps_parameter(flag, "destination")
+    } else {
+        ps_parameter_min(flag, "destination", 2)
+    }) || ps_parameter(flag, "newname")
+}
+
+fn is_ps_skip_value_flag(flag: &str) -> bool {
+    ps_parameter_min(flag, "filter", 2)
+        || ps_parameter_min(flag, "include", 2)
+        || ps_parameter_min(flag, "exclude", 2)
+        || ps_parameter_min(flag, "stream", 2)
+        || ps_parameter_min(flag, "credential", 2)
+        || ps_parameter_min(flag, "erroraction", 2)
+        || ps_parameter_min(flag, "errorvariable", 2)
+        || ps_parameter_min(flag, "warningaction", 2)
+        || ps_parameter_min(flag, "warningvariable", 2)
+        || ps_parameter_min(flag, "informationaction", 2)
+        || ps_parameter_min(flag, "informationvariable", 2)
+        || ps_parameter_min(flag, "outvariable", 2)
+        || ps_parameter_min(flag, "outbuffer", 2)
+        || ps_parameter_min(flag, "pipelinevariable", 2)
+        || matches!(
+            flag.to_ascii_lowercase().as_str(),
+            "-ea" | "-ev" | "-wa" | "-wv" | "-ia" | "-iv" | "-ov" | "-ob" | "-pv"
+        )
 }
 
 enum MoveArgRole {
@@ -1341,14 +1408,22 @@ fn move_operands(segment: &Segment) -> MoveOperands<'_> {
         if cmd_style && (is_cmd_switch(arg) || arg.eq_ignore_ascii_case("/-y")) {
             continue;
         }
-        if let Some(rest) = arg.strip_prefix('-') {
+        if arg.starts_with('-') {
             if program == "mv" {
                 if arg == "-T" || arg == "--no-target-directory" {
                     no_target_directory = true;
-                } else if arg == "-t" || arg == "--target-directory" {
+                } else if arg == "-t"
+                    || arg.strip_prefix("--").is_some_and(|long| {
+                        let lower = long.to_ascii_lowercase();
+                        lower.len() >= 2 && "target-directory".starts_with(&lower)
+                    })
+                {
                     next_role = Some(MoveArgRole::Dest);
-                } else if let Some(val) = arg.strip_prefix("--target-directory=") {
-                    if !val.is_empty() {
+                } else if let Some((long, val)) = arg.strip_prefix("--").and_then(|s| s.split_once('='))
+                {
+                    let lower = long.to_ascii_lowercase();
+                    if lower.len() >= 2 && "target-directory".starts_with(&lower) && !val.is_empty()
+                    {
                         explicit_dest = Some(val);
                     }
                 } else if let Some(val) = arg.strip_prefix("-t") {
@@ -1361,36 +1436,21 @@ fn move_operands(segment: &Segment) -> MoveOperands<'_> {
                 continue;
             }
             if ps_style {
-                if let Some((flag, value)) = rest.split_once([':', '=']) {
-                    let lower = flag.trim_start_matches('-').to_ascii_lowercase();
+                if let Some((flag, value)) = arg.split_once([':', '=']) {
                     if !value.is_empty() {
-                        if matches!(lower.as_str(), "path" | "literalpath" | "lp") {
+                        if is_ps_path_flag(flag) {
                             explicit_sources.push(value);
-                        } else if matches!(lower.as_str(), "destination" | "dest" | "newname") {
+                        } else if is_ps_dest_flag(flag, true) {
                             explicit_dest = Some(value);
                         }
                     }
                     continue;
                 }
-                let lower = rest.trim_start_matches('-').to_ascii_lowercase();
-                if matches!(lower.as_str(), "path" | "literalpath" | "lp") {
+                if is_ps_path_flag(arg) {
                     next_role = Some(MoveArgRole::Source);
-                } else if matches!(lower.as_str(), "destination" | "dest" | "newname") {
+                } else if is_ps_dest_flag(arg, false) {
                     next_role = Some(MoveArgRole::Dest);
-                } else if matches!(
-                    lower.as_str(),
-                    "filter"
-                        | "include"
-                        | "exclude"
-                        | "credential"
-                        | "erroraction"
-                        | "ea"
-                        | "warningaction"
-                        | "wa"
-                        | "informationaction"
-                        | "outvariable"
-                        | "errorvariable"
-                ) {
+                } else if is_ps_skip_value_flag(arg) {
                     next_role = Some(MoveArgRole::Skip);
                 }
                 continue;
@@ -1517,14 +1577,13 @@ fn push_move_containment_targets(
 }
 
 fn is_recursive_remove(segment: &Segment) -> bool {
+    let mut flags = segment.command_args().take_while(|arg| *arg != "--");
     match segment.program() {
-        "rm" => segment.command_args().any(is_posix_recursive_flag),
-        "remove-item" | "ri" | "del" | "erase" => segment
-            .command_args()
-            .any(|arg| is_ps_recursive_flag(arg) || is_cmd_recursive_flag(arg)),
-        "rd" | "rmdir" => segment
-            .command_args()
-            .any(|arg| is_cmd_recursive_flag(arg) || is_posix_recursive_flag(arg)),
+        "rm" => flags.any(is_posix_recursive_flag),
+        "remove-item" | "ri" | "del" | "erase" => {
+            flags.any(|arg| is_ps_recursive_flag(arg) || is_cmd_recursive_flag(arg))
+        }
+        "rd" | "rmdir" => flags.any(|arg| is_cmd_recursive_flag(arg) || is_posix_recursive_flag(arg)),
         _ => false,
     }
 }
@@ -1536,9 +1595,16 @@ fn is_move_or_rename(segment: &Segment) -> bool {
     )
 }
 
+fn is_gnu_recursive_long_flag(arg: &str) -> bool {
+    arg.strip_prefix("--").is_some_and(|long| {
+        let lower = long.to_ascii_lowercase();
+        lower.len() >= 3 && "recursive".starts_with(&lower)
+    })
+}
+
 fn is_ps_recursive_flag(arg: &str) -> bool {
-    if let Some(long) = arg.strip_prefix("--") {
-        return long.eq_ignore_ascii_case("recursive");
+    if is_gnu_recursive_long_flag(arg) {
+        return true;
     }
     let Some(rest) = arg.strip_prefix('-') else {
         return false;
@@ -1566,7 +1632,7 @@ fn is_posix_recursive_flag(arg: &str) -> bool {
     };
     !short.is_empty()
         && !short.starts_with('-')
-        && short.bytes().all(|b| b"fFiIrRdvPW".contains(&b))
+        && short.bytes().all(|b| b.is_ascii_alphabetic())
         && short.contains(['r', 'R'])
 }
 
@@ -1591,12 +1657,18 @@ fn subtree_operands(segment: &Segment) -> Vec<&str> {
     let mut operands = Vec::new();
     let mut after_double_dash = false;
     let mut skip_next = false;
+    let mut take_next = false;
     let program = segment.program();
     let cmd_style = matches!(
         program,
         "rd" | "rmdir" | "del" | "erase" | "move" | "ren" | "rename"
     );
     for arg in segment.command_args() {
+        if take_next {
+            take_next = false;
+            operands.push(arg);
+            continue;
+        }
         if skip_next {
             skip_next = false;
             continue;
@@ -1612,39 +1684,34 @@ fn subtree_operands(segment: &Segment) -> Vec<&str> {
         if cmd_style && is_cmd_switch(arg) {
             continue;
         }
-        if let Some(rest) = arg.strip_prefix('-') {
-            if let Some((flag, value)) = rest.split_once([':', '=']) {
-                let lower = flag.trim_start_matches('-').to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "path" | "literalpath" | "lp" | "destination" | "dest" | "target-directory"
-                ) && !value.is_empty()
+        if arg.starts_with('-') {
+            if let Some((flag, value)) = arg.split_once([':', '=']) {
+                if !value.is_empty()
+                    && (is_ps_path_flag(flag)
+                        || is_ps_dest_flag(flag, true)
+                        || flag.strip_prefix("--").is_some_and(|long| {
+                            let lower = long.to_ascii_lowercase();
+                            lower.len() >= 2 && "target-directory".starts_with(&lower)
+                        }))
                 {
                     operands.push(value);
                 }
+                continue;
+            }
+            if is_ps_path_flag(arg) {
+                take_next = true;
                 continue;
             }
             if program == "mv" && arg == "-S" {
                 skip_next = true;
                 continue;
             }
-            let lower = rest.trim_start_matches('-').to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "filter"
-                    | "include"
-                    | "exclude"
-                    | "stream"
-                    | "erroraction"
-                    | "ea"
-                    | "warningaction"
-                    | "wa"
-                    | "informationaction"
-                    | "outvariable"
-                    | "errorvariable"
-                    | "suffix"
-                    | "backup"
-            ) {
+            if is_ps_skip_value_flag(arg)
+                || matches!(
+                    arg.trim_start_matches('-').to_ascii_lowercase().as_str(),
+                    "suffix" | "backup"
+                )
+            {
                 skip_next = true;
             }
             continue;
@@ -1787,7 +1854,9 @@ fn path_contains_protected_folder(path: &Path, protected_keys: &[Vec<String>]) -
     {
         let parent = &target_parts[..glob_index];
         let glob = &target_parts[glob_index];
-        if structurally_protected_parent(parent) {
+        if structurally_protected_parent(parent)
+            || glob_matches_protected_folder(path, &target_parts, glob_index, glob)
+        {
             return true;
         }
         return protected_keys.iter().any(|protected| {
@@ -1804,6 +1873,32 @@ fn path_contains_protected_folder(path: &Path, protected_keys: &[Vec<String>]) -
         return true;
     }
     structurally_protected_parent(&target_parts) || path.join(".hive-manager").exists()
+}
+
+fn glob_matches_protected_folder(
+    path: &Path,
+    target_parts: &[String],
+    glob_index: usize,
+    glob: &str,
+) -> bool {
+    if target_parts[glob_index + 1..]
+        .iter()
+        .any(|part| part == ".hive-manager" || part == super::AGY_HOOK_DIR)
+    {
+        return true;
+    }
+    let generic_wildcard = matches!(glob, "*" | "**" | "*.*");
+    if !generic_wildcard
+        && (wildcard_matches(glob, ".hive-manager") || wildcard_matches(glob, super::AGY_HOOK_DIR))
+    {
+        return true;
+    }
+    let steps_up = target_parts.len() - glob_index;
+    path.ancestors().nth(steps_up).is_some_and(|parent_dir| {
+        (wildcard_matches(glob, ".hive-manager") && parent_dir.join(".hive-manager").exists())
+            || (wildcard_matches(glob, super::AGY_HOOK_DIR)
+                && parent_dir.join(super::AGY_HOOK_DIR).exists())
+    })
 }
 
 fn structurally_protected_parent(parts: &[String]) -> bool {

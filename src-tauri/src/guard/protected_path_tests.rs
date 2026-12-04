@@ -1187,6 +1187,12 @@ fn mkdir_under_own_evidence_is_allowed_per_r2_b5_ruling() {
     // Queen ruling on R2-B-5: folder creation under own `evidence/**` is in scope
     // (nested evidence files need their folders); only folder deletion is out of scope.
     let f = HiveFixture::new();
+    let new_dir = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence")
+        .join("new-dir");
     let command = format!("mkdir .hive-manager/{OWN_SESSION}/evidence/new-dir");
     for tool in ["Bash", "PowerShell"] {
         let eval = f
@@ -1200,4 +1206,188 @@ fn mkdir_under_own_evidence_is_allowed_per_r2_b5_ruling() {
             f.last_ledger_line()
         );
     }
+
+    // Idempotent `mkdir -p` / `mkdir` on an ALREADY-EXISTING evidence/ subfolder must stay
+    // allowed, while deletion or move of that same folder stays denied.
+    fs::create_dir_all(&new_dir).expect("create existing evidence/new-dir");
+    for (tool, cmd) in [
+        (
+            "Bash",
+            format!("mkdir -p .hive-manager/{OWN_SESSION}/evidence/new-dir"),
+        ),
+        (
+            "PowerShell",
+            format!("mkdir .hive-manager/{OWN_SESSION}/evidence/new-dir"),
+        ),
+        (
+            "Bash",
+            format!("mkdir -p .hive-manager/{OWN_SESSION}/evidence/new-dir/"),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &cmd)
+            .unwrap_or_else(|err| panic!("expected allow for `{cmd}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{cmd}: {}", eval.rule_id);
+        assert_eq!(
+            f.run_shell_fixture(tool, &cmd),
+            GuardDecision::Allow,
+            "{cmd}; ledger={}",
+            f.last_ledger_line()
+        );
+    }
+
+    // Deletion/move of the existing evidence subfolder and mkdir outside evidence/ stay denied.
+    for (tool, cmd) in [
+        (
+            "Bash",
+            format!("rm -rf .hive-manager/{OWN_SESSION}/evidence/new-dir"),
+        ),
+        (
+            "PowerShell",
+            format!("Remove-Item .hive-manager/{OWN_SESSION}/evidence/new-dir"),
+        ),
+        (
+            "Bash",
+            format!("rmdir .hive-manager/{OWN_SESSION}/evidence/new-dir"),
+        ),
+        (
+            "PowerShell",
+            format!("Move-Item .hive-manager/{OWN_SESSION}/evidence/new-dir elsewhere"),
+        ),
+        (
+            "Bash",
+            format!("mkdir -p .hive-manager/{OWN_SESSION}/state/sub"),
+        ),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &cmd)
+            .unwrap_or_else(|err| panic!("expected routine deny for `{cmd}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{cmd}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{cmd}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_worktree_session_state", "{cmd}");
+    }
+
+    let other_mkdir = format!("mkdir -p .hive-manager/{OTHER_SESSION}/evidence/new-dir");
+    let other_eval = f
+        .decide_command("Bash", &f.worktree, &other_mkdir)
+        .expect("other session mkdir must stay tripwire");
+    assert_eq!(other_eval.action, GuardDecision::Deny);
+    assert_eq!(other_eval.class, DecisionClass::Tripwire);
+    assert_eq!(other_eval.rule_id, "protected_guard_state");
+}
+
+#[test]
+fn abbreviated_gnu_and_bsd_recursive_flags_enforce_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let hits_before = f.hits_snapshot();
+
+    for command in [
+        format!(r#"rm --rec "{repo}""#),
+        format!(r#"rm --recur "{repo}""#),
+        format!(r#"rm --recursive "{repo}""#),
+        format!(r#"rm -rx "{repo}""#),
+        format!(r#"rm -fR "{hive_mgr}""#),
+    ] {
+        let eval = f
+            .decide_command("Bash", &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected containment deny for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{command}");
+        assert_eq!(f.run_shell_fixture("Bash", &command), GuardDecision::Deny, "{command}");
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn abbreviated_powershell_path_and_destination_flags_enforce_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let wt_evidence = f
+        .worktree
+        .join(".hive-manager")
+        .join(OWN_SESSION)
+        .join("evidence");
+    fs::create_dir_all(&wt_evidence).expect("worktree .hive-manager dir");
+    fs::create_dir_all(f.worktree.join("dest").join("holder").join(".hive-manager"))
+        .expect("dest/holder/.hive-manager");
+    fs::create_dir_all(f.worktree.join("dest").join("other")).expect("dest/other");
+    fs::write(f.worktree.join("sub").join("notes.txt"), "ok\n").expect("sub/notes.txt");
+    let hits_before = f.hits_snapshot();
+
+    for command in [
+        format!(r#"Remove-Item -Recurse -Force -Pa:"{repo}""#),
+        format!(r#"Remove-Item -Recurse -Force -Lit:"{hive_mgr}""#),
+        format!(r#"Remove-Item -Recurse -Force -Pa "{repo}""#),
+        format!(r#"Remove-Item -Recurse -Force -Lit "{hive_mgr}""#),
+        format!(r#"Move-Item -Des x -Pat "{repo}""#),
+        format!(r#"Move-Item -Des:x -Lit:"{hive_mgr}""#),
+        "Rename-Item -Lit dest/other -NewN:holder".to_string(),
+    ] {
+        let eval = f
+            .decide_command("PowerShell", &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected containment deny for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{command}");
+        assert_eq!(
+            f.run_shell_fixture("PowerShell", &command),
+            GuardDecision::Deny,
+            "{command}"
+        );
+    }
+
+    // Allowed twin: abbreviated `-Des . -Pat sub/notes.txt` moving a file into `.`.
+    let allowed = "Move-Item -Des . -Pat sub/notes.txt";
+    let eval = f
+        .decide_command("PowerShell", &f.worktree, allowed)
+        .unwrap_or_else(|err| panic!("expected allow for `{allowed}`, got {err:?}"));
+    assert_eq!(eval.action, GuardDecision::Allow, "{allowed}: {}", eval.rule_id);
+    assert_eq!(
+        f.run_shell_fixture("PowerShell", allowed),
+        GuardDecision::Allow,
+        "{allowed}; ledger={}",
+        f.last_ledger_line()
+    );
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn glob_matching_protected_folder_name_enforces_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    fs::create_dir_all(
+        f.worktree
+            .join(".hive-manager")
+            .join(OWN_SESSION)
+            .join("evidence"),
+    )
+    .expect("worktree .hive-manager dir");
+    let hits_before = f.hits_snapshot();
+
+    for (tool, command) in [
+        ("Bash", "rm -rf .hive*".to_string()),
+        ("PowerShell", "Remove-Item -Recurse -Force .hive*".to_string()),
+        ("Bash", format!(r#"rm -rf "{repo}/.hive*""#)),
+        ("Bash", "rm -rf zz-guard*".to_string()),
+        ("Bash", "rm -rf *".to_string()),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| panic!("expected containment deny for `{command}`, got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Deny, "{command}");
+        assert_eq!(eval.class, DecisionClass::Routine, "{command}: {}", eval.rule_id);
+        assert_eq!(eval.rule_id, "protected_folder_containment", "{command}");
+        assert_eq!(f.run_shell_fixture(tool, &command), GuardDecision::Deny, "{command}");
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
 }
