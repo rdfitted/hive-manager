@@ -1391,3 +1391,156 @@ fn glob_matching_protected_folder_name_enforces_containment() {
     assert_eq!(f.hits_snapshot(), hits_before);
     assert!(!frozen::is_frozen(&f.state_dir).unwrap());
 }
+
+// ============================================================================
+// PR #528 REVIEW FIXES 3: GNU mv clusters, shell-aware rm/mv grammars & union
+// ============================================================================
+
+#[test]
+fn gnu_mv_option_clusters_and_prefixes_enforce_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let outside = strip_verbatim(&f.outside);
+    let hits_before = f.hits_snapshot();
+
+    for command in [
+        format!(r#"mv -ft "{outside}" "{repo}""#),
+        format!(r#"mv -ft"{outside}" "{repo}""#),
+        format!(r#"mv -fT build "{repo}""#),
+        format!(r#"mv -fT "{repo}" "{outside}""#),
+        format!(r#"mv --no-t build "{repo}""#),
+        format!(r#"mv --no-t "{repo}" "{outside}""#),
+        format!(r#"mv --target="{outside}" "{repo}""#),
+        format!(r#"mv -fS .bak "{repo}" "{outside}""#),
+        format!(r#"mv -fS.bak "{repo}" "{outside}""#),
+    ] {
+        for tool in ["Bash", "exec_command"] {
+            let eval = f
+                .decide_command(tool, &f.worktree, &command)
+                .unwrap_or_else(|err| {
+                    panic!("expected containment deny for `{command}` ({tool}), got {err:?}")
+                });
+            assert_eq!(eval.action, GuardDecision::Deny, "{tool} {command}");
+            assert_eq!(
+                eval.class,
+                DecisionClass::Routine,
+                "{tool} {command}: {}",
+                eval.rule_id
+            );
+            assert_eq!(
+                eval.rule_id, "protected_folder_containment",
+                "{tool} {command}"
+            );
+        }
+        assert_eq!(f.run_shell_fixture("Bash", &command), GuardDecision::Deny, "{command}");
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn posix_rm_does_not_apply_powershell_skip_value_flags() {
+    let f = HiveFixture::new();
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    let hits_before = f.hits_snapshot();
+
+    for command in [
+        format!(r#"rm -rf -Pv "{hive_mgr}""#),
+        format!(r#"rm -rf -Iv "{hive_mgr}""#),
+        format!(r#"rm -r -fi "{hive_mgr}""#),
+    ] {
+        for tool in ["Bash", "exec_command"] {
+            let eval = f
+                .decide_command(tool, &f.worktree, &command)
+                .unwrap_or_else(|err| {
+                    panic!("expected containment deny for `{command}` ({tool}), got {err:?}")
+                });
+            assert_eq!(eval.action, GuardDecision::Deny, "{tool} {command}");
+            assert_eq!(
+                eval.class,
+                DecisionClass::Routine,
+                "{tool} {command}: {}",
+                eval.rule_id
+            );
+            assert_eq!(
+                eval.rule_id, "protected_folder_containment",
+                "{tool} {command}"
+            );
+        }
+        assert_eq!(f.run_shell_fixture("Bash", &command), GuardDecision::Deny, "{command}");
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}
+
+#[test]
+fn powershell_mv_alias_and_unknown_shell_union_enforce_containment() {
+    let f = HiveFixture::new();
+    let repo = strip_verbatim(&f.repo);
+    let hive_mgr = strip_verbatim(&f.hive_manager);
+    fs::create_dir_all(
+        f.worktree
+            .join(".hive-manager")
+            .join(OWN_SESSION)
+            .join("evidence"),
+    )
+    .expect("worktree .hive-manager dir");
+    fs::write(f.worktree.join("notes.txt"), "ok\n").expect("notes.txt");
+    fs::write(f.worktree.join("sub").join("notes.txt"), "ok\n").expect("sub/notes.txt");
+    let hits_before = f.hits_snapshot();
+
+    // PowerShell `mv` uses Move-Item grammar; unknown shells (`exec_command`, `run_command`)
+    // take the union of PowerShell and GNU grammars.
+    for (tool, command) in [
+        (
+            "PowerShell",
+            format!(r#"mv -Destination x -Path "{hive_mgr}""#),
+        ),
+        ("PowerShell", format!(r#"mv -Pa:"{repo}" -Des x"#)),
+        ("Bash", format!(r#"mv -ft x "{hive_mgr}""#)),
+        ("Bash", format!(r#"mv --target=x "{repo}""#)),
+        (
+            "exec_command",
+            format!(r#"mv -Destination x -Path "{hive_mgr}""#),
+        ),
+        ("run_command", format!(r#"mv -Pa:"{repo}" -Des x"#)),
+        ("exec_command", format!(r#"mv -ft x "{hive_mgr}""#)),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, &command)
+            .unwrap_or_else(|err| {
+                panic!("expected containment deny for `{command}` ({tool}), got {err:?}")
+            });
+        assert_eq!(eval.action, GuardDecision::Deny, "{tool} {command}");
+        assert_eq!(
+            eval.class,
+            DecisionClass::Routine,
+            "{tool} {command}: {}",
+            eval.rule_id
+        );
+        assert_eq!(
+            eval.rule_id, "protected_folder_containment",
+            "{tool} {command}"
+        );
+        if matches!(tool, "PowerShell" | "Bash") {
+            assert_eq!(f.run_shell_fixture(tool, &command), GuardDecision::Deny, "{command}");
+        }
+    }
+
+    // Allowed twins across PowerShell, Bash, and unknown shell.
+    for (tool, command) in [
+        ("PowerShell", "mv -Des . -Pat sub/notes.txt"),
+        ("Bash", "mv -t . sub/notes.txt"),
+        ("exec_command", "mv notes.txt ."),
+    ] {
+        let eval = f
+            .decide_command(tool, &f.worktree, command)
+            .unwrap_or_else(|err| panic!("expected allow for `{command}` ({tool}), got {err:?}"));
+        assert_eq!(eval.action, GuardDecision::Allow, "{tool} {command}: {}", eval.rule_id);
+    }
+
+    assert_eq!(f.hits_snapshot(), hits_before);
+    assert!(!frozen::is_frozen(&f.state_dir).unwrap());
+}

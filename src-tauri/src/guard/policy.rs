@@ -424,6 +424,7 @@ fn observe_segment(
         .git_command()
         .map(|git| git.with_environment_override(call.git_environment_override));
     let search = segment.search_sources();
+    let shell = command_shell(call);
     let folder_delete = is_folder_delete_segment(segment);
     let folder_create = is_folder_create_segment(segment);
     let is_move = is_move_or_rename(segment);
@@ -447,7 +448,7 @@ fn observe_segment(
             }
         }
         if folder_delete {
-            for raw in subtree_operands(segment) {
+            for raw in subtree_operands(segment, shell) {
                 observed
                     .containment_targets
                     .push(evaluate_target(raw, directory, seat));
@@ -455,6 +456,7 @@ fn observe_segment(
         } else if is_move {
             push_move_containment_targets(
                 segment,
+                shell,
                 directory,
                 seat,
                 &mut observed.containment_targets,
@@ -1362,6 +1364,25 @@ fn is_ps_skip_value_flag(flag: &str) -> bool {
         )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandShell {
+    PowerShell,
+    Posix,
+    Unknown,
+}
+
+fn command_shell(call: &Call) -> CommandShell {
+    match call.tool.as_str() {
+        "PowerShell" => CommandShell::PowerShell,
+        "Bash" => CommandShell::Posix,
+        _ => CommandShell::Unknown,
+    }
+}
+
+fn gnu_long_prefix(long: &str, canonical: &str, min_len: usize) -> bool {
+    long.len() >= min_len && canonical.starts_with(long)
+}
+
 enum MoveArgRole {
     Skip,
     Source,
@@ -1375,18 +1396,138 @@ struct MoveOperands<'a> {
     rename_in_place: bool,
 }
 
-fn move_operands(segment: &Segment) -> MoveOperands<'_> {
+fn reconcile_move_operands<'a>(
+    mut explicit_sources: Vec<&'a str>,
+    explicit_dest: Option<&'a str>,
+    mut positional: Vec<&'a str>,
+    default_dot: bool,
+    rename_in_place: bool,
+    no_target_directory: bool,
+) -> MoveOperands<'a> {
+    let (sources, destination) = if explicit_dest.is_some() {
+        explicit_sources.extend(positional);
+        (explicit_sources, explicit_dest)
+    } else if !explicit_sources.is_empty() {
+        let dest = if positional.is_empty() {
+            (default_dot && !rename_in_place).then_some(".")
+        } else {
+            let last = positional.pop();
+            explicit_sources.extend(positional);
+            last
+        };
+        (explicit_sources, dest)
+    } else if positional.len() >= 2 {
+        let dest = positional.pop();
+        (positional, dest)
+    } else {
+        let dest = (default_dot && !rename_in_place && !positional.is_empty()).then_some(".");
+        (positional, dest)
+    };
+
+    MoveOperands {
+        sources,
+        destination,
+        no_target_directory,
+        rename_in_place,
+    }
+}
+
+fn move_operands_gnu(segment: &Segment) -> MoveOperands<'_> {
     let program = segment.program();
     let cmd_style = matches!(program, "move" | "ren" | "rename");
+    let rename_in_place = matches!(program, "ren" | "rename");
+
+    let mut explicit_dest: Option<&str> = None;
+    let mut positional = Vec::new();
+    let mut next_role: Option<MoveArgRole> = None;
+    let mut after_double_dash = false;
+    let mut no_target_directory = false;
+
+    for arg in segment.command_args() {
+        if let Some(role) = next_role.take() {
+            match role {
+                MoveArgRole::Skip => {}
+                MoveArgRole::Source => positional.push(arg),
+                MoveArgRole::Dest => explicit_dest = Some(arg),
+            }
+            continue;
+        }
+        if after_double_dash {
+            positional.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if cmd_style && (is_cmd_switch(arg) || arg.eq_ignore_ascii_case("/-y")) {
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if program == "mv" {
+                if let Some((name, val)) = long.split_once('=') {
+                    if gnu_long_prefix(name, "target-directory", 1) && !val.is_empty() {
+                        explicit_dest = Some(val);
+                    }
+                } else if gnu_long_prefix(long, "no-target-directory", 4) {
+                    no_target_directory = true;
+                } else if gnu_long_prefix(long, "target-directory", 1) {
+                    next_role = Some(MoveArgRole::Dest);
+                } else if gnu_long_prefix(long, "suffix", 2) {
+                    next_role = Some(MoveArgRole::Skip);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if program == "mv" && !rest.is_empty() {
+                for (offset, ch) in rest.char_indices() {
+                    match ch {
+                        'T' => no_target_directory = true,
+                        't' => {
+                            let tail = &rest[offset + ch.len_utf8()..];
+                            if !tail.is_empty() {
+                                explicit_dest = Some(tail);
+                            } else {
+                                next_role = Some(MoveArgRole::Dest);
+                            }
+                            break;
+                        }
+                        'S' => {
+                            let tail = &rest[offset + ch.len_utf8()..];
+                            if tail.is_empty() {
+                                next_role = Some(MoveArgRole::Skip);
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        positional.push(arg);
+    }
+
+    reconcile_move_operands(
+        Vec::new(),
+        explicit_dest,
+        positional,
+        false,
+        rename_in_place,
+        no_target_directory,
+    )
+}
+
+fn move_operands_powershell(segment: &Segment) -> MoveOperands<'_> {
+    let program = segment.program();
     let rename_in_place = matches!(program, "ren" | "rename" | "rename-item" | "rni");
-    let ps_style = matches!(program, "move-item" | "mi" | "rename-item" | "rni");
 
     let mut explicit_sources = Vec::new();
     let mut explicit_dest: Option<&str> = None;
     let mut positional = Vec::new();
     let mut next_role: Option<MoveArgRole> = None;
     let mut after_double_dash = false;
-    let mut no_target_directory = false;
 
     for arg in segment.command_args() {
         if let Some(role) = next_role.take() {
@@ -1405,87 +1546,37 @@ fn move_operands(segment: &Segment) -> MoveOperands<'_> {
             after_double_dash = true;
             continue;
         }
-        if cmd_style && (is_cmd_switch(arg) || arg.eq_ignore_ascii_case("/-y")) {
-            continue;
-        }
         if arg.starts_with('-') {
-            if program == "mv" {
-                if arg == "-T" || arg == "--no-target-directory" {
-                    no_target_directory = true;
-                } else if arg == "-t"
-                    || arg.strip_prefix("--").is_some_and(|long| {
-                        let lower = long.to_ascii_lowercase();
-                        lower.len() >= 2 && "target-directory".starts_with(&lower)
-                    })
-                {
-                    next_role = Some(MoveArgRole::Dest);
-                } else if let Some((long, val)) = arg.strip_prefix("--").and_then(|s| s.split_once('='))
-                {
-                    let lower = long.to_ascii_lowercase();
-                    if lower.len() >= 2 && "target-directory".starts_with(&lower) && !val.is_empty()
-                    {
-                        explicit_dest = Some(val);
+            if let Some((flag, value)) = arg.split_once([':', '=']) {
+                if !value.is_empty() {
+                    if is_ps_path_flag(flag) {
+                        explicit_sources.push(value);
+                    } else if is_ps_dest_flag(flag, true) {
+                        explicit_dest = Some(value);
                     }
-                } else if let Some(val) = arg.strip_prefix("-t") {
-                    if !val.is_empty() {
-                        explicit_dest = Some(val);
-                    }
-                } else if arg == "-S" || arg == "--suffix" {
-                    next_role = Some(MoveArgRole::Skip);
                 }
                 continue;
             }
-            if ps_style {
-                if let Some((flag, value)) = arg.split_once([':', '=']) {
-                    if !value.is_empty() {
-                        if is_ps_path_flag(flag) {
-                            explicit_sources.push(value);
-                        } else if is_ps_dest_flag(flag, true) {
-                            explicit_dest = Some(value);
-                        }
-                    }
-                    continue;
-                }
-                if is_ps_path_flag(arg) {
-                    next_role = Some(MoveArgRole::Source);
-                } else if is_ps_dest_flag(arg, false) {
-                    next_role = Some(MoveArgRole::Dest);
-                } else if is_ps_skip_value_flag(arg) {
-                    next_role = Some(MoveArgRole::Skip);
-                }
-                continue;
+            if is_ps_path_flag(arg) {
+                next_role = Some(MoveArgRole::Source);
+            } else if is_ps_dest_flag(arg, false) {
+                next_role = Some(MoveArgRole::Dest);
+            } else if is_ps_skip_value_flag(arg) {
+                next_role = Some(MoveArgRole::Skip);
             }
             continue;
         }
         positional.push(arg);
     }
 
-    let (sources, destination) = if explicit_dest.is_some() {
-        explicit_sources.extend(positional);
-        (explicit_sources, explicit_dest)
-    } else if !explicit_sources.is_empty() {
-        let dest = if positional.is_empty() {
-            (ps_style && !rename_in_place).then_some(".")
-        } else {
-            let last = positional.pop();
-            explicit_sources.extend(positional);
-            last
-        };
-        (explicit_sources, dest)
-    } else if positional.len() >= 2 {
-        let dest = positional.pop();
-        (positional, dest)
-    } else {
-        let dest = (ps_style && !rename_in_place && !positional.is_empty()).then_some(".");
-        (positional, dest)
-    };
-
-    MoveOperands {
-        sources,
-        destination,
-        no_target_directory,
+    reconcile_move_operands(
+        explicit_sources,
+        explicit_dest,
+        positional,
+        true,
         rename_in_place,
-    }
+        false,
+    )
 }
 
 fn source_basename(raw: &str, target: &Target) -> Option<String> {
@@ -1511,11 +1602,51 @@ fn join_raw_entry(dest_raw: &str, leaf: &str) -> String {
 
 fn push_move_containment_targets(
     segment: &Segment,
+    shell: CommandShell,
     directory: &Path,
     seat: &SeatState,
     containment_targets: &mut Vec<Target>,
 ) {
-    let moves = move_operands(segment);
+    match shell {
+        CommandShell::PowerShell => {
+            push_move_containment_for_operands(
+                move_operands_powershell(segment),
+                directory,
+                seat,
+                containment_targets,
+            );
+        }
+        CommandShell::Posix => {
+            push_move_containment_for_operands(
+                move_operands_gnu(segment),
+                directory,
+                seat,
+                containment_targets,
+            );
+        }
+        CommandShell::Unknown => {
+            push_move_containment_for_operands(
+                move_operands_gnu(segment),
+                directory,
+                seat,
+                containment_targets,
+            );
+            push_move_containment_for_operands(
+                move_operands_powershell(segment),
+                directory,
+                seat,
+                containment_targets,
+            );
+        }
+    }
+}
+
+fn push_move_containment_for_operands(
+    moves: MoveOperands<'_>,
+    directory: &Path,
+    seat: &SeatState,
+    containment_targets: &mut Vec<Target>,
+) {
     let mut source_targets: Vec<(&str, Target)> = Vec::with_capacity(moves.sources.len());
     for raw in moves.sources {
         let target = evaluate_target(raw, directory, seat);
@@ -1653,16 +1784,58 @@ fn is_cmd_recursive_flag(arg: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case("s"))
 }
 
-fn subtree_operands(segment: &Segment) -> Vec<&str> {
+fn subtree_operands(segment: &Segment, shell: CommandShell) -> Vec<&str> {
+    let ps_program = matches!(
+        segment.program(),
+        "remove-item" | "ri" | "rm" | "del" | "rd" | "rmdir" | "erase"
+    );
+    match shell {
+        CommandShell::PowerShell if ps_program => subtree_operands_powershell(segment),
+        CommandShell::PowerShell | CommandShell::Posix => subtree_operands_posix(segment),
+        CommandShell::Unknown => {
+            let mut operands = subtree_operands_posix(segment);
+            if ps_program {
+                for arg in subtree_operands_powershell(segment) {
+                    if !operands.contains(&arg) {
+                        operands.push(arg);
+                    }
+                }
+            }
+            operands
+        }
+    }
+}
+
+fn subtree_operands_posix(segment: &Segment) -> Vec<&str> {
+    let mut operands = Vec::new();
+    let mut after_double_dash = false;
+    let cmd_style = matches!(segment.program(), "rd" | "rmdir" | "del" | "erase");
+    for arg in segment.command_args() {
+        if after_double_dash {
+            operands.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if cmd_style && is_cmd_switch(arg) {
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        operands.push(arg);
+    }
+    operands
+}
+
+fn subtree_operands_powershell(segment: &Segment) -> Vec<&str> {
     let mut operands = Vec::new();
     let mut after_double_dash = false;
     let mut skip_next = false;
     let mut take_next = false;
-    let program = segment.program();
-    let cmd_style = matches!(
-        program,
-        "rd" | "rmdir" | "del" | "erase" | "move" | "ren" | "rename"
-    );
+    let cmd_style = matches!(segment.program(), "rd" | "rmdir" | "del" | "erase");
     for arg in segment.command_args() {
         if take_next {
             take_next = false;
@@ -1686,14 +1859,7 @@ fn subtree_operands(segment: &Segment) -> Vec<&str> {
         }
         if arg.starts_with('-') {
             if let Some((flag, value)) = arg.split_once([':', '=']) {
-                if !value.is_empty()
-                    && (is_ps_path_flag(flag)
-                        || is_ps_dest_flag(flag, true)
-                        || flag.strip_prefix("--").is_some_and(|long| {
-                            let lower = long.to_ascii_lowercase();
-                            lower.len() >= 2 && "target-directory".starts_with(&lower)
-                        }))
-                {
+                if !value.is_empty() && is_ps_path_flag(flag) {
                     operands.push(value);
                 }
                 continue;
@@ -1702,16 +1868,7 @@ fn subtree_operands(segment: &Segment) -> Vec<&str> {
                 take_next = true;
                 continue;
             }
-            if program == "mv" && arg == "-S" {
-                skip_next = true;
-                continue;
-            }
-            if is_ps_skip_value_flag(arg)
-                || matches!(
-                    arg.trim_start_matches('-').to_ascii_lowercase().as_str(),
-                    "suffix" | "backup"
-                )
-            {
+            if is_ps_skip_value_flag(arg) {
                 skip_next = true;
             }
             continue;
