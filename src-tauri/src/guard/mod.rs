@@ -4,6 +4,8 @@
 mod adversarial_tests;
 mod call;
 mod command;
+#[cfg(test)]
+mod command_classification_tests;
 mod entry;
 pub mod frozen;
 mod git_command;
@@ -11,9 +13,13 @@ mod git_push;
 pub mod ledger;
 mod paths;
 mod policy;
+#[cfg(test)]
+mod protected_path_tests;
 pub mod redact;
 mod session_io;
 mod structured;
+#[cfg(test)]
+mod tool_dispatch_tests;
 
 use serde::{Deserialize, Serialize};
 use std::io;

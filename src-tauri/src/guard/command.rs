@@ -13,6 +13,13 @@ mod admission;
 mod options;
 pub(super) use admission::{safe_worktree_relative_script, Kind};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExecutionShell {
+    PowerShell,
+    Posix,
+    Unknown,
+}
+
 pub(super) struct Segment {
     words: Vec<String>,
     piped: bool,
@@ -26,6 +33,7 @@ pub(super) struct Segment {
     variable_expansion: bool,
     local_http_helper: bool,
     powershell_source: bool,
+    shell: ExecutionShell,
     sole_segment: bool,
     env_tainted: bool,
 }
@@ -58,6 +66,7 @@ impl Segment {
             variable_expansion: false,
             local_http_helper: false,
             powershell_source: false,
+            shell: ExecutionShell::Unknown,
             sole_segment: false,
             env_tainted: false,
         }
@@ -82,10 +91,26 @@ impl Segment {
         identity: Option<&SeatContext<'_>>,
         hive_api_port: u16,
     ) -> Result<Vec<Self>, &'static str> {
+        let shell = if powershell {
+            ExecutionShell::PowerShell
+        } else {
+            ExecutionShell::Unknown
+        };
+        Self::parse_for_shell(command, shell, identity, hive_api_port)
+    }
+
+    pub fn parse_for_shell(
+        command: &str,
+        shell: ExecutionShell,
+        identity: Option<&SeatContext<'_>>,
+        hive_api_port: u16,
+    ) -> Result<Vec<Self>, &'static str> {
         let command = super::session_io::rendered_heartbeat_command(command).unwrap_or(command);
+        let powershell = shell == ExecutionShell::PowerShell;
         let mut expanded = Vec::new();
         for mut segment in Self::tokenize(command)? {
             segment.powershell_source = powershell;
+            segment.shell = shell;
             segment.expand(0, &mut expanded, identity)?;
         }
         let single = expanded.len() == 1;
@@ -202,6 +227,7 @@ impl Segment {
         };
         match wrapper {
             Some(Wrapped::Text(command)) => {
+                let child_shell = self.unwrapped_shell();
                 let mut children = Self::tokenize(&command)?;
                 if let Some(first) = children.first_mut() {
                     first.piped |= self.piped;
@@ -218,6 +244,7 @@ impl Segment {
                     // different text than the one pwsh runs.
                     child.powershell_source = matches!(self.program(), "pwsh" | "powershell")
                         && !self.variable_expansion;
+                    child.shell = child_shell;
                     child.expand(depth + 1, expanded, identity)?;
                 }
             }
@@ -227,12 +254,21 @@ impl Segment {
                 child.live_expansion = self.live_expansion;
                 child.variable_expansion = self.variable_expansion;
                 child.powershell_source = self.powershell_source;
+                child.shell = self.unwrapped_shell();
                 child.opaque_wrapper = self.unsafe_wrapper();
                 child.expand(depth + 1, expanded, identity)?;
             }
             None => expanded.push(self),
         }
         Ok(())
+    }
+
+    fn unwrapped_shell(&self) -> ExecutionShell {
+        match self.program() {
+            "pwsh" | "powershell" => ExecutionShell::PowerShell,
+            "sh" | "bash" | "zsh" => ExecutionShell::Posix,
+            _ => ExecutionShell::Unknown,
+        }
     }
 
     fn unsafe_wrapper(&self) -> bool {
@@ -372,11 +408,11 @@ impl Segment {
         segment
     }
 
-    pub fn paths(
-        &self,
-        git: Option<&GitCommand<'_>>,
+    pub fn paths<'a>(
+        &'a self,
+        git: Option<&GitCommand<'a>>,
         arguments: bool,
-    ) -> impl Iterator<Item = PathOperand<'_>> {
+    ) -> impl Iterator<Item = PathOperand<'a>> {
         options::path_operands(self, git, arguments)
     }
 
@@ -431,6 +467,9 @@ impl Segment {
     }
 
     pub fn search_sources(&self) -> Option<Result<Vec<&str>, ()>> {
+        if self.rg_file_listing() {
+            return Some(Ok(Vec::new()));
+        }
         let args = options::without_redirections(self.args());
         let stdin = self.piped
             || self
@@ -438,6 +477,10 @@ impl Segment {
                 .zip(self.args().skip(1))
                 .any(|(op, _)| op == "<");
         options::search_sources(self.program(), args, stdin)
+    }
+
+    fn rg_file_listing(&self) -> bool {
+        self.program() == "rg" && !self.env_tainted && options::rg_file_listing(self.command_args())
     }
 
     pub fn kill_switch(&self) -> bool {
@@ -580,11 +623,13 @@ impl Segment {
         {
             return Kind::CredentialBroker;
         }
-        if self.has_program_path() {
+        if !admission::command_context_allowed(self, executable, cwd, seat)
+            || self.piped && options::pipeline_write_without_path(self)
+        {
             return Kind::Opaque;
         }
         if let Some(git) = git {
-            return git.kind(self.command_args());
+            return git.kind(cwd, seat, self.variable_expansion, &args);
         }
         if self.local_http_helper
             || (!self.env_tainted
@@ -646,6 +691,7 @@ impl Segment {
     fn access(&self, git: Option<&GitCommand<'_>>) -> Access {
         if git.is_some_and(GitCommand::read_only)
             || admission::read_only_sed(self)
+            || admission::powershell_read_cmdlet(self.program())
             || matches!(
                 self.program(),
                 "get-content"
@@ -677,6 +723,10 @@ impl Segment {
 
     pub(super) fn program(&self) -> &str {
         &self.program
+    }
+
+    pub(super) fn shell(&self) -> ExecutionShell {
+        self.shell
     }
 
     pub(super) fn command_args(&self) -> impl Iterator<Item = &str> {

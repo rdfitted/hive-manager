@@ -1,5 +1,6 @@
 //! Parse options before the Git verb and retain their directory effects.
 
+use super::call::Access;
 use super::command::Kind;
 use super::paths::Target;
 use super::SeatState;
@@ -9,15 +10,22 @@ use std::path::{Path, PathBuf};
 pub(super) struct GitCommand<'a> {
     pub verb: Option<&'a str>,
     pub prefix_len: usize,
+    operands: Vec<&'a str>,
     directories: Vec<&'a str>,
     git_dirs: Vec<&'a str>,
     work_trees: Vec<&'a str>,
     namespace: bool,
     bare: bool,
     forced_pager: bool,
+    environment_override: bool,
 }
 
 impl<'a> GitCommand<'a> {
+    pub fn with_environment_override(mut self, environment_override: bool) -> Self {
+        self.environment_override = environment_override;
+        self
+    }
+
     pub fn parse(mut args: impl Iterator<Item = &'a str>) -> Self {
         let mut command = Self::default();
         while let Some(argument) = args.next() {
@@ -62,6 +70,7 @@ impl<'a> GitCommand<'a> {
                 }
                 _ if !argument.starts_with('-') => {
                     command.verb = Some(argument);
+                    command.operands = args.collect();
                     return command;
                 }
                 // Configuration overrides and unknown options make the invocation opaque.
@@ -73,6 +82,12 @@ impl<'a> GitCommand<'a> {
     }
 
     pub fn read_only(&self) -> bool {
+        match self.verb {
+            Some("tag") => return matches!(tag_operation(&self.operands), Some((Access::Read, _))),
+            Some("worktree") => return worktree_list(&self.operands),
+            Some("archive") => return self.archive_output().is_some(),
+            _ => {}
+        }
         matches!(
             self.verb,
             Some(
@@ -91,7 +106,20 @@ impl<'a> GitCommand<'a> {
         )
     }
 
-    pub fn kind(&self, args: impl Iterator<Item = &'a str>) -> Kind {
+    pub fn kind(
+        &self,
+        cwd: &Path,
+        seat: &SeatState,
+        variable_expansion: bool,
+        shell_arguments: &[&str],
+    ) -> Kind {
+        if let Some(operation) = self.scoped_operation(cwd, seat, shell_arguments) {
+            return if operation && !variable_expansion && literal_git_arguments(&self.operands) {
+                Kind::Inspected
+            } else {
+                Kind::Opaque
+            };
+        }
         let known = self.read_only()
             || matches!(
                 self.verb,
@@ -112,8 +140,10 @@ impl<'a> GitCommand<'a> {
                 )
             );
         if !known
-            || args
-                .skip(self.prefix_len)
+            || self
+                .operands
+                .iter()
+                .copied()
                 .take_while(|arg| *arg != "--")
                 .any(unsafe_operand)
         {
@@ -124,6 +154,94 @@ impl<'a> GitCommand<'a> {
         } else {
             Kind::Inspected
         }
+    }
+
+    fn scoped_operation(
+        &self,
+        cwd: &Path,
+        seat: &SeatState,
+        shell_arguments: &[&str],
+    ) -> Option<bool> {
+        match self.verb? {
+            "tag" | "worktree" => Some(self.read_only()),
+            "archive" => Some(
+                !self.environment_override
+                    && self.archive_output().is_some_and(|output| {
+                        output.is_none_or(|path| {
+                            !path.contains(['[', ']'])
+                                && Target::new(path, cwd, seat)
+                                    .is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+                        })
+                    })
+                    && !shell_arguments
+                        .iter()
+                        .any(|arg| matches!(*arg, ">" | ">>")),
+            ),
+            _ => None,
+        }
+    }
+
+    pub fn explicit_file_operand(&self) -> Option<(&'a str, Access)> {
+        match self.verb? {
+            "archive" => self.archive_output()?.map(|path| (path, Access::Write)),
+            "tag" => tag_operation(&self.operands)?.1.map(|path| (path, Access::Read)),
+            _ => None,
+        }
+    }
+
+    /// A valid archive uses a built-in format and at most one output path. Other operands
+    /// select tree contents and must stay reads in the path policy.
+    fn archive_output(&self) -> Option<Option<&'a str>> {
+        if self.verb != Some("archive") {
+            return None;
+        }
+        let mut args = self.operands.iter().copied();
+        let mut output = None;
+        let mut explicit_format = false;
+        let mut tree = false;
+        while let Some(arg) = args.next() {
+            let (flag, attached) = arg
+                .split_once('=')
+                .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+            match flag {
+                "--" if arg == flag => {
+                    tree = tree || args.next().is_some();
+                    break;
+                }
+                "--output" if output.is_none() => {
+                    output = Some(
+                        attached
+                            .or_else(|| args.next())
+                            .filter(|path| !path.is_empty())?,
+                    );
+                }
+                "-o" if arg == flag && output.is_none() => {
+                    output = Some(args.next().filter(|path| !path.is_empty())?);
+                }
+                "--format" => {
+                    if !matches!(attached.or_else(|| args.next())?, "tar" | "zip") {
+                        return None;
+                    }
+                    explicit_format = true;
+                }
+                "--prefix" => {
+                    attached.or_else(|| args.next())?;
+                }
+                _ if arg.starts_with("-o") && arg.len() > 2 && output.is_none() => {
+                    output = Some(&arg[2..]);
+                }
+                _ if !arg.starts_with('-') => tree = true,
+                _ => return None,
+            }
+        }
+        let builtin_format = explicit_format
+            || output.is_none_or(|path| {
+                matches!(
+                    Path::new(path).extension().and_then(|ext| ext.to_str()),
+                    Some("tar" | "zip")
+                )
+            });
+        (tree && builtin_format).then_some(output)
     }
 
     pub fn selects_repository(&self) -> bool {
@@ -156,6 +274,57 @@ impl<'a> GitCommand<'a> {
             .iter()
             .try_fold(None, |_, path| scoped_directory(path, cwd, seat).map(Some))
     }
+}
+
+fn literal_git_arguments(args: &[&str]) -> bool {
+    !args.iter().any(|arg| {
+        arg.contains(['%', '{', '}', '(', ')']) || arg.starts_with(['*', '?', '[', '~'])
+    })
+}
+
+fn tag_operation<'a>(args: &[&'a str]) -> Option<(Access, Option<&'a str>)> {
+    match args {
+        [] => return Some((Access::Read, None)),
+        ["-l" | "--list", patterns @ ..] if patterns.iter().all(|p| !p.starts_with('-')) => {
+            return Some((Access::Read, None));
+        }
+        _ => {}
+    }
+    let mut args = args.iter().copied();
+    let mut names = 0;
+    let mut annotate = false;
+    let mut has_message = false;
+    let mut message_file = None;
+    while let Some(arg) = args.next() {
+        let (option, attached) = arg
+            .split_once('=')
+            .map_or((arg, None), |(option, value)| (option, Some(value)));
+        match option {
+            "-a" | "--annotate" if attached.is_none() => annotate = true,
+            "-m" | "--message" if option == "--message" || attached.is_none() => {
+                attached.or_else(|| args.next()).filter(|value| !value.is_empty())?;
+                has_message = true;
+            }
+            "-F" | "--file"
+                if message_file.is_none() && (option == "--file" || attached.is_none()) =>
+            {
+                message_file = Some(
+                    attached
+                        .or_else(|| args.next())
+                        .filter(|value| !value.is_empty() && *value != "-")?,
+                );
+            }
+            _ if !arg.starts_with('-') => names += 1,
+            _ => return None,
+        }
+    }
+    (matches!(names, 1 | 2) && (!annotate || has_message || message_file.is_some()))
+        .then_some((Access::Write, message_file))
+}
+
+fn worktree_list(args: &[&str]) -> bool {
+    matches!(args, ["list", options @ ..] if options.iter().all(|arg|
+        matches!(*arg, "--porcelain" | "-z" | "-v" | "--verbose")))
 }
 
 fn scoped_directory(raw: &str, cwd: &Path, seat: &SeatState) -> Option<PathBuf> {

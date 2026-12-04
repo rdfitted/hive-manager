@@ -635,14 +635,23 @@ impl PtySession {
         #[cfg(not(all(test, windows)))]
         let prepared_fixture: Option<CommandBuilder> = None;
         let mut cmd = if let Some(cmd) = prepared_fixture { cmd } else if cfg!(windows) {
-            // Create temp batch file with the full command
-            let batch_content = Self::create_batch_content(command, command_args);
+            // Create temp batch file with the full command (quoting the resolved
+            // absolute executable path on a Windows PATH-refresh hit so cmd.exe
+            // cannot prefer a same-named binary in the seat cwd).
+            #[cfg(windows)]
+            let (batch_content, refreshed_path) = Self::prepare_windows_batch(command, command_args);
+            #[cfg(not(windows))]
+            let (batch_content, refreshed_path): (String, Option<std::ffi::OsString>) =
+                (Self::create_batch_content(command, command_args), None);
             let batch_path = Self::write_temp_batch(&batch_content)?;
 
             tracing::info!("Created batch file: {} with content:\n{}", batch_path.display(), batch_content);
 
             let mut cmd = CommandBuilder::new("cmd.exe");
             cmd.args(&["/c", &batch_path.to_string_lossy()]);
+            if let Some(child_path) = refreshed_path {
+                cmd.env("PATH", child_path);
+            }
             cmd
         } else {
             let mut cmd = CommandBuilder::new(command);
@@ -1007,6 +1016,47 @@ impl PtySession {
     pub(crate) fn mark_reader_spawn_failed(&self) {
         #[cfg(windows)]
         self.needs_drain.store(true, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    fn prepare_windows_batch(command: &str, args: &[&str]) -> (String, Option<std::ffi::OsString>) {
+        let process_path = std::env::var_os("PATH");
+        let pathext = std::env::var_os("PATHEXT");
+        Self::prepare_windows_batch_with(
+            command,
+            args,
+            process_path.as_deref(),
+            pathext.as_deref(),
+            crate::cli::health::refreshed_windows_path_blocking,
+        )
+    }
+
+    #[cfg(windows)]
+    fn prepare_windows_batch_with<F>(
+        command: &str,
+        args: &[&str],
+        process_path: Option<&std::ffi::OsStr>,
+        pathext: Option<&std::ffi::OsStr>,
+        refresh_path: F,
+    ) -> (String, Option<std::ffi::OsString>)
+    where
+        F: FnOnce() -> Option<std::ffi::OsString>,
+    {
+        match crate::cli::health::resolve_windows_spawn_on_miss(
+            command,
+            process_path,
+            pathext,
+            refresh_path,
+        ) {
+            Some(resolved) => {
+                let target = format!("\"{}\"", resolved.executable.to_string_lossy());
+                (
+                    Self::create_batch_content(&target, args),
+                    Some(resolved.child_path),
+                )
+            }
+            None => (Self::create_batch_content(command, args), None),
+        }
     }
 
     /// Create batch file content for Windows command execution
@@ -2202,6 +2252,88 @@ while($true){
             "final drain exceeds one pipe buffer"
         );
         eprintln!("terminal_contract input=true resize=103x31 ctrl_c=true exit_code=37 eof_after_close=true drained_bytes={} visible_windows=0", output.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pty_command_env_gets_refreshed_path_only_on_miss() {
+        use std::ffi::OsStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let existing_dir = tempfile::tempdir().unwrap();
+        let refreshed_dir = tempfile::tempdir().unwrap();
+        let existing_cli = existing_dir.path().join("claude.CMD");
+        let new_cli = refreshed_dir.path().join("agy.CMD");
+        std::fs::write(&existing_cli, "@echo off\r\n").unwrap();
+        std::fs::write(&new_cli, "@echo off\r\n").unwrap();
+
+        let pathext = Some(OsStr::new(".EXE;.CMD"));
+        let refresh_calls = AtomicUsize::new(0);
+
+        let (hit_batch, hit_path) = super::PtySession::prepare_windows_batch_with(
+            "claude",
+            &["--version"],
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert!(hit_path.is_none());
+        assert_eq!(hit_batch, "@echo off\r\nclaude --version");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        let (miss_batch, miss_path) = super::PtySession::prepare_windows_batch_with(
+            "agy",
+            &["--version"],
+            Some(existing_dir.path().as_os_str()),
+            pathext,
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Some(refreshed_dir.path().as_os_str().to_os_string())
+            },
+        );
+        assert_eq!(
+            miss_batch,
+            format!("@echo off\r\n\"{}\" --version", new_cli.display())
+        );
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        let child_paths: Vec<_> =
+            std::env::split_paths(&miss_path.expect("child PATH set")).collect();
+        assert_eq!(child_paths.first(), Some(&refreshed_dir.path().to_path_buf()));
+        assert!(child_paths.contains(&existing_dir.path().to_path_buf()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pty_batch_uses_quoted_resolved_path_on_refresh_hit() {
+        use std::ffi::OsStr;
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let refreshed_root = tempfile::tempdir().unwrap();
+        let refreshed_dir = refreshed_root.path().join("refreshed bin");
+        std::fs::create_dir_all(&refreshed_dir).unwrap();
+        let resolved_cli = refreshed_dir.join("agy.CMD");
+        std::fs::write(&resolved_cli, "@echo off\r\n").unwrap();
+
+        let (batch_content, refreshed_path) = super::PtySession::prepare_windows_batch_with(
+            "agy",
+            &["--model", "hello world"],
+            Some(empty_dir.path().as_os_str()),
+            Some(OsStr::new(".EXE;.CMD")),
+            || Some(refreshed_dir.as_os_str().to_os_string()),
+        );
+
+        assert!(resolved_cli.is_absolute());
+        assert_eq!(
+            batch_content,
+            format!(
+                "@echo off\r\n\"{}\" --model \"hello world\"",
+                resolved_cli.display()
+            )
+        );
+        assert!(refreshed_path.is_some());
     }
 
 }

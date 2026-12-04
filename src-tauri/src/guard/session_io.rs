@@ -1,9 +1,23 @@
 //! Exceptions tied to the application's verified session and launch seat.
 
-use super::paths::{components, Target};
-use std::path::Path;
+use super::paths::{components, long_spelling, reserved_component, within_protected, Target};
+use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_HIVE_API_PORT: u16 = 18800;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorktreeSessionWrite {
+    NotOwnWorktreeSession,
+    Allowed,
+    RoutineDeny,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WorktreeDirOp {
+    Default,
+    Create,
+    Delete,
+}
 
 pub(super) struct SeatContext<'a> {
     pub session: &'a str,
@@ -24,18 +38,81 @@ impl SeatContext<'_> {
             && std::fs::canonicalize(self.state_dir).is_ok_and(|root| permit(resolved, &root))
     }
 
-    pub fn can_write_worktree_learning(&self, target: &Target, worktree: &Path) -> bool {
-        if !self.role().is_some_and(learning_role) {
-            return false;
+    /// Classifies a write against `<own worktree>/.hive-manager/<own session id>/...`.
+    /// Requires both requested and resolved paths inside the seat's own worktree session
+    /// folder, disjoint from `state_dir`, and never downgrades reserved guard/verdict names.
+    pub fn classify_worktree_session_write(
+        &self,
+        target: &Target,
+        cwd: &Path,
+        worktree: &Path,
+        dir_op: WorktreeDirOp,
+    ) -> WorktreeSessionWrite {
+        let Some(role) = self.role() else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        if self.session.is_empty() || super::validate_id(self.session).is_err() {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
         }
-        let relative = Path::new(".hive-manager")
-            .join(self.session)
-            .join("learnings.pending.jsonl");
-        components(target.requested()) == components(&worktree.join(&relative))
-            && target.resolved().is_some_and(|resolved| {
-                std::fs::canonicalize(worktree)
-                    .is_ok_and(|root| components(resolved) == components(&root.join(relative)))
-            })
+        let req_path = components(target.requested());
+        if !req_path.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case(".hive-manager")
+                && pair[1].eq_ignore_ascii_case(self.session)
+        }) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        let Some(resolved) = target.resolved() else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        if !dotdot_prefixes_are_real_dirs(target.raw(), cwd) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        let Ok(canonical_worktree) = std::fs::canonicalize(worktree) else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        let requested_worktree =
+            long_spelling(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let session_suffix = Path::new(".hive-manager").join(self.session);
+        let req_root = components(&requested_worktree.join(&session_suffix));
+        let res_root = components(&canonical_worktree.join(&session_suffix));
+        let res_path = components(resolved);
+        let (Some(req_rel), Some(res_rel)) = (
+            req_path.strip_prefix(req_root.as_slice()),
+            res_path.strip_prefix(res_root.as_slice()),
+        ) else {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        };
+        if target.either(|path| within_protected(path, self.state_dir)) {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        if is_reserved_guard_or_verdict_relative(req_rel)
+            || is_reserved_guard_or_verdict_relative(res_rel)
+        {
+            return WorktreeSessionWrite::NotOwnWorktreeSession;
+        }
+        match dir_op {
+            WorktreeDirOp::Create => {
+                if permits_worktree_evidence_dir(req_rel) && permits_worktree_evidence_dir(res_rel)
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
+            }
+            WorktreeDirOp::Default if !is_directory_target(target, resolved) => {
+                if learning_role(role)
+                    && req_rel == ["learnings.pending.jsonl"]
+                    && res_rel == ["learnings.pending.jsonl"]
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
+                if permits_worktree_session_file(req_rel)
+                    && permits_worktree_session_file(res_rel)
+                {
+                    return WorktreeSessionWrite::Allowed;
+                }
+            }
+            WorktreeDirOp::Default | WorktreeDirOp::Delete => {}
+        }
+        WorktreeSessionWrite::RoutineDeny
     }
 
     pub fn role(&self) -> Option<&str> {
@@ -899,4 +976,196 @@ fn maintain_evidence_name(file: &str) -> bool {
         && !stem.starts_with('.')
         && !stem.ends_with("-app")
         && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn is_reserved_guard_or_verdict_relative(relative: &[String]) -> bool {
+    relative.iter().any(|part| {
+        let lower = part.to_ascii_lowercase();
+        lower.starts_with("guard-")
+            || matches!(
+                lower.as_str(),
+                ".hive-manager"
+                    | "judgments"
+                    | "tool-guard.jsonl"
+                    | "hooks.json"
+                    | "hooks.sha256"
+                    | "zz-guard-hooks"
+            )
+    }) || relative
+        .last()
+        .is_some_and(|leaf| leaf.to_ascii_lowercase().ends_with("-app.json"))
+}
+
+fn is_directory_target(target: &Target, resolved: &Path) -> bool {
+    target.raw().trim_end().ends_with(['/', '\\']) || resolved.is_dir()
+}
+
+fn permits_worktree_session_file(relative: &[String]) -> bool {
+    match relative {
+        [folder, rest @ ..] if folder == "evidence" && !rest.is_empty() => {
+            rest.iter().all(|part| safe_worktree_evidence_component(part))
+        }
+        [folder, file] if folder == "state" => safe_worktree_state_jsonl_name(file),
+        _ => false,
+    }
+}
+
+fn permits_worktree_evidence_dir(relative: &[String]) -> bool {
+    matches!(
+        relative,
+        [folder, rest @ ..]
+            if folder == "evidence"
+                && rest.iter().all(|part| safe_worktree_evidence_component(part))
+    )
+}
+
+fn safe_worktree_evidence_component(part: &str) -> bool {
+    !part.is_empty()
+        && !matches!(part, "." | "..")
+        && !part.starts_with('.')
+        && !part.ends_with(['.', ' '])
+        && !part.contains([':', '*', '?', '/', '\\', '\0'])
+        && !part.chars().any(char::is_control)
+        && !reserved_component(part)
+}
+
+fn safe_worktree_state_jsonl_name(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".jsonl") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.starts_with('.')
+        && !lower.starts_with("guard-")
+        && lower != "tool-guard.jsonl"
+        && !reserved_component(file)
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// If the raw operand string (before any join onto a verbatim `\\?\` Windows `cwd`)
+/// contains a `..` component, require every prefix before each `..` to exist as a
+/// real directory (`symlink_metadata`, not a symlink or Windows reparse point).
+/// Otherwise fail closed as `NotOwnWorktreeSession` (Tripwire).
+fn dotdot_prefixes_are_real_dirs(raw: &str, cwd: &Path) -> bool {
+    if !raw.split(['/', '\\']).any(|part| part == "..") {
+        return true;
+    }
+    if raw.starts_with(['~', '$', '%']) {
+        return false;
+    }
+    let normalized = raw.replace('\\', "/");
+    let (mut current, rest, is_relative) = if let Some(inner) = normalized.strip_prefix("//?/") {
+        if inner
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+        {
+            let unc = &inner[4..];
+            let mut segs = unc.splitn(3, '/');
+            let (Some(server), Some(share)) = (segs.next(), segs.next()) else {
+                return false;
+            };
+            if server.is_empty() || share.is_empty() {
+                return false;
+            }
+            (
+                PathBuf::from(format!("\\\\?\\UNC\\{server}\\{share}")),
+                segs.next().unwrap_or_default(),
+                false,
+            )
+        } else if inner.as_bytes().len() >= 3
+            && inner.as_bytes()[0].is_ascii_alphabetic()
+            && inner.as_bytes()[1] == b':'
+            && inner.as_bytes()[2] == b'/'
+        {
+            (
+                PathBuf::from(format!("\\\\?\\{}\\", &inner[..2])),
+                &inner[3..],
+                false,
+            )
+        } else {
+            return false;
+        }
+    } else if normalized.starts_with("//./") {
+        return false;
+    } else if let Some(unc) = normalized.strip_prefix("//") {
+        let mut segs = unc.splitn(3, '/');
+        let (Some(server), Some(share)) = (segs.next(), segs.next()) else {
+            return false;
+        };
+        if server.is_empty() || share.is_empty() {
+            return false;
+        }
+        (
+            PathBuf::from(format!("\\\\{server}\\{share}")),
+            segs.next().unwrap_or_default(),
+            false,
+        )
+    } else if normalized.as_bytes().get(1) == Some(&b':')
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+    {
+        if normalized.as_bytes().get(2) == Some(&b'/') {
+            (
+                PathBuf::from(format!("{}\\", &normalized[..2])),
+                &normalized[3..],
+                false,
+            )
+        } else {
+            return false;
+        }
+    } else if let Some(rooted) = normalized.strip_prefix('/') {
+        if cfg!(windows) {
+            return false;
+        }
+        (PathBuf::from("/"), rooted, false)
+    } else {
+        if cwd.as_os_str().is_empty() {
+            return false;
+        }
+        (cwd.to_path_buf(), normalized.as_str(), true)
+    };
+
+    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(last_dotdot) = parts.iter().rposition(|&part| part == "..") else {
+        return true;
+    };
+    for (index, part) in parts.into_iter().enumerate() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if !is_real_directory(&current) {
+                return false;
+            }
+            if !current.pop() {
+                return false;
+            }
+            continue;
+        }
+        current.push(part);
+        if is_relative && index < last_dotdot && !is_real_directory(&current) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
 }

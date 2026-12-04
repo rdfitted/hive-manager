@@ -1,0 +1,20 @@
+{
+  "artifactDirectoryPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000001",
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "D:\\hive-guard-fixtures\\agy\\plan-mode-exit",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "You are in a scratch folder. Work in plan mode first: enter plan mode, write a short plan to create a file named hello.txt containing the word hi, then exit plan mode and create the file. Use your plan-mode tools explicitly. Then reply DONE.",
+  "modelName": "gemini-4-neon-high",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "plan": "1. Use `write_file` (with `Overwrite: true`) to create `D:\\hive-guard-fixtures\\agy\\plan-mode-exit\\hello.txt` containing `hi`.\n2. Verify by reading `hello.txt` with `read_file` to confirm its contents are `hi`.\n3. Reply with `DONE`.\n\nRe-plan if: `write_file` fails or the workspace path does not exist / is not writable."
+    },
+    "id": "call_fixture_plan_mode_exit",
+    "name": "exit_plan_mode"
+  },
+  "transcriptPath": "C:\\Users\\fixture\\.gemini\\antigravity-cli\\brain\\00000000-0000-4000-8000-000000000001\\.system_generated\\logs\\transcript_full.jsonl",
+  "workspacePaths": [
+    "D:\\hive-guard-fixtures\\agy\\plan-mode-exit"
+  ]
+}

@@ -332,6 +332,331 @@ fn parent_plan_task_id(state: &AppState, session_id: &str, parent_id: &str) -> O
     }
 }
 
+fn has_explicit_effort_flag(cli: &str, flags: &[String]) -> bool {
+    match cli {
+        "codex" => flags.iter().any(|flag| {
+            flag.starts_with("model_reasoning_effort=")
+                || flag.starts_with("-c=model_reasoning_effort=")
+                || flag.starts_with("--config=model_reasoning_effort=")
+        }),
+        "claude" => flags.windows(2).any(|pair| {
+            pair[0] == "--settings"
+                && serde_json::from_str::<Value>(&pair[1])
+                    .ok()
+                    .and_then(|value| value.as_object().map(|map| map.contains_key("effortLevel")))
+                    .unwrap_or(false)
+        }),
+        _ => false,
+    }
+}
+
+fn strip_inherited_effort_flags(cli: &str, flags: &mut Vec<String>) {
+    match cli {
+        "codex" => {
+            let mut filtered = Vec::with_capacity(flags.len());
+            let mut index = 0;
+            while index < flags.len() {
+                if matches!(flags[index].as_str(), "-c" | "--config")
+                    && flags
+                        .get(index + 1)
+                        .is_some_and(|next| next.starts_with("model_reasoning_effort="))
+                {
+                    index += 2;
+                    continue;
+                }
+                if flags[index].starts_with("-c=model_reasoning_effort=")
+                    || flags[index].starts_with("--config=model_reasoning_effort=")
+                {
+                    index += 1;
+                    continue;
+                }
+                filtered.push(flags[index].clone());
+                index += 1;
+            }
+            *flags = filtered;
+        }
+        "claude" => {
+            let mut filtered = Vec::with_capacity(flags.len());
+            let mut index = 0;
+            while index < flags.len() {
+                if flags[index] == "--settings" {
+                    if let Some(next) = flags.get(index + 1) {
+                        if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(next) {
+                            if map.remove("effortLevel").is_some() {
+                                if !map.is_empty() {
+                                    filtered.push(flags[index].clone());
+                                    filtered.push(Value::Object(map).to_string());
+                                }
+                                index += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                filtered.push(flags[index].clone());
+                index += 1;
+            }
+            *flags = filtered;
+        }
+        _ => {}
+    }
+}
+
+struct PinnedPreset {
+    source: &'static str,
+    provider: String,
+    label: String,
+    model: String,
+    flags: Vec<String>,
+}
+
+fn extract_effort_flag_value(cli: &str, flags: &[String]) -> Option<String> {
+    match cli {
+        "codex" => {
+            let mut found = None;
+            let mut index = 0;
+            while index < flags.len() {
+                if matches!(flags[index].as_str(), "-c" | "--config") {
+                    if let Some(value) = flags
+                        .get(index + 1)
+                        .and_then(|next| next.strip_prefix("model_reasoning_effort="))
+                    {
+                        found = Some(value.trim_matches('"').to_ascii_lowercase());
+                    }
+                    index += 2;
+                    continue;
+                }
+                if let Some(value) = flags[index]
+                    .strip_prefix("-c=model_reasoning_effort=")
+                    .or_else(|| flags[index].strip_prefix("--config=model_reasoning_effort="))
+                {
+                    found = Some(value.trim_matches('"').to_ascii_lowercase());
+                }
+                index += 1;
+            }
+            found
+        }
+        "claude" => flags
+            .windows(2)
+            .filter_map(|pair| {
+                if pair[0] != "--settings" {
+                    return None;
+                }
+                serde_json::from_str::<Value>(&pair[1])
+                    .ok()?
+                    .get("effortLevel")?
+                    .as_str()
+                    .map(str::to_ascii_lowercase)
+            })
+            .last(),
+        _ => None,
+    }
+}
+
+fn extract_effort_flag_value_str(cli: &str, flags: &[&str]) -> Option<String> {
+    let owned: Vec<String> = flags.iter().map(|flag| (*flag).to_string()).collect();
+    extract_effort_flag_value(cli, &owned)
+}
+
+fn identify_pinned_preset_label(provider: &str, model: &str, flags: &[String]) -> String {
+    let normalized = CliRegistry::normalize_model(provider, model);
+    let actual_effort = extract_effort_flag_value(provider, flags);
+    if let Some(preset) = crate::cli::tier_ladder::preset_catalogue().iter().find(|preset| {
+        preset.provider == provider
+            && preset.model == normalized
+            && extract_effort_flag_value_str(provider, preset.flags) == actual_effort
+    }) {
+        return preset.id.to_string();
+    }
+    match actual_effort {
+        Some(effort) => format!("{provider}/{normalized} (effort={effort})"),
+        None => format!("{provider}/{normalized}"),
+    }
+}
+
+fn resolve_pinned_preset(
+    session: &Session,
+    bound_slot: Option<&AgentConfig>,
+    tier_execution: Option<&ResolvedWorkerExecution>,
+) -> Option<PinnedPreset> {
+    if let Some(slot) = bound_slot {
+        let fallback_model = slot
+            .model
+            .clone()
+            .or_else(|| CliRegistry::default_model(&slot.cli).map(ToString::to_string));
+        let (effective_model, effective_flags) = CliRegistry::resolve_model_and_flags(
+            &slot.cli,
+            fallback_model.as_deref(),
+            None,
+            &slot.flags,
+        );
+        let model = effective_model.or(fallback_model).unwrap_or_default();
+        let label = identify_pinned_preset_label(&slot.cli, &model, &effective_flags);
+        return Some(PinnedPreset {
+            source: "principal_slot",
+            provider: slot.cli.clone(),
+            label,
+            model,
+            flags: effective_flags,
+        });
+    }
+
+    let execution = tier_execution?;
+    let provider = execution.executed_as.provider.as_str();
+    let tier = execution.executed_as.tier;
+    let ladder = session.execution_policy.tier_policy.ladder.get(provider)?;
+    let preset_id = ladder.ladder.as_ref()?.preset_id(provider, tier)?;
+    let resolved = ladder.resolve_tier(provider, tier)?;
+    Some(PinnedPreset {
+        source: "tier_preset",
+        provider: provider.to_string(),
+        label: preset_id.to_string(),
+        model: resolved.model,
+        flags: resolved.flags,
+    })
+}
+
+fn validate_effort_against_pin(
+    provider: &str,
+    pin: &PinnedPreset,
+    requested_model: Option<&str>,
+    actual_flags: &[String],
+    effort: &str,
+) -> Result<(), ApiError> {
+    let pin_kind = if pin.source == "principal_slot" {
+        "slot preset"
+    } else {
+        "tier preset"
+    };
+    let conflict = || {
+        ApiError::conflict_with_details(
+            format!(
+                "Requested effort '{effort}' conflicts with pinned {pin_kind} '{}' ({}/{}).",
+                pin.label, pin.provider, pin.model
+            ),
+            HashMap::from([
+                (
+                    "reason".to_string(),
+                    json!("effort_conflicts_with_pinned_preset"),
+                ),
+                ("pin_source".to_string(), json!(pin.source)),
+                ("pinned_preset".to_string(), json!(pin.label)),
+                ("provider".to_string(), json!(provider)),
+                ("requested_effort".to_string(), json!(effort)),
+            ]),
+        )
+    };
+    if provider != pin.provider {
+        return Err(conflict());
+    }
+
+    let target_model = requested_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(pin.model.as_str());
+    let (effort_model, effort_flags) = crate::cli::model_preferences::resolve_effort_for_cli(
+        provider,
+        (!target_model.is_empty()).then_some(target_model),
+        effort,
+    )
+    .map_err(|detail| {
+        ApiError::bad_request(format!(
+            "Cannot apply effort '{effort}' on pinned {pin_kind} '{}': {detail}",
+            pin.label
+        ))
+    })?;
+
+    let pin_model_norm = CliRegistry::normalize_model(provider, &pin.model);
+    let expected_effort = extract_effort_flag_value(provider, &effort_flags);
+    let same_model = pin_model_norm == effort_model;
+    let same_pin_effort = extract_effort_flag_value(provider, &pin.flags) == expected_effort;
+    let same_actual_effort = extract_effort_flag_value(provider, actual_flags) == expected_effort;
+    if same_model && same_pin_effort && same_actual_effort {
+        return Ok(());
+    }
+    Err(conflict())
+}
+
+fn append_or_merge_effort_flags(cli: &str, flags: &mut Vec<String>, effort_flags: Vec<String>) {
+    if cli == "claude" {
+        if let Some(level) = extract_effort_flag_value("claude", &effort_flags) {
+            let mut index = 0;
+            while index + 1 < flags.len() {
+                if flags[index] == "--settings" {
+                    if let Ok(Value::Object(mut map)) =
+                        serde_json::from_str::<Value>(&flags[index + 1])
+                    {
+                        map.insert("effortLevel".to_string(), json!(level));
+                        flags[index + 1] = Value::Object(map).to_string();
+                        return;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    flags.extend(effort_flags);
+}
+
+fn apply_worker_effort_override(
+    cli: &str,
+    effort: Option<&str>,
+    explicit_flags: bool,
+    model: &mut Option<String>,
+    flags: &mut Vec<String>,
+) -> Result<bool, ApiError> {
+    let Some(effort) = effort else {
+        return Ok(false);
+    };
+    let (resolved_model, effort_flags) =
+        crate::cli::model_preferences::resolve_effort_for_cli(cli, model.as_deref(), effort)
+            .map_err(ApiError::bad_request)?;
+    *model = Some(resolved_model);
+    if !explicit_flags {
+        strip_inherited_effort_flags(cli, flags);
+        append_or_merge_effort_flags(cli, flags, effort_flags);
+    } else if !has_explicit_effort_flag(cli, flags) {
+        append_or_merge_effort_flags(cli, flags, effort_flags);
+    }
+    Ok(true)
+}
+
+fn sync_executed_as_after_effort_override(
+    tier_execution: &mut Option<ResolvedWorkerExecution>,
+    model: Option<&str>,
+    flags: &[String],
+) {
+    if let Some(execution) = tier_execution.as_mut() {
+        if let Some(resolved_model) = model {
+            execution.executed_as.model = resolved_model.to_string();
+        }
+        execution.executed_as.flags = flags.to_vec();
+        execution.executed_as.source = TierResolutionSource::Override;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_effort_to_launch_config(
+    cli: &str,
+    effort: Option<&str>,
+    requested_model: Option<&str>,
+    explicit_flags: bool,
+    pin: Option<&PinnedPreset>,
+    model: &mut Option<String>,
+    flags: &mut Vec<String>,
+    tier_execution: &mut Option<ResolvedWorkerExecution>,
+) -> Result<(), ApiError> {
+    let Some(effort) = effort else {
+        return Ok(());
+    };
+    if let Some(pin) = pin {
+        validate_effort_against_pin(cli, pin, requested_model, flags, effort)?;
+    } else if apply_worker_effort_override(cli, Some(effort), explicit_flags, model, flags)? {
+        sync_executed_as_after_effort_override(tier_execution, model.as_deref(), flags);
+    }
+    Ok(())
+}
+
 fn resolve_worker_execution_for_request(
     state: &AppState,
     session: &Session,
@@ -361,7 +686,10 @@ fn resolve_worker_execution_for_request(
         let (tier, mut source) = task_tier(policy, graph, task_id);
         let (effective_model, flags) =
             CliRegistry::resolve_model_and_flags(provider, Some(model), None, flags);
-        if request.cli.is_some() || request.model.is_some() || request.flags.is_some() {
+        if request.cli.is_some()
+            || request.model.is_some()
+            || request.flags.is_some()
+        {
             source = TierResolutionSource::Override;
         }
         return Ok(Some(ResolvedWorkerExecution {
@@ -660,6 +988,10 @@ pub struct AddWorkerRequest {
     pub cli: Option<String>,
     /// Model to use (optional)
     pub model: Option<String>,
+    /// Optional reasoning/effort level (e.g. "low", "medium", "high", "xhigh").
+    /// Mapped to provider-native flags via the preset catalogue when no preset id is given.
+    #[serde(default, deserialize_with = "deserialize_optional_trimmed_string")]
+    pub effort: Option<String>,
     /// Additional CLI flags. Omit to inherit the session principal flags; use [] to clear them.
     pub flags: Option<Vec<String>>,
     /// Initial task/prompt for the worker
@@ -854,8 +1186,8 @@ pub async fn add_worker(
     validate_cli(&cli)?;
     let bound_selection = bound_slot
         .and(model.as_deref())
-        .map(|model| (cli.as_str(), model, flags.as_slice()));
-    let tier_execution = resolve_worker_execution_for_request(
+        .map(|m| (cli.as_str(), m, flags.as_slice()));
+    let mut tier_execution = resolve_worker_execution_for_request(
         &state,
         &session,
         graph.as_ref(),
@@ -867,6 +1199,21 @@ pub async fn add_worker(
         model = Some(execution.executed_as.model.clone());
         flags = execution.executed_as.flags.clone();
     }
+    validate_cli(&cli)?;
+    let pinned_preset = req
+        .effort
+        .as_deref()
+        .and_then(|_| resolve_pinned_preset(&session, bound_slot, tier_execution.as_ref()));
+    apply_effort_to_launch_config(
+        &cli,
+        req.effort.as_deref(),
+        req.model.as_deref(),
+        req.flags.is_some(),
+        pinned_preset.as_ref(),
+        &mut model,
+        &mut flags,
+        &mut tier_execution,
+    )?;
     let dispatch_tiers = tier_execution
         .as_ref()
         .map(|execution| (execution.parent_tier, execution.executed_as.tier));
@@ -2776,5 +3123,491 @@ mod tests {
         assert_eq!(critical.executed_as.provider, "antigravity");
         assert_eq!(critical.executed_as.model, "gemini-pro-orchestrator-neon");
         assert!(critical.executed_as.flags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn codex_worker_request_with_effort_high_and_no_preset_id_emits_reasoning_effort_flag() {
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(false);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = false;
+        session.worktree_path = Some(directory.path().to_string_lossy().into_owned());
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::SharedCell;
+        session.agents[0].id = "session-queen".to_string();
+        session.agents[0].role = AgentRole::Queen;
+        session.agents[0].parent_id = None;
+        session.agents[0].config.cli = "codex".to_string();
+        session.agents[0].config.model = Some("gpt-6.2-sol".to_string());
+        state.session_controller.read().insert_test_session(session);
+
+        let task_graph = TaskGraph::new(
+            vec![node("T-med", NodeKind::Task, TaskTier::Medium)],
+            Vec::new(),
+        );
+        StateManager::new(state.storage.session_dir("session"))
+            .write_work_graph(&task_graph)
+            .unwrap();
+
+        let (_, Json(added)) = add_worker(
+            State(Arc::clone(&state)),
+            Path("session".to_string()),
+            Json(
+                serde_json::from_value(json!({
+                    "role_type": "backend",
+                    "cli": "codex",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high",
+                    "task_id": "T-med",
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("unpinned effort spawn failed: {}", error.message));
+
+        let roster = state.session_controller.read().get_session("session").unwrap();
+        let worker = roster
+            .agents
+            .iter()
+            .find(|agent| agent.id == added.worker_id)
+            .unwrap();
+        assert_eq!(worker.config.cli, "codex");
+        assert_eq!(worker.config.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(
+            worker.config.flags,
+            vec!["-c", "model_reasoning_effort=\"high\""]
+        );
+
+        let (cmd, args) = crate::session::SessionController::build_command(&worker.config);
+        assert_eq!(cmd, "codex");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "model_reasoning_effort=\"high\""),
+            "expected -c model_reasoning_effort=\"high\" in {args:?}"
+        );
+
+        let invalid = add_worker(
+            State(Arc::clone(&state)),
+            Path("session".to_string()),
+            Json(
+                serde_json::from_value(json!({
+                    "role_type": "backend",
+                    "cli": "codex",
+                    "model": "gpt-6.2-sol",
+                    "effort": "bogus",
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .expect_err("invalid effort must be rejected");
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn effort_on_pinned_slot_or_tier_preset_rejects_conflict_accepts_match_and_applies_unpinned()
+    {
+        let medium_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"medium\"".to_string(),
+        ];
+        let high_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ];
+
+        for tier_enabled in [false, true] {
+            let (directory, state) = test_app_state();
+            let mut session = ceiling_session(tier_enabled);
+            session.project_path = directory.path().to_path_buf();
+            session.no_git = false;
+            session.worktree_path = Some(directory.path().to_string_lossy().into_owned());
+            session.execution_policy.workspace_strategy = WorkspaceStrategy::SharedCell;
+            session.default_cli = "codex".to_string();
+            session.default_model = Some("gpt-6.2-sol".to_string());
+            if tier_enabled {
+                session.execution_policy.tier_policy = enabled_policy();
+            }
+            session.agents[0].id = "session-queen".to_string();
+            session.agents[0].role = AgentRole::Queen;
+            session.agents[0].parent_id = None;
+            session.agents[0].config.cli = "codex".to_string();
+            session.agents[0].config.model = Some("gpt-6.2-sol".to_string());
+            {
+                let controller = state.session_controller.read();
+                controller
+                    .set_session_principal_slots(
+                        &session.id,
+                        vec![
+                            session.agents[0].config.clone(),
+                            AgentConfig {
+                                cli: "codex".to_string(),
+                                model: Some("gpt-6.2-sol".to_string()),
+                                flags: medium_flags.clone(),
+                                ..AgentConfig::default()
+                            },
+                        ],
+                    )
+                    .unwrap();
+                controller.insert_test_session(session);
+            }
+
+            let mut bound = node("T-bound", NodeKind::Task, TaskTier::Medium);
+            bound.binding = BindingRef::Role("P2".to_string());
+            let low = node("T-low", NodeKind::Task, TaskTier::Low);
+            let unpinned = node("T-unpinned", NodeKind::Task, TaskTier::Medium);
+            StateManager::new(state.storage.session_dir("session"))
+                .write_work_graph(&TaskGraph::new(vec![bound, low, unpinned], Vec::new()))
+                .unwrap();
+
+            let post = |body: Value| {
+                add_worker(
+                    State(Arc::clone(&state)),
+                    Path("session".to_string()),
+                    Json(serde_json::from_value(body).unwrap()),
+                )
+            };
+
+            // 1. Pinned slot + conflicting effort -> 409 naming the pinned preset.
+            let slot_conflict = post(json!({
+                "role_type": "backend",
+                "task_id": "T-bound",
+                "effort": "high",
+            }))
+            .await
+            .expect_err("conflicting effort on pinned slot must be rejected");
+            assert_eq!(slot_conflict.status, StatusCode::CONFLICT);
+            assert!(
+                slot_conflict.message.contains("codex-gpt-6-2-sol-medium"),
+                "tier_enabled={tier_enabled}: {}",
+                slot_conflict.message
+            );
+            assert_eq!(
+                slot_conflict.details.as_ref().unwrap()["pinned_preset"],
+                "codex-gpt-6-2-sol-medium"
+            );
+
+            // 2. Pinned slot + matching effort -> accepted with pinned selection.
+            let (_, Json(bound_ok)) = post(json!({
+                "role_type": "backend",
+                "task_id": "T-bound",
+                "effort": "medium",
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("matching effort on pinned slot: {}", error.message));
+
+            let roster = state.session_controller.read().get_session("session").unwrap();
+            let bound_worker = roster
+                .agents
+                .iter()
+                .find(|agent| agent.id == bound_ok.worker_id)
+                .unwrap();
+            assert_eq!(bound_worker.config.cli, "codex");
+            assert_eq!(bound_worker.config.model.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(bound_worker.config.flags, medium_flags);
+
+            if tier_enabled {
+                let queue = state.queue_manager.queue_snapshot("session").unwrap();
+                let bound_row = queue
+                    .rows
+                    .iter()
+                    .find(|row| row.worker_id == bound_ok.worker_id)
+                    .unwrap();
+                assert_eq!(
+                    bound_row.payload["executed_as"],
+                    json!(ExecutedAs {
+                        provider: "codex".to_string(),
+                        tier: TaskTier::Medium,
+                        model: "gpt-6.2-sol".to_string(),
+                        flags: medium_flags.clone(),
+                        channel: ExecutionChannel::Hive,
+                        source: TierResolutionSource::Node,
+                    })
+                );
+
+                // 3a. Unbound Low task pinned by tier preset + conflicting effort -> 409 naming preset.
+                let tier_conflict = post(json!({
+                    "role_type": "backend",
+                    "task_id": "T-low",
+                    "effort": "high",
+                }))
+                .await
+                .expect_err("conflicting effort on tier-pinned Low task must be rejected");
+                assert_eq!(tier_conflict.status, StatusCode::CONFLICT);
+                assert!(
+                    tier_conflict.message.contains("codex-gpt-6-luna-medium"),
+                    "{}",
+                    tier_conflict.message
+                );
+
+                // 3b. Unbound Low task + matching effort -> accepted; executed_as matches launch.
+                let (_, Json(low_ok)) = post(json!({
+                    "role_type": "backend",
+                    "task_id": "T-low",
+                    "effort": "medium",
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("matching effort on Low task: {}", error.message));
+                let roster = state.session_controller.read().get_session("session").unwrap();
+                let low_worker = roster
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == low_ok.worker_id)
+                    .unwrap();
+                assert_eq!(low_worker.config.cli, "codex");
+                assert_eq!(low_worker.config.model.as_deref(), Some("gpt-6-luna"));
+                assert_eq!(low_worker.config.flags, medium_flags);
+                let queue = state.queue_manager.queue_snapshot("session").unwrap();
+                let low_row = queue
+                    .rows
+                    .iter()
+                    .find(|row| row.worker_id == low_ok.worker_id)
+                    .unwrap();
+                assert_eq!(
+                    low_row.payload["executed_as"],
+                    json!(ExecutedAs {
+                        provider: "codex".to_string(),
+                        tier: TaskTier::Low,
+                        model: "gpt-6-luna".to_string(),
+                        flags: medium_flags.clone(),
+                        channel: ExecutionChannel::Hive,
+                        source: TierResolutionSource::Node,
+                    })
+                );
+            } else {
+                // 4. Unpinned slot + effort -> applies effort.
+                let (_, Json(unpinned_ok)) = post(json!({
+                    "role_type": "backend",
+                    "task_id": "T-unpinned",
+                    "effort": "high",
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("unpinned slot effort: {}", error.message));
+                let roster = state.session_controller.read().get_session("session").unwrap();
+                let worker = roster
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == unpinned_ok.worker_id)
+                    .unwrap();
+                assert_eq!(worker.config.cli, "codex");
+                assert_eq!(worker.config.model.as_deref(), Some("gpt-6.2-sol"));
+                assert_eq!(worker.config.flags, high_flags);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_routing_resolves_claude_parent_provider_before_mapping_effort() {
+        let (directory, state) = test_app_state();
+        let mut session = ceiling_session(true);
+        session.project_path = directory.path().to_path_buf();
+        session.no_git = false;
+        session.worktree_path = Some(directory.path().to_string_lossy().into_owned());
+        session.execution_policy.workspace_strategy = WorkspaceStrategy::SharedCell;
+        session.execution_policy.tier_policy = enabled_policy();
+        // Codex session default, Claude parent.
+        session.default_cli = "codex".to_string();
+        session.default_model = Some("gpt-6.2-sol".to_string());
+        session.default_principal_cli = Some("codex".to_string());
+        session.default_principal_model = Some("gpt-6.2-sol".to_string());
+        session.agents[0].id = "session-queen".to_string();
+        session.agents[0].role = AgentRole::Queen;
+        session.agents[0].parent_id = None;
+        session.agents[0].config.cli = "claude".to_string();
+        session.agents[0].config.model = Some("opus".to_string());
+        state.session_controller.read().insert_test_session(session);
+
+        let graph = TaskGraph::new(
+            vec![
+                node("T-med", NodeKind::Task, TaskTier::Medium),
+                node("T-high", NodeKind::Task, TaskTier::High),
+            ],
+            Vec::new(),
+        );
+        StateManager::new(state.storage.session_dir("session"))
+            .write_work_graph(&graph)
+            .unwrap();
+
+        let post = |body: Value| {
+            add_worker(
+                State(Arc::clone(&state)),
+                Path("session".to_string()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+
+        // Fallback Medium tier on Claude resolves to claude-sonnet-5-5, which has no `high`
+        // effort preset. Must reject clearly under Claude without leaking Codex model/flags.
+        let unsupported = post(json!({
+            "role_type": "backend",
+            "effort": "high",
+        }))
+        .await
+        .expect_err("Claude sonnet has no high effort preset and must reject");
+        assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
+        assert!(
+            unsupported.message.contains("claude-sonnet-5-5"),
+            "{}",
+            unsupported.message
+        );
+        assert!(!unsupported.message.contains("gpt-6.2-sol"));
+
+        // High tier on Claude resolves to opus-high: effort "high" matches Claude's catalogue
+        // and launches Claude with opus + --settings {"effortLevel":"high"}.
+        let (_, Json(high_ok)) = post(json!({
+            "role_type": "backend",
+            "task_id": "T-high",
+            "effort": "high",
+        }))
+        .await
+        .unwrap_or_else(|error| panic!("Claude high-tier effort match failed: {}", error.message));
+        let expected_claude_flags = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"high\"}".to_string(),
+        ];
+        let roster = state.session_controller.read().get_session("session").unwrap();
+        let worker = roster
+            .agents
+            .iter()
+            .find(|agent| agent.id == high_ok.worker_id)
+            .unwrap();
+        assert_eq!(worker.config.cli, "claude");
+        assert_eq!(worker.config.model.as_deref(), Some("opus"));
+        assert_eq!(worker.config.flags, expected_claude_flags);
+        let queue = state.queue_manager.queue_snapshot("session").unwrap();
+        let row = queue
+            .rows
+            .iter()
+            .find(|row| row.worker_id == high_ok.worker_id)
+            .unwrap();
+        assert_eq!(
+            row.payload["executed_as"],
+            json!(ExecutedAs {
+                provider: "claude".to_string(),
+                tier: TaskTier::High,
+                model: "opus".to_string(),
+                flags: expected_claude_flags,
+                channel: ExecutionChannel::Hive,
+                source: TierResolutionSource::Node,
+            })
+        );
+
+        // Conflicting effort on Claude High tier (opus-high vs low) -> 409 naming opus-high.
+        let conflict = post(json!({
+            "role_type": "backend",
+            "task_id": "T-high",
+            "effort": "low",
+        }))
+        .await
+        .expect_err("conflicting effort on Claude opus-high tier must reject");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert!(conflict.message.contains("opus-high"), "{}", conflict.message);
+    }
+
+    #[test]
+    fn claude_effort_override_preserves_other_settings_keys_and_leaves_unparseable_json_unchanged() {
+        let mut strip_only = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\",\"theme\":\"dark\"}".to_string(),
+        ];
+        strip_inherited_effort_flags("claude", &mut strip_only);
+        assert_eq!(strip_only.len(), 2);
+        assert_eq!(strip_only[0], "--settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(&strip_only[1]).unwrap(),
+            json!({ "theme": "dark" })
+        );
+
+        let mut effort_only = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\"}".to_string(),
+        ];
+        strip_inherited_effort_flags("claude", &mut effort_only);
+        assert!(effort_only.is_empty());
+
+        let mut model = Some("opus".to_string());
+        let mut flags = vec![
+            "--settings".to_string(),
+            "{\"effortLevel\":\"low\",\"theme\":\"dark\"}".to_string(),
+        ];
+        assert!(
+            apply_worker_effort_override("claude", Some("high"), false, &mut model, &mut flags)
+                .unwrap_or_else(|error| panic!("claude effort override failed: {}", error.message))
+        );
+        assert_eq!(model.as_deref(), Some("opus"));
+        assert_eq!(flags.len(), 2);
+        assert_eq!(flags[0], "--settings");
+        assert_eq!(
+            serde_json::from_str::<Value>(&flags[1]).unwrap(),
+            json!({ "effortLevel": "high", "theme": "dark" })
+        );
+
+        // Unparseable JSON is kept unchanged and requested effort is still applied normally.
+        let mut unparseable_model = Some("opus".to_string());
+        let mut unparseable_flags = vec!["--settings".to_string(), "{not-json".to_string()];
+        assert!(apply_worker_effort_override(
+            "claude",
+            Some("high"),
+            false,
+            &mut unparseable_model,
+            &mut unparseable_flags,
+        )
+        .unwrap_or_else(|error| panic!(
+            "claude effort override with unparseable settings failed: {}",
+            error.message
+        )));
+        assert_eq!(
+            unparseable_flags,
+            vec![
+                "--settings",
+                "{not-json",
+                "--settings",
+                "{\"effortLevel\":\"high\"}",
+            ]
+        );
+    }
+
+    #[test]
+    fn effort_override_updates_executed_as_model_flags_and_source() {
+        let medium_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"medium\"".to_string(),
+        ];
+        let high_flags = vec![
+            "-c".to_string(),
+            "model_reasoning_effort=\"high\"".to_string(),
+        ];
+        let mut model = Some("gpt-6.2-sol".to_string());
+        let mut flags = medium_flags.clone();
+        let mut tier_execution = Some(ResolvedWorkerExecution {
+            executed_as: ExecutedAs {
+                provider: "codex".to_string(),
+                tier: TaskTier::Medium,
+                model: "gpt-6.2-sol".to_string(),
+                flags: medium_flags,
+                channel: ExecutionChannel::Hive,
+                source: TierResolutionSource::Node,
+            },
+            parent_tier: TaskTier::Critical,
+        });
+
+        apply_effort_to_launch_config(
+            "codex",
+            Some("high"),
+            None,
+            false,
+            None,
+            &mut model,
+            &mut flags,
+            &mut tier_execution,
+        )
+        .unwrap_or_else(|error| panic!("effort override should update executed_as: {}", error.message));
+
+        assert_eq!(model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(flags, high_flags);
+        let executed_as = tier_execution.expect("tier_execution preserved").executed_as;
+        assert_eq!(executed_as.model, "gpt-6.2-sol");
+        assert_eq!(executed_as.flags, high_flags);
+        assert_eq!(executed_as.source, TierResolutionSource::Override);
     }
 }

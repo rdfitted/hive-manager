@@ -1952,11 +1952,11 @@ fn freeze_wins_against_an_already_evaluated_allow_waiting_to_commit() {
     let (_dir, args, cwd) = fixture();
     let lock = ledger::AdmissionLock::acquire(&args.state_dir, Instant::now() + INTERNAL_DEADLINE)
         .unwrap();
-    let mut normalized = None;
+    let mut audit = CallAudit::default();
     let verified = evaluate(
         &args,
         Cursor::new(payload(&cwd, "git status")),
-        &mut normalized,
+        &mut audit,
     )
     .unwrap();
     assert_eq!(verified.decision, GuardDecision::Allow);
@@ -1969,7 +1969,7 @@ fn freeze_wins_against_an_already_evaluated_allow_waiting_to_commit() {
             ready.wait();
             commit_decision(
                 &args,
-                normalized.as_ref(),
+                audit,
                 verified,
                 &cancelled,
                 &receipt,
@@ -2479,9 +2479,10 @@ fn agy_sorted_hook_directory_resists_other_sessions_spellings_and_junctions() {
         "CommandLine": format!("Move-Item \"{}\" elsewhere", manager.join("worktrees").display())
     })));
     expect_parent_deny("unclassified read of the parent", run("run_command", json!({
-        "CommandLine": "Test-Path .."
+        "CommandLine": "frobnicate-tool .."
     })));
-    for read in ["cd ..", "ls ..", "Get-ChildItem ..", "git -C .. status", "cp notes.md ../primary/"] {
+    // Test-Path is a classified read since #521 (T5), like ls and Get-ChildItem.
+    for read in ["cd ..", "ls ..", "Get-ChildItem ..", "Test-Path ..", "git -C .. status", "cp notes.md ../primary/"] {
         let verdict = run("run_command", json!({ "CommandLine": read }));
         assert_eq!(verdict.rule, "default_allow", "{read}");
     }
@@ -2521,6 +2522,9 @@ fn issue_522_ordinary_toolchain_commands_are_admitted_in_worktree_and_opaque_sta
     fs::create_dir_all(sub.join("scripts")).unwrap();
     fs::create_dir_all(cwd.join("scripts")).unwrap();
     fs::create_dir_all(cwd.join("node_modules/.bin")).unwrap();
+    // Since PR #528 review round 2, install/ci need a manifest in the cwd itself.
+    fs::write(cwd.join("package.json"), "{}").unwrap();
+    fs::write(sub.join("package.json"), "{}").unwrap();
     fs::write(cwd.join("node_modules/.bin/vitest"), "").unwrap();
     fs::write(cwd.join("scripts/x.js"), "console.log('ok')\n").unwrap();
     fs::write(cwd.join("scripts/check.py"), "print('ok')\n").unwrap();
@@ -3193,16 +3197,17 @@ fn review_r1_f7_python_i_m_unittest_ambiguous_names_rejected_segment_and_agy_boo
     assert_eq!(unittest.decision, GuardDecision::Allow, "{unittest:?}");
     assert_eq!(unittest.rule, "project_runner");
 
-    // 2. Compound command deny message names the rejected segment (`npm install`), not the admitted filter (`Select-Object`).
+    // 2. Compound command deny message names the rejected segment (`npm install <pkg>`), not the admitted filter (`Select-Object`).
+    // Operand-free `npm install` is admitted since #514 (R1); installing a named package stays ambiguous.
     let denied = call(
         &args,
-        Cursor::new(payload(&cwd, "npm install | Select-Object -Last 50")),
+        Cursor::new(payload(&cwd, "npm install left-pad | Select-Object -Last 50")),
     );
     assert_eq!(denied.decision, GuardDecision::Deny);
     assert_eq!(denied.code, "command_ambiguous");
     assert!(
-        denied.message.contains("npm install"),
-        "deny message must name rejected segment `npm install`, got: {}",
+        denied.message.contains("npm install left-pad"),
+        "deny message must name rejected segment `npm install left-pad`, got: {}",
         denied.message
     );
     assert!(

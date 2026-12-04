@@ -31,6 +31,8 @@ thread_local! {
 struct AdmissionFixture {
     sample: Sample,
     reserve: u64,
+    reserve_source: profile::ProfileSource,
+    profile_path: Option<PathBuf>,
     bus: std::sync::Arc<crate::events::EventBus>,
 }
 
@@ -148,16 +150,35 @@ pub fn effective_profile() -> &'static EffectiveProfile {
         .unwrap_or_else(|| FALLBACK_PROFILE.get_or_init(|| profile::load_effective(None, 0)))
 }
 
-fn cached_admission_inputs() -> (Option<Sample>, u64) {
+fn cached_admission_inputs() -> (Option<Sample>, admission::ReserveInput) {
     #[cfg(test)]
     if let Some(inputs) = ADMISSION_FIXTURE.with_borrow(|fixture| {
-        fixture
-            .as_ref()
-            .map(|fixture| (Some(fixture.sample), fixture.reserve))
+        fixture.as_ref().map(|fixture| {
+            (
+                Some(fixture.sample),
+                admission::ReserveInput {
+                    reserve_bytes: fixture.reserve,
+                    source: fixture.reserve_source,
+                    profile_path: fixture.profile_path.clone(),
+                },
+            )
+        })
     }) {
         return inputs;
     }
-    (cached_sample(), effective_profile().reserve_bytes.value)
+    let reserve = effective_profile().reserve_bytes;
+    let profile_path = MONITOR
+        .get()
+        .and_then(|monitor| monitor.profile_path.clone())
+        .or_else(|| roaming_data_root().ok().map(|root| root.join("machine-profile.toml")));
+    (
+        cached_sample(),
+        admission::ReserveInput {
+            reserve_bytes: reserve.value,
+            source: reserve.source,
+            profile_path,
+        },
+    )
 }
 
 fn cached_sample() -> Option<Sample> {
@@ -190,11 +211,18 @@ fn probe_gate_occupancy(gates_root: Option<&Path>) -> Option<GateOccupancy> {
     })
 }
 
+fn desktop_low_memory_payload(error: &admission::LowMemory) -> serde_json::Value {
+    serde_json::json!({
+        "available_bytes": error.available_bytes,
+        "reserve_bytes": error.reserve_bytes,
+    })
+}
+
 fn emit_low_memory(agent_id: &str, error: admission::LowMemory, app: Option<&AppHandle>) {
     tracing::warn!(%error, %agent_id, "refused agent spawn");
-    let Some(event) = low_memory_event(agent_id, error) else {
+    let Some(event) = low_memory_event(agent_id, &error) else {
         if let Some(app) = app {
-            if let Err(error) = app.emit("machine-low-memory", error) {
+            if let Err(error) = app.emit("machine-low-memory", desktop_low_memory_payload(&error)) {
                 tracing::warn!(%error, "could not emit desktop low-memory event");
             }
         }
@@ -220,7 +248,7 @@ fn emit_low_memory(agent_id: &str, error: admission::LowMemory, app: Option<&App
     }
 }
 
-fn low_memory_event(agent_id: &str, error: admission::LowMemory) -> Option<crate::domain::event::Event> {
+fn low_memory_event(agent_id: &str, error: &admission::LowMemory) -> Option<crate::domain::event::Event> {
     use crate::domain::event::{Event, EventType, Severity};
 
     let session_id = crate::session::tripwire::managed_session_id(agent_id)?;
@@ -268,7 +296,13 @@ mod tests {
         };
         ADMISSION_FIXTURE.with_borrow_mut(|fixture| {
             assert!(fixture.is_none());
-            *fixture = Some(AdmissionFixture { sample, reserve: 100, bus: Arc::clone(bus) });
+            *fixture = Some(AdmissionFixture {
+                sample,
+                reserve: 100,
+                reserve_source: profile::ProfileSource::Default,
+                profile_path: Some(PathBuf::from(r"fixture\machine-profile.toml")),
+                bus: Arc::clone(bus),
+            });
         });
         let _reset = ResetFixture;
         manager.create_session(
@@ -350,5 +384,25 @@ mod tests {
             manager.kill(AGENT).unwrap();
         }
         assert!(subscriber.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_low_memory_payload_keeps_two_field_shape() {
+        let error = admission::LowMemory {
+            available_bytes: 99,
+            reserve_bytes: 100,
+            reserve_source: profile::ProfileSource::File,
+            profile_path: Some(PathBuf::from(r"C:\fixture\machine-profile.toml")),
+        };
+        let expected = serde_json::json!({
+            "available_bytes": 99,
+            "reserve_bytes": 100,
+        });
+        assert_eq!(desktop_low_memory_payload(&error), expected);
+        assert_eq!(serde_json::to_value(&error).unwrap(), expected);
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("machine.low_memory:"));
+        assert!(rendered.contains("profile override"));
+        assert!(rendered.contains(r"C:\fixture\machine-profile.toml"));
     }
 }

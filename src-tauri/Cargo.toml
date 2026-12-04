@@ -1,6 +1,6 @@
 [package]
 name = "hive-manager"
-version = "0.78.3"
+version = "0.78.4"
 description = "Multi-agent orchestration and monitoring for Claude Code workflows"
 authors = ["RDuff"]
 edition = "2021"

@@ -25,3 +25,9 @@ The failure fixtures record the tool request. The synthetic scratch hook supplie
 Run `python -B src-tauri/src/guard/fixtures/replay.py <hive-guard-executable> --scratch <existing-scratch-directory>` with the built release guard. Replay retains the recorded tool inputs and child identifiers. It relocates fixture paths into temporary directories and checks the hook decisions against the recorded ledger rows.
 
 The captured runs cover Claude Code's native Agent tool, Codex TUI and exec, and Antigravity's default native subagent workspace. This fixture gate does not cover Claude Workflow, the experimental Codex app-server path, or Antigravity's branch/shared subagent workspaces.
+
+## Antigravity CLI 1.5.21 plan mode
+
+| Fixture | Recorded call |
+| --- | --- |
+| `agy/plan-mode-exit.json` | The orchestrator profile starts in plan mode and calls `exit_plan_mode` with inline Markdown. The companion `neon-no-enter-tool.stream.ndjson` capture reported `NO_ENTER_TOOL`. There is no enter-plan-mode tool in these captures. |

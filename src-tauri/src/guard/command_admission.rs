@@ -1,6 +1,9 @@
 //! Explicitly classified shell operations. Protected policy rules run first.
 
-use super::{executable, SeatContext, Segment};
+use super::{executable, SeatContext, SeatState, Segment, Target};
+use crate::guard::paths::within;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -101,13 +104,129 @@ pub(super) fn classify(
         | "del" | "ren" | "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location" => {
             true
         }
-        _ => false,
+        _ => powershell_read_cmdlet(program) && args.iter().all(|arg| literal_argument(arg)),
     };
     if inspected {
         Kind::Inspected
     } else {
         Kind::Opaque
     }
+}
+
+pub(super) fn powershell_read_cmdlet(program: &str) -> bool {
+    matches!(
+        program,
+        "test-path"
+            | "resolve-path"
+            | "get-item"
+            | "get-itemproperty"
+            | "get-psdrive"
+            | "split-path"
+            | "join-path"
+            | "get-acl"
+            | "measure-object"
+    )
+}
+
+fn literal_argument(arg: &str) -> bool {
+    !arg.contains(['$', '%', '{', '}', '(', ')', '\u{0060}'])
+}
+
+pub(super) fn command_context_allowed(
+    segment: &Segment,
+    raw: &str,
+    cwd: &Path,
+    seat: &SeatState,
+) -> bool {
+    if segment.has_program_path() {
+        return worktree_python(segment, raw, cwd, seat);
+    }
+    if matches!(segment.program(), "npm" | "pnpm" | "yarn")
+        && matches!(segment.command_args().next(), Some("install" | "i" | "ci"))
+    {
+        return worktree_package_manifest(cwd, seat);
+    }
+    !segment.rg_file_listing()
+        || Target::new(".", cwd, seat).is_ok_and(|target| target.inside(seat.worktree.as_deref()))
+}
+
+fn worktree_package_manifest(cwd: &Path, seat: &SeatState) -> bool {
+    let Some(root) = seat.worktree.as_deref() else {
+        return false;
+    };
+    let Ok(directory) = Target::new(".", cwd, seat) else {
+        return false;
+    };
+    let Some(resolved) = directory.resolved().filter(|path| path.is_dir()) else {
+        return false;
+    };
+    let requested = directory.requested();
+    // A linked directory may have different requested and physical ancestors.
+    directory.inside(Some(root))
+        && nearest_package_manifest(requested, root, seat)
+        && (requested == resolved || nearest_package_manifest(resolved, root, seat))
+        && !directory.either(|path| outside_workspace_root(path, root, seat))
+}
+
+fn nearest_package_manifest(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
+    cwd.ancestors()
+        .take_while(|directory| within(directory, root))
+        .find(|directory| match fs::symlink_metadata(directory.join("package.json")) {
+            Err(error) => error.kind() != ErrorKind::NotFound,
+            Ok(_) => true,
+        })
+        .is_some_and(|directory| worktree_file("package.json", directory, seat))
+}
+
+fn outside_workspace_root(cwd: &Path, root: &Path, seat: &SeatState) -> bool {
+    cwd.ancestors()
+        .skip_while(|directory| {
+            within(directory, root)
+                || seat
+                    .worktree_spelling
+                    .as_deref()
+                    .is_some_and(|spelling| within(directory, spelling))
+        })
+        .any(|directory| {
+            if fs::symlink_metadata(directory.join("pnpm-workspace.yaml")).is_ok() {
+                return true;
+            }
+            let manifest = directory.join("package.json");
+            manifest.is_file()
+                && fs::read(manifest).is_ok_and(|bytes| {
+                    let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+                    serde_json::from_slice::<serde_json::Value>(json)
+                        .is_ok_and(|package| package.get("workspaces").is_some())
+                })
+        })
+}
+
+fn worktree_python(segment: &Segment, raw: &str, cwd: &Path, seat: &SeatState) -> bool {
+    if !matches!(segment.program(), "python" | "python3" | "py")
+        || !worktree_file(raw, cwd, seat)
+    {
+        return false;
+    }
+    let mut args = segment.command_args();
+    let operand = match args.next() {
+        Some("-I") => args.next(),
+        operand => operand,
+    };
+    let Some(operand) = operand else {
+        return false;
+    };
+    literal_argument(operand)
+        && args.all(literal_argument)
+        && (operand == "-m" || worktree_file(operand, cwd, seat))
+}
+
+fn worktree_file(raw: &str, cwd: &Path, seat: &SeatState) -> bool {
+    !raw.starts_with('~')
+        && !raw.contains(['[', ']'])
+        && (cfg!(windows) || !raw.contains('\\'))
+        && Target::new(raw, cwd, seat).is_ok_and(|target| {
+            target.inside(seat.worktree.as_deref()) && target.resolved().is_some_and(Path::is_file)
+        })
 }
 
 fn github(args: &[&str]) -> bool {
@@ -143,11 +262,19 @@ fn github_api_read(options: &[&str]) -> bool {
 }
 
 fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
+    let package_args;
+    let args = if matches!(program, "npm" | "pnpm" | "yarn") {
+        package_args =
+            super::options::without_redirections(args.iter().copied()).collect::<Vec<_>>();
+        package_args.as_slice()
+    } else {
+        args
+    };
     let verb = args.first().copied();
     let supported = match program {
-        "npm" | "pnpm" | "yarn" => matches!(verb, Some("run" | "run-script" | "test" | "ci")),
+        "npm" | "pnpm" | "yarn" => package_manager(args, cwd),
         "node" | "tsx" | "ts-node" => node_script(args),
-        "npx" => npx_runner(args, cwd),
+        "npx" => local_node_runner(args, cwd, false),
         "cargo" => matches!(verb, Some("build" | "test" | "check" | "clippy" | "fmt")),
         "python" | "python3" | "py" => python(args),
         "judge" => judge(args),
@@ -162,6 +289,7 @@ fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
             || arg.starts_with("-C")
             || [
                 "--cwd",
+                "--dir",
                 "--directory",
                 "--prefix",
                 "--manifest-path",
@@ -178,6 +306,25 @@ fn project_runner(program: &str, args: &[&str], cwd: &Path) -> Option<bool> {
             .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
     });
     Some(supported && !changes_root)
+}
+
+fn package_manager(args: &[&str], cwd: &Path) -> bool {
+    match args {
+        ["run" | "run-script" | "test" | "ci", ..] => true,
+        ["install" | "i", options @ ..] => options.iter().all(|option| {
+            matches!(
+                *option,
+                "--ignore-scripts" | "--frozen-lockfile" | "--immutable" | "--immutable-cache"
+                    | "--prefer-offline" | "--offline" | "--no-audit" | "--no-fund"
+                    | "--no-progress" | "--legacy-peer-deps" | "--strict-peer-dependencies"
+                    | "--production" | "--no-save" | "--silent" | "--quiet"
+                    | "--include=dev" | "--include=prod" | "--include=peer" | "--include=optional"
+                    | "--omit=dev" | "--omit=prod" | "--omit=peer" | "--omit=optional"
+            )
+        }),
+        ["exec", options @ ..] => local_node_runner(options, cwd, true),
+        _ => false,
+    }
 }
 
 pub(in crate::guard) fn safe_worktree_relative_script(script: &str) -> bool {
@@ -286,7 +433,7 @@ fn local_node_bin_exists(cwd: &Path, tool: &str) -> bool {
     false
 }
 
-fn npx_runner(args: &[&str], cwd: &Path) -> bool {
+fn local_node_runner(args: &[&str], cwd: &Path, exec: bool) -> bool {
     const LOCAL_RUNNERS: &[&str] = &[
         "vitest",
         "jest",
@@ -315,11 +462,17 @@ fn npx_runner(args: &[&str], cwd: &Path) -> bool {
         "typedoc",
     ];
     let mut index = 0;
+    let mut separated = false;
     while let Some(&arg) = args.get(index) {
         if !arg.starts_with('-') {
             break;
         }
         match arg {
+            "--" if exec => {
+                index += 1;
+                separated = true;
+                break;
+            }
             "--no-install" | "--no" | "-q" | "--quiet" | "--offline" | "--prefer-offline" => {
                 index += 1;
             }
@@ -350,6 +503,15 @@ fn npx_runner(args: &[&str], cwd: &Path) -> bool {
         return false;
     }
     let rest = &args[index + 1..];
+    // npm exec can interpret options after the runner as npm options unless
+    // a separator precedes it. Keep abbreviated package/config switches out.
+    if exec
+        && rest
+            .iter()
+            .any(|arg| !literal_argument(arg) || !separated && arg.starts_with('-'))
+    {
+        return false;
+    }
     if rest.iter().any(|arg| {
         matches!(*arg, "-c" | "--call" | "-p" | "--package" | "-y" | "--yes")
             || arg.starts_with("--package=")

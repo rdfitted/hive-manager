@@ -90,8 +90,12 @@ impl Default for TierPolicy {
 }
 
 impl TierPolicy {
-    /// Preserve the legacy PlanReady ceiling whenever tier routing is disabled,
-    /// so a disabled policy behaves exactly as it did before task tiers existed.
+    /// Return the configured `PlanReady` ceiling percent when tier routing is enabled,
+    /// or `DEFAULT_TIER_CEILING_PERCENT` when disabled.
+    ///
+    /// Note: `validate_plan_ready` skips the tier-ceiling check entirely whenever
+    /// `self.enabled` is `false` (including `TierPolicy::default()`, #516); the
+    /// disabled branch here only preserves the historical return value of this accessor.
     pub fn plan_ready_ceiling_percent(&self) -> u8 {
         if self.enabled {
             self.ceiling_percent

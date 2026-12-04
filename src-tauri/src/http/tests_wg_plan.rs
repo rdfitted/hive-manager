@@ -1232,6 +1232,7 @@ fn plan_ready_excludes_review_nodes_from_tier_ceiling_counts() {
         validate_plan_ready(
             &dilution_attempt,
             PlanReadyPolicy {
+                enabled: true,
                 ceiling_percent: 49,
             },
         ),
@@ -1252,8 +1253,14 @@ fn plan_ready_excludes_review_nodes_from_tier_ceiling_counts() {
         ],
         Vec::new(),
     );
-    validate_plan_ready(&numerator_attempt, PlanReadyPolicy { ceiling_percent: 1 })
-        .expect("above-medium Review nodes must not enter the numerator");
+    validate_plan_ready(
+        &numerator_attempt,
+        PlanReadyPolicy {
+            enabled: true,
+            ceiling_percent: 1,
+        },
+    )
+    .expect("above-medium Review nodes must not enter the numerator");
 }
 
 #[test]

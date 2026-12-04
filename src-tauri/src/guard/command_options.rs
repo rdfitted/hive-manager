@@ -172,7 +172,7 @@ fn curl_attached_path_operand(word: &str) -> Option<(&str, Access, bool)> {
 
 pub(super) fn path_operands<'a>(
     segment: &'a Segment,
-    git: Option<&super::GitCommand<'_>>,
+    git: Option<&super::GitCommand<'a>>,
     arguments: bool,
 ) -> impl Iterator<Item = PathOperand<'a>> {
     let first = segment.program_index().unwrap_or(0);
@@ -253,6 +253,18 @@ pub(super) fn path_operands<'a>(
             }))
         })
         .flatten()
+        .chain(
+            git.filter(|_| arguments)
+                .and_then(super::GitCommand::explicit_file_operand)
+                .map(|(spelling, access)| PathOperand {
+                    spelling,
+                    access,
+                    required: true,
+                    redirected: false,
+                    top_pathspec: false,
+                    opaque_pathspec: false,
+                }),
+        )
 }
 
 fn plain_top_pathspec(word: &str) -> bool {
@@ -283,6 +295,79 @@ fn redirection_access(word: &str) -> Option<Access> {
     }
 }
 
+pub(super) fn pipeline_write_without_path(segment: &Segment) -> bool {
+    let program = segment.program();
+    matches!(
+        program,
+        "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir"
+            | "move-item" | "mi" | "mv" | "move"
+            | "copy-item" | "cp" | "cpi" | "copy"
+            | "rename-item" | "rni" | "ren"
+            | "clear-content" | "clc" | "set-content" | "sc" | "add-content" | "ac"
+            | "out-file" | "new-item" | "ni"
+    ) && !has_pipeline_write_path(program, segment.command_args())
+}
+
+fn has_pipeline_write_path<'a>(program: &str, args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_some_and(literal_pipeline_operand);
+        }
+        let (flag, attached) = option_value(arg);
+        if !flag.starts_with('-') {
+            if dos_write_switch(program, flag) {
+                continue;
+            }
+            return literal_pipeline_operand(arg);
+        }
+        if ps_parameter(flag, "path")
+            || ps_parameter(flag, "literalpath")
+            || program == "out-file" && ps_parameter(flag, "filepath")
+        {
+            return attached.or_else(|| args.next()).is_some_and(literal_pipeline_operand);
+        }
+        // The destination of a move or copy does not bind its source. Skip
+        // named values, including content, filters, encodings and new names.
+        let value = match attached {
+            Some(value) => Some(value),
+            None if !pipeline_write_switch(flag) => args.next_if(|next| !next.starts_with('-')),
+            None => None,
+        };
+        if value.is_some_and(|value| !single_pipeline_value(value)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn literal_pipeline_operand(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['-', '$'])
+        && single_pipeline_value(value)
+}
+
+fn single_pipeline_value(value: &str) -> bool {
+    // A list or expression can consume subsequent tokens as one named value.
+    !value.starts_with(['@', ','])
+        && !value.ends_with(',')
+        && !value.contains(['(', ')', '{', '}', '\n', '\r'])
+}
+
+fn pipeline_write_switch(flag: &str) -> bool {
+    matches!(
+        flag.to_ascii_lowercase().as_str(),
+        "-force" | "-recurse" | "-confirm" | "-whatif" | "-passthru" | "-verbose"
+            | "-debug" | "-nonewline" | "-noclobber" | "-append" | "-asbytestream"
+            | "-r" | "-rf" | "-fr" | "--recursive" | "--force" | "--verbose"
+    )
+}
+
+fn dos_write_switch(program: &str, flag: &str) -> bool {
+    matches!(program, "del" | "erase" | "rd" | "rmdir" | "ren" | "move" | "copy")
+        && matches!(flag.as_bytes(), [b'/', letter] if letter.is_ascii_alphabetic())
+}
+
 pub(super) fn without_redirections<'a>(
     args: impl Iterator<Item = &'a str>,
 ) -> impl Iterator<Item = &'a str> {
@@ -308,6 +393,27 @@ pub(super) fn search_sources<'a>(
     piped: bool,
 ) -> Option<Result<Vec<&'a str>, ()>> {
     matches!(program, "rg" | "grep" | "select-string").then(|| bounded_search(program, args, piped))
+}
+
+pub(super) fn rg_file_listing<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    // File-name listing with a literal basename is distinct from bounded text
+    // search. Use the default root and keep config, follow and preprocessor out.
+    if args.next() != Some("--files") || args.next() != Some("--hidden") {
+        return false;
+    }
+    let filter = match args.next() {
+        Some("-g" | "--glob") => args.next(),
+        Some(option) => option.strip_prefix("--glob="),
+        None => None,
+    };
+    args.next().is_none()
+        && !search_has_external_options("rg")
+        && filter.is_some_and(|filter| {
+            filter.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && filter
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
 }
 
 fn bounded_search<'a>(
