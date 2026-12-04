@@ -132,6 +132,26 @@ fn known_secret_tool_name_is_redacted_before_sanitizing() {
 }
 
 #[test]
+fn quoted_credentials_are_redacted_from_failed_tool_labels() {
+    let secret = "fixtureCredential123";
+    for key in ["api_key", "api_ékey"] {
+        let name = format!(r#"tool-"{key}":"{secret}""#);
+        let (decision, row) = replay_named_tool("codex", &name, json!({}));
+        assert_eq!(decision, GuardDecision::Deny);
+        assert_eq!(row.reason_code, "payload_invalid");
+        assert_eq!(row.tool, "[REDACTED]");
+    }
+}
+
+#[test]
+fn known_secret_tool_name_is_redacted_after_sanitizing() {
+    assert_eq!(
+        sanitize_tool_label("tool-known!secret", &["known?secret"]),
+        "[REDACTED]"
+    );
+}
+
+#[test]
 fn codex_clocksleep_is_allowed_without_write_targets() {
     let (decision, row) = replay_named_tool("codex", "clocksleep", json!({"duration_ms": 25000}));
     assert_eq!(decision, GuardDecision::Allow);

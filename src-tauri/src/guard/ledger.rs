@@ -39,13 +39,27 @@ pub(super) fn failed_tool_label(name: &str) -> String {
 
 pub(super) fn sanitize_tool_label(name: &str, secrets: &[&str]) -> String {
     // Inspect the original label so sanitizing or bounding it cannot obscure a secret match.
-    if secret_label_pattern().is_match(name) || redact::redact(name, secrets) != name {
+    if tool_label_contains_secret(name, secrets) {
         return "[REDACTED]".into();
     }
-    name.bytes()
+    let sanitized: String = name
+        .bytes()
         .take(LABEL_LIMIT)
         .map(|byte| if is_label_byte(byte) { char::from(byte) } else { '?' })
-        .collect()
+        .collect();
+    // Ignore substitution markers during detection too, so quotes or an invalid
+    // byte inside a credential key cannot hide the key from the pattern.
+    if tool_label_contains_secret(&sanitized, secrets)
+        || (sanitized.contains('?')
+            && tool_label_contains_secret(&sanitized.replace('?', ""), secrets))
+    {
+        return "[REDACTED]".into();
+    }
+    sanitized
+}
+
+fn tool_label_contains_secret(label: &str, secrets: &[&str]) -> bool {
+    secret_label_pattern().is_match(label) || redact::redact(label, secrets) != label
 }
 
 fn secret_label_pattern() -> &'static Regex {
@@ -53,7 +67,7 @@ fn secret_label_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|aiza)[a-z0-9_-]{16,}",
-            r"|(?:api[_-]?key|access[_-]?token|password|authorization)\s*[:=]\s*\S+",
+            r#"|(?:api[_-]?key|access[_-]?token|password|authorization)["']?\s*[:=]\s*\S+"#,
             r"|bearer\s+[a-z0-9._-]{16,}",
         ))
         .expect("valid tool label secret pattern")
