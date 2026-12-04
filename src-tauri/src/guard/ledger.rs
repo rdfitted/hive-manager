@@ -1,6 +1,6 @@
 //! Readable, cross-process JSONL decision stream and started-call receipts.
 
-use super::call::{label_characters, LABEL_LIMIT};
+use super::call::{is_label_byte, LABEL_LIMIT};
 use super::{invalid, redact};
 use chrono::{SecondsFormat, Utc};
 use fs2::FileExt;
@@ -28,19 +28,24 @@ const SECRET_ENV: &[&str] = &[
 ];
 
 pub(super) fn failed_tool_label(name: &str) -> String {
-    // Failed normalization may leave arbitrary text in the tool-name field.
-    if !label_characters(name) || secret_label_pattern().is_match(name) {
-        return "[REDACTED]".into();
-    }
     let secrets: Vec<String> = SECRET_ENV
         .iter()
         .filter_map(|key| std::env::var(key).ok())
         .filter(|value| value.len() >= 8)
         .collect();
     let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let mut sanitized = redact::redact(name, &secrets);
-    sanitized.truncate(LABEL_LIMIT);
-    sanitized
+    sanitize_tool_label(name, &secrets)
+}
+
+pub(super) fn sanitize_tool_label(name: &str, secrets: &[&str]) -> String {
+    // Inspect the original label so sanitizing or bounding it cannot obscure a secret match.
+    if secret_label_pattern().is_match(name) || redact::redact(name, secrets) != name {
+        return "[REDACTED]".into();
+    }
+    name.bytes()
+        .take(LABEL_LIMIT)
+        .map(|byte| if is_label_byte(byte) { char::from(byte) } else { '?' })
+        .collect()
 }
 
 fn secret_label_pattern() -> &'static Regex {
@@ -48,7 +53,8 @@ fn secret_label_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|aiza)[a-z0-9_-]{16,}",
-            r"|(?:api[_-]?key|access[_-]?token|password|authorization):[a-z0-9_.-]+",
+            r"|(?:api[_-]?key|access[_-]?token|password|authorization)\s*[:=]\s*\S+",
+            r"|bearer\s+[a-z0-9._-]{16,}",
         ))
         .expect("valid tool label secret pattern")
     })

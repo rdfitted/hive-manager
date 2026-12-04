@@ -199,11 +199,11 @@ fn normalize_action(
         {
             (Access::Read, true)
         }
-        name if !mcp => vendor_action(vendor, name, args)?,
+        name if !mcp => vendor_action(vendor, &tool, name, args)?,
         _ => return Err("tool_unsupported"),
     };
     // The validated Antigravity exit payload contains only inline plan prose.
-    let inline_plan = vendor == Vendor::Agy && !mcp && name == "exit_plan_mode";
+    let inline_plan = vendor == Vendor::Agy && tool == "exit_plan_mode";
     let scan_references = !inline_plan && (mcp || path_optional || access == Access::Read);
     let mut input = structured::scan(args, mcp, scan_references)?;
     if input.paths.is_empty() && !path_optional && !mcp {
@@ -227,6 +227,7 @@ fn agy_subagent(args: &Map<String, Value>) -> Result<(Access, bool), &'static st
 
 fn vendor_action(
     vendor: Vendor,
+    tool: &str,
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<(Access, bool), &'static str> {
@@ -286,10 +287,14 @@ fn vendor_action(
             "search_web" | "read_url_content" | "list_permissions" => Access::Read,
             "ask_question" | "ask_permission" | "send_message" | "generate_image" => Access::Write,
             // The recorded plan-mode exit accepts inline Markdown as its only argument.
-            "exit_plan_mode" if args.len() == 1 && args.get("plan").is_some_and(Value::is_string) => {
+            "exit_plan_mode" => {
+                if tool == "exit_plan_mode"
+                    && (args.len() != 1 || !args.get("plan").is_some_and(Value::is_string))
+                {
+                    return Err("payload_invalid");
+                }
                 Access::Write
             }
-            "exit_plan_mode" => return Err("payload_invalid"),
             "manage_task" | "manage_subagents" => match field(args, &["Action", "action"]) {
                 Some("list" | "status") => Access::Read,
                 _ => return Err("command_ambiguous"),
@@ -329,13 +334,11 @@ fn patch_paths(patch: &str) -> Result<Vec<String>, &'static str> {
 }
 
 pub(super) fn safe_label(value: &str) -> bool {
-    !value.is_empty() && value.len() <= LABEL_LIMIT && label_characters(value)
+    !value.is_empty() && value.len() <= LABEL_LIMIT && value.bytes().all(is_label_byte)
 }
 
-pub(super) fn label_characters(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+pub(super) fn is_label_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':')
 }
 
 fn optional_label(value: Option<&Value>) -> Option<String> {

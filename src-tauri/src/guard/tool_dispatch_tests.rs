@@ -1,9 +1,9 @@
 //! Lane C (#519, #514 `sleep`): vendor tool dispatch and raw tool names in the ledger.
 //! Owned by lane C; registered in `guard/mod.rs` by the Queen.
 
-use super::call::LABEL_LIMIT;
+use super::call::{normalize_payload, Access, Input, Vendor, LABEL_LIMIT};
 use super::frozen::{ALERT_FILE, HITS_FILE};
-use super::ledger::LEDGER_FILE;
+use super::ledger::{sanitize_tool_label, LEDGER_FILE};
 use super::{
     provision, run_fixture, DecisionClass, DecisionRow, DecisionScope, GuardDecision, POLICY_FILE,
 };
@@ -97,6 +97,16 @@ fn oversized_tool_name_is_truncated_in_the_ledger() {
 }
 
 #[test]
+fn invalid_tool_name_bytes_are_replaced_in_the_ledger() {
+    for (name, expected) in [("write_file ", "write_file?"), ("write_file é", "write_file???")] {
+        let (decision, row) = replay_named_tool("codex", name, json!({}));
+        assert_eq!(decision, GuardDecision::Deny);
+        assert_eq!(row.reason_code, "payload_invalid");
+        assert_eq!(row.tool, expected);
+    }
+}
+
+#[test]
 fn secret_looking_tool_name_is_redacted_before_truncation() {
     let token = format!("sk-{}", "x".repeat(30));
     let oversized = format!("{}{token}", "a".repeat(LABEL_LIMIT - 2));
@@ -106,6 +116,19 @@ fn secret_looking_tool_name_is_redacted_before_truncation() {
         assert_eq!(row.reason_code, reason);
         assert_eq!(row.tool, "[REDACTED]");
     }
+    let (decision, row) = replay_named_tool("codex", &format!("{token} "), json!({}));
+    assert_eq!(decision, GuardDecision::Deny);
+    assert_eq!(row.reason_code, "payload_invalid");
+    assert_eq!(row.tool, "[REDACTED]");
+}
+
+#[test]
+fn known_secret_tool_name_is_redacted_before_sanitizing() {
+    let secret = "example secret value";
+    assert_eq!(
+        sanitize_tool_label(&format!("prefix-{secret}"), &[secret]),
+        "[REDACTED]"
+    );
 }
 
 #[test]
@@ -138,6 +161,27 @@ fn agy_plan_mode_exit_denies_an_extra_path_argument() {
     });
     assert_eq!(decision, GuardDecision::Deny);
     assert_eq!(row.reason_code, "payload_invalid");
+}
+
+#[test]
+fn agy_namespaced_plan_mode_exit_retains_reference_scanning() {
+    let worktree = tempfile::tempdir().expect("guard fixture worktree");
+    let target = "notes/plan.md";
+    let payload = json!({
+        "cwd": worktree.path(),
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "workspace__exit_plan_mode",
+            "args": {"plan": format!("Review `{target}`.")}
+        },
+    });
+    let call = normalize_payload(Vendor::Agy, &payload).expect("namespaced write");
+    assert_eq!(call.access, Access::Write);
+    let Input::Structured(input) = call.input else {
+        panic!("expected structured tool input");
+    };
+    assert!(input.paths.is_empty());
+    assert!(input.references.iter().any(|reference| reference == target));
 }
 
 #[test]

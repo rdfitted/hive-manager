@@ -3,7 +3,7 @@
 use super::call::{normalize_payload, raw_tool_name, Call, Vendor};
 use super::frozen::{self, FreezeRecord};
 use super::ledger::{self, Receipt, SURFACE};
-use super::policy::{DecisionError, Policy, TripwirePolicy};
+use super::policy::{DecisionError, Policy, TripwirePolicy, AMBIGUOUS_GATE_REQUEST_GUIDANCE};
 use super::session_io::SeatContext;
 use super::{
     read_bounded, seat_state, validate_id, DecisionClass, DecisionRow, DecisionScope, GuardDecision,
@@ -61,7 +61,7 @@ impl Verdict {
 
     fn failure_with_message(code: &'static str, custom_message: Option<String>) -> Self {
         let message = custom_message.unwrap_or_else(|| {
-            match code {
+            let mut message = match code {
                 "hive_frozen" => "Hive frozen. Wait for an operator to resume it.",
                 "policy_missing" | "policy_invalid" => "Hive guard could not load its policy.",
                 "ledger_unavailable" => "Hive guard could not record the decision.",
@@ -77,7 +77,11 @@ impl Verdict {
                 }
                 _ => "Hive guard could not validate the tool call.",
             }
-            .into()
+            .to_owned();
+            if code == "command_ambiguous" {
+                message.push_str(AMBIGUOUS_GATE_REQUEST_GUIDANCE);
+            }
+            message
         });
         Self {
             decision: GuardDecision::Deny,
@@ -548,6 +552,37 @@ fn emit(
     } else {
         2
     }
+}
+
+#[test]
+fn agy_schedule_ambiguity_requests_a_gate() {
+    let root = tempfile::tempdir().expect("guard fixture root");
+    let args = Args {
+        vendor: Vendor::Agy,
+        session: "hive-session".into(),
+        seat: "worker-2".into(),
+        state_dir: root.path().join("state"),
+    };
+    let payload = serde_json::json!({
+        "cwd": root.path(),
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "schedule", "args": {}},
+    });
+    let input = serde_json::to_vec(&payload).expect("fixture payload");
+    let verdict = process(
+        &args,
+        input.as_slice(),
+        &AtomicBool::new(false),
+        &Receipt::new(&args.state_dir),
+        Instant::now() + INTERNAL_DEADLINE,
+    );
+    assert_eq!(verdict.decision, GuardDecision::Deny);
+    assert_eq!(verdict.code, "command_ambiguous");
+    let mut output = Vec::new();
+    assert_eq!(emit(Some(args.vendor), &verdict, &mut output, io::sink()), 2);
+    let reply: serde_json::Value = serde_json::from_slice(&output).expect("Antigravity reply");
+    let reason = reply["reason"].as_str().expect("denial reason");
+    assert!(reason.contains("GATE REQUEST"), "{reason}");
 }
 
 #[cfg(test)]
