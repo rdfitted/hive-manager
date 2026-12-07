@@ -80,6 +80,8 @@ jobs:
       # Advisory: codegraph does not parse .svelte; baseline is 65 .svelte vs 69 .ts,
       # and all 3/3 uncapped `certain` findings are false positives.
       # Policy and promotion criteria: docs/reachability-gate.md
+      # It scans markdown repo-wide; skipping it on unaffected diffs is safe only while --advisory. If it
+      # becomes blocking, drop its `if:` like the Python gates in rust-tests.yml.
       - name: Reachability (advisory)
         if: needs.plan.outputs.unaffected != 'true'
         run: python tools/codegraph/ci_gate.py --lang ts --root . --advisory

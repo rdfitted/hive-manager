@@ -57,17 +57,45 @@ export function validateConfig(config) {
 export function isPortablePath(file) {
   return file.split('/').every((part) => part.length > 0 &&
     !/[<>:"|?*\\\x00-\x1f]/.test(part) && !/[. ]$/.test(part) &&
-    !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(part));
+    !/^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i.test(part));
 }
 
-/** True when `file` can't change the suite's result: it matches an inert glob and no exclude glob. */
-export function isInert(file, settings) {
-  const matches = (globs) => (globs ?? []).some((glob) => globToRegExp(glob).test(file));
-  return isPortablePath(file) && matches(settings.inert) && !matches(settings.exclude);
+const REGULAR_FILE = /^100(644|755)$/;
+
+/**
+ * One change: {path, status, oldMode, newMode} from `git diff --raw`, or a bare path string (tests), which means an
+ * in-place edit of a regular file.
+ */
+function entry(change) {
+  return typeof change === 'string' ? { path: change, status: 'M', oldMode: '100644', newMode: '100644' } : change;
 }
 
 /**
- * Pure decision. `changedFiles` is the PR's file list (old and new paths), or null when unknown.
+ * Only an in-place content edit of an existing regular file can be inert. Adding, deleting or renaming a file
+ * changes the tracked inventory, which Rust tests resolve citations against (git ls-files); a mode change, a
+ * symlink or a gitlink changes what a checkout produces.
+ */
+export function isContentEdit(change) {
+  const { status, oldMode, newMode } = entry(change);
+  return status === 'M' && REGULAR_FILE.test(oldMode) && oldMode === newMode;
+}
+
+/**
+ * True when the change can't alter the suite's result: an in-place edit of a regular file whose path matches an
+ * inert glob and no exclude glob, and that every runner OS can check out.
+ */
+export function isInert(change, settings) {
+  const { path: file } = entry(change);
+  const matches = (globs) => (globs ?? []).some((glob) => globToRegExp(glob).test(file));
+  return isContentEdit(change) && isPortablePath(file) && !NEVER_INERT.some((pattern) => pattern.test(file)) &&
+    matches(settings.inert) && !matches(settings.exclude);
+}
+
+// Whatever the config says: workflows and the planner itself decide what CI tests, so changing them runs everything.
+const NEVER_INERT = [globToRegExp('.github/**'), globToRegExp('scripts/ci-plan*')];
+
+/**
+ * Pure decision. `changedFiles` is the PR's changes (see entry()), or null when unknown.
  * Returns {run, unaffected, reason}.
  */
 export function plan({ eventName, event, suite, config, changedFiles }) {
@@ -91,21 +119,34 @@ export function plan({ eventName, event, suite, config, changedFiles }) {
   const affecting = changedFiles.filter((file) => !isInert(file, settings));
   if (affecting.length === 0) {
     return { run: true, unaffected: true,
-             reason: `all ${changedFiles.length} changed file(s) match this suite's inert paths (${settings.inert.join(', ')}; ` +
+             reason: `all ${changedFiles.length} change(s) are in-place edits of inert paths (${settings.inert.join(', ')}; ` +
                      `except ${(settings.exclude ?? []).join(', ') || 'nothing'})` };
   }
-  return full(`${affecting.length} changed file(s) can affect this suite, e.g. ${affecting.slice(0, 3).join(', ')}`);
+  const examples = affecting.slice(0, 3).map((change) => `${entry(change).path} (${entry(change).status})`);
+  return full(`${affecting.length} change(s) can affect this suite, e.g. ${examples.join(', ')}`);
+}
+
+/** Parses `git diff --raw -z --no-renames`: ":<old mode> <new mode> <old sha> <new sha> <status>\0<path>\0" per change. */
+export function parseRawDiff(out) {
+  const fields = out.split('\0');
+  const changes = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const header = fields[i].match(/^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/);
+    if (!header || !fields[i + 1]) throw new Error(`unexpected git diff --raw record: ${JSON.stringify(fields[i])}`);
+    changes.push({ path: fields[i + 1], status: header[3], oldMode: header[1], newMode: header[2] });
+  }
+  return changes;
 }
 
 /** The PR's changes relative to its base: the merge commit actions/checkout makes for pull_request runs, against its first parent. */
-export function readChangedFiles(cwd = REPO_ROOT) {
+export function readChangedFiles(headSha, cwd = REPO_ROOT) {
   const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true };
   try {
-    // Only a merge commit's first parent is the PR base. On any other checkout (a head SHA, say) HEAD^1 is just
-    // the previous commit, so give up and let the full suite run.
-    execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD^2'], options);
-    const out = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'], options);
-    return out.split('\0').filter(Boolean);
+    // Only GitHub's PR merge commit (second parent = the PR head) has the PR base as its first parent. On any other
+    // checkout, including a PR head that is itself a merge, HEAD^1 is not the base, so let the full suite run.
+    const secondParent = execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD^2'], options).trim();
+    if (!headSha || secondParent !== headSha) return null;
+    return parseRawDiff(execFileSync('git', ['diff', '--raw', '--no-renames', '--no-abbrev', '-z', 'HEAD^1', 'HEAD'], options));
   } catch {
     return null;
   }
@@ -127,7 +168,7 @@ function main() {
   const config = JSON.parse(readFileSync(args.config, 'utf8'));
   const eventName = process.env.GITHUB_EVENT_NAME ?? '';
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')) : {};
-  const changedFiles = eventName === 'pull_request' ? readChangedFiles() : null;
+  const changedFiles = eventName === 'pull_request' ? readChangedFiles(event?.pull_request?.head?.sha) : null;
   const decision = plan({ eventName, event, suite: args.suite, config, changedFiles });
   const reason = decision.reason.replace(/[\r\n]+/g, ' ');
   const lines = [`run=${decision.run}`, `unaffected=${decision.unaffected}`, `reason=${reason}`,

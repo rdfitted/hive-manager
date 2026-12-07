@@ -1,25 +1,25 @@
 {
   "version": 1,
-  "_comment": "Read by scripts/ci-plan.mjs (#535). drafts: run the suite on draft PRs. A file is inert for a suite when it matches an 'inert' glob and no 'exclude' glob; a ready PR whose every changed file is inert skips the suite's steps and reports success under the same check name. Only files nothing compiles, embeds or reads in tests may be inert: roles/*.md and tools/**/README.md are read, so *.md is root-only; docs files that code embeds or reads are excluded. scripts/ci-plan.test.mjs fails if code names an inert file. Rust Tests keeps its Python gates (Reachability scans markdown repo-wide) running even when the rust suite is unaffected.",
+  "_comment": "Read by scripts/ci-plan.mjs (#535). drafts: run the suite on draft PRs. A file is inert for a suite when it matches an 'inert' glob and no 'exclude' glob; a ready PR whose every changed file is inert skips the suite's steps and reports success under the same check name. Only files nothing compiles, embeds, executes or reads in tests may be inert (prose and images, never code under docs/): roles/*.md and tools/**/README.md are read, so *.md is root-only; docs files that code embeds or reads are excluded. scripts/ci-plan.test.mjs fails if code names an inert file. Rust Tests keeps its Python gates (Reachability scans markdown repo-wide) running even when the rust suite is unaffected.",
   "suites": {
     "frontend": {
       "drafts": true,
-      "inert": ["docs/**", "*.md"],
+      "inert": ["docs/**/*.md", "docs/**/*.png", "docs/**/*.jpg", "docs/**/*.jpeg", "docs/**/*.gif", "docs/**/*.svg", "docs/**/*.webp", "*.md"],
       "exclude": ["docs/wiki-starter/**", "docs/pty-submit-sweep.md", "docs/judgment-two-sided-qa.md"]
     },
     "rust": {
       "drafts": false,
-      "inert": ["docs/**", "*.md"],
+      "inert": ["docs/**/*.md", "docs/**/*.png", "docs/**/*.jpg", "docs/**/*.jpeg", "docs/**/*.gif", "docs/**/*.svg", "docs/**/*.webp", "*.md"],
       "exclude": ["docs/wiki-starter/**", "docs/pty-submit-sweep.md", "docs/judgment-two-sided-qa.md"]
     },
     "macos": {
       "drafts": false,
-      "inert": ["docs/**", "*.md"],
+      "inert": ["docs/**/*.md", "docs/**/*.png", "docs/**/*.jpg", "docs/**/*.jpeg", "docs/**/*.gif", "docs/**/*.svg", "docs/**/*.webp", "*.md"],
       "exclude": ["docs/wiki-starter/**", "docs/pty-submit-sweep.md", "docs/judgment-two-sided-qa.md"]
     },
     "render": {
       "drafts": false,
-      "inert": ["docs/**", "*.md"],
+      "inert": ["docs/**/*.md", "docs/**/*.png", "docs/**/*.jpg", "docs/**/*.jpeg", "docs/**/*.gif", "docs/**/*.svg", "docs/**/*.webp", "*.md"],
       "exclude": ["docs/wiki-starter/**", "docs/pty-submit-sweep.md", "docs/judgment-two-sided-qa.md"]
     }
   }

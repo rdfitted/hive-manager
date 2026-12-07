@@ -47,14 +47,24 @@ Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes
   (`git diff --no-renames --name-only HEAD^1 HEAD` on the merge commit) and outputs `run` and `unaffected`.
   The rules and their unit tests are in `scripts/ci-plan.mjs` and `scripts/ci-plan.test.mjs`. The
   per-suite settings (does the suite run on drafts, which paths are inert) are in `.github/ci-plan.json`.
-- **Unaffected still reports.** If every changed file is inert for the suite (it matches an `inert`
-  glob, now `docs/**` and root-level `*.md`, and no `exclude` glob), the suite's job still runs under
+- **Unaffected still reports.** If every change is inert for the suite, the suite's job still runs under
   its **existing check name**, skips its steps and reports success, with the reason in the job summary.
-  Frontend, macOS and Render Check do this on ubuntu in seconds. Rust Tests stays on Windows and skips
-  only the cargo steps: its Python gates always run, because the Reachability gate
-  (`tools/codegraph/codegraph_rs.py`) reads markdown and `docs/` across the whole repo, and a doc edit
-  can change its verdict. There are no workflow-level path filters, so no check is left pending, and no check is
-  renamed or removed. Only treat a path as inert if nothing compiles, embeds or reads it:
+  A change is inert only when **all** of these hold:
+  - it is an in-place edit of an existing regular file (`git diff --raw` status `M`, mode unchanged);
+  - its path matches an `inert` glob (now markdown and images under `docs/`, and root-level `*.md`; never code) and no `exclude` glob, and it is not under `.github/` or `scripts/ci-plan*`;
+  - every runner OS can check it out.
+
+  Adding, deleting or renaming a file always runs the suite: Rust tests resolve citations against the
+  tracked file list (`git ls-files`), so the file inventory itself is test input. So does a mode change,
+  a symlink or a gitlink.
+
+  For an unaffected diff, Frontend, macOS and Render Check report success from ubuntu in seconds.
+  Frontend's TypeScript Reachability step is advisory and never fails the job, so skipping it can't change
+  the result. Rust Tests stays on Windows and skips only the cargo steps: its Python gates always run,
+  because the Reachability gate (`tools/codegraph/codegraph_rs.py`) fails the job and reads markdown and
+  `docs/` across the whole repo, so a doc edit can change its verdict. There are no workflow-level path
+  filters, so no check is left pending, and no check is renamed or removed. Only treat a path as inert if
+  nothing compiles, embeds or reads it:
   - `roles/*.md` is embedded with `include_str!` and `tools/role-contracts/README.md` is read by a Rust
     test, which is why `*.md` covers the repo root only.
   - `docs/wiki-starter/**`, `docs/pty-submit-sweep.md` and `docs/judgment-two-sided-qa.md` are named by
@@ -81,6 +91,10 @@ Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes
 
 ### Working with it
 
+- CI tests the PR merged with the base **as it was when the run started**. A title or body edit no longer
+  reruns the suites, and GitHub never reruns them when the base advances. To test the merge candidate
+  against the latest base before merging, update the branch (`gh pr update-branch N`). That is a
+  `synchronize`, so the full suite runs. The push run on `main` tests the actual merge result.
 - Iterate in draft, where only the light suites run. Mark the PR ready when its head is the one you
   intend to merge. That starts the full suite.
 - **One push per review round.** When `review-gate` returns findings, put the PR back in draft

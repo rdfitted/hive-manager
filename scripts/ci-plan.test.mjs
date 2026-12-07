@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { globToRegExp, isInert, plan, validateConfig } from './ci-plan.mjs';
+import { globToRegExp, isInert, isPortablePath, parseRawDiff, plan, validateConfig } from './ci-plan.mjs';
 
 const config = JSON.parse(readFileSync(new URL('../.github/ci-plan.json', import.meta.url), 'utf8'));
 const pr = (overrides = {}, action = 'synchronize') => ({ action, pull_request: { draft: false, ...overrides } });
@@ -86,6 +86,47 @@ test('a docs path that Windows or macOS cannot check out gets the real runner', 
   assert.equal(decide({ event: pr(), changedFiles: ['docs/console.md', 'docs/a.b.md'] }).unaffected, true);
 });
 
+test('only an in-place edit of a regular file can be inert', () => {
+  const change = (status, oldMode, newMode, file = 'docs/render-check.md') => ({ path: file, status, oldMode, newMode });
+  assert.equal(decide({ event: pr(), changedFiles: [change('M', '100644', '100644')] }).unaffected, true);
+  for (const unsafe of [
+    change('A', '000000', '100644', 'docs/target/no_such_file_anywhere.rs'), // changes the tracked inventory
+    change('D', '100644', '000000'),
+    change('T', '100644', '120000'),
+    change('M', '100644', '100755'),
+    change('M', '120000', '120000'), // symlink
+    change('A', '000000', '160000', 'docs/example'), // gitlink
+  ]) {
+    assert.equal(decide({ event: pr(), changedFiles: [unsafe] }).unaffected, false, JSON.stringify(unsafe));
+  }
+});
+
+test('git diff --raw -z output is parsed per change and malformed output throws', () => {
+  const sha = 'a'.repeat(40);
+  const raw = `:100644 100644 ${sha} ${sha} M\0docs/a b.md\0:000000 160000 ${'0'.repeat(40)} ${sha} A\0docs/sub\0`;
+  assert.deepEqual(parseRawDiff(raw), [
+    { path: 'docs/a b.md', status: 'M', oldMode: '100644', newMode: '100644' },
+    { path: 'docs/sub', status: 'A', oldMode: '000000', newMode: '160000' },
+  ]);
+  assert.deepEqual(parseRawDiff(''), []);
+  assert.throws(() => parseRawDiff('docs/a.md\0'));
+});
+
+test('code under docs/ is never inert, and workflow or planner changes run everything whatever the config says', () => {
+  for (const file of ['docs/tool.mjs', 'docs/example.rs', 'docs/data.json']) {
+    assert.equal(decide({ event: pr(), changedFiles: [file] }).unaffected, false, file);
+  }
+  const permissive = { version: 1, suites: { rust: { drafts: false, inert: ['**'] } } };
+  for (const file of ['.github/workflows/rust-tests.yml', '.github/ci-plan.json', 'scripts/ci-plan.mjs', 'scripts/ci-plan.test.mjs']) {
+    assert.equal(decide({ config: permissive, event: pr(), changedFiles: [file] }).unaffected, false, file);
+  }
+  assert.equal(decide({ config: permissive, event: pr(), changedFiles: ['src/x.ts'] }).unaffected, true);
+});
+
+test('Windows console device names are not portable', () => {
+  for (const file of ['docs/CONOUT$.md', 'docs/conin$', 'docs/COM¹.md']) assert.equal(isPortablePath(file), false, file);
+});
+
 test('exclude globs are validated and override inert ones', () => {
   assert.throws(() => validateConfig({ version: 1, suites: { a: { drafts: true, inert: [], exclude: 'docs' } } }));
   assert.equal(isInert('docs/a.md', { inert: ['docs/**'], exclude: ['docs/a.md'] }), false);
@@ -129,13 +170,15 @@ test('no code names a file that the CI plan treats as inert', () => {
     for (let depth = 2; depth <= parts.length; depth += 1) needles.set(parts.slice(0, depth).join('/'), file);
   }
   const ownFiles = new Set(['.github/ci-plan.json', 'scripts/ci-plan.mjs', 'scripts/ci-plan.test.mjs']);
-  const code = files.filter((file) => /\.(rs|ts|js|mjs|cjs|py|svelte|json|toml|ya?ml|html|css)$/.test(file) &&
+  const code = files.filter((file) => /\.(rs|ts|js|mjs|cjs|py|svelte|json|toml|ya?ml|html|css|ps1|psm1|sh|bash)$/.test(file) &&
     !ownFiles.has(file) && !inertFiles.includes(file) && existsSync(path.join(root, file)));
   const hits = [];
   for (const file of code) {
     const lines = readFileSync(path.join(root, file), 'utf8').split('\n');
     lines.forEach((line, index) => {
-      if (/^\s*(\/\/|#|\*|\/\*)/.test(line)) return;
+      // `#` starts a comment only in hash-comment languages; in Rust it starts #[doc = include_str!(...)].
+      const comment = /\.(py|toml|ya?ml|ps1|psm1|sh|bash)$/.test(file) ? /^\s*#/ : /^\s*(\/\/(?!\/|!)|\*|\/\*)/;
+      if (comment.test(line)) return;
       for (const [needle, target] of needles) {
         if (line.includes(needle)) hits.push(`${file}:${index + 1} names ${needle} (inert: ${target})`);
       }
