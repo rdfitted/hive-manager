@@ -34,6 +34,9 @@ high_risk_paths:                     # a diff touching these hits a hard stop
   - "scripts/release/**"             # assembles and validates latest.json
   - "scripts/check.py"               # local gate evidence
   - "scripts/local-gate.json"
+  - ".github/ci-plan.json"           # which diffs skip which CI suites (#535)
+  - "scripts/ci-plan.mjs"            # decides whether each CI suite runs
+  - "scripts/ci-plan.test.mjs"       # drift guard: fails when code reads a file the plan treats as inert
   # version-only edits to src-tauri/tauri.conf.json are release bumps, not high-risk; any other change to that
   # file is (Ryan, 2026-11-26)
   - "src-tauri/tauri.conf.json"      # updater endpoint and pubkey, CSP, bundle targets, identifier

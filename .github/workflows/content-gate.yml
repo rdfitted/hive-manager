@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   content-gate:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    # Light suite: runs on draft PRs too, so iterating pushes get lint feedback (#535).
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: '22'
       - name: Test workflow tools
-        run: node --test scripts/content-gate.test.mjs scripts/install-workflows.test.mjs scripts/sync-workflows.test.mjs
+        run: node --test scripts/content-gate.test.mjs scripts/install-workflows.test.mjs scripts/sync-workflows.test.mjs scripts/ci-plan.test.mjs
       - name: Check generated workflow copies
         run: node scripts/sync-workflows.mjs --check
       - name: Scan workflow pack and starter
