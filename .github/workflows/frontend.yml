@@ -1,9 +1,9 @@
 name: Frontend Tests
 
 # CI cost controls (#535, CONTRIBUTING-CI.md "CI cost controls"): this is a light suite, so it also
-# runs on draft PRs. PR title/body edits skip it. A PR that only changes inert files
-# (.github/ci-plan.json) reports "Svelte check and vitest" as success without running it.
-# Pushes always run the full suite.
+# runs on draft PRs. PR title/body edits skip it. A PR that only changes files
+# that are inert per .github/ci-plan.json reports "Svelte check and vitest" as success without running it.
+# Its push trigger (push to main) always runs the full suite.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]

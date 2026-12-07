@@ -35,31 +35,47 @@ What any merge candidate is tested against doesn't change.
 | Draft PR: open or push | run | skipped | skipped |
 | Ready PR: `opened`, `synchronize`, `reopened`, `ready_for_review` | run | run | run |
 | PR title or body edited, base unchanged | Content Gate reruns (seconds); Frontend skipped | skipped | reruns |
-| PR base changed (`edited` with `changes.base`) | run | run | run |
-| Push to `main`/`staging`, tag, Release, dispatch | run | run | run |
+| PR base changed (`edited` with `changes.base`) | run | run (Render Check gained the `edited` trigger for this) | run |
+| A workflow's existing push trigger | full | full | full |
+
+The push triggers are unchanged: Content Gate and macOS Tests run on pushes to `main` and `staging`;
+Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes to `feat/**` only
+(it has never run on `main`). Release (tags, dispatch) and Smoke's dispatch are not gated.
 
 - **Plan job.** Each gated workflow starts with a `plan (<suite>)` job (ubuntu, seconds). It runs
   `node scripts/ci-plan.mjs --suite <suite>`, which reads the event and the PR's changed files
   (`git diff --no-renames --name-only HEAD^1 HEAD` on the merge commit) and outputs `run` and `unaffected`.
   The rules and their unit tests are in `scripts/ci-plan.mjs` and `scripts/ci-plan.test.mjs`. The
   per-suite settings (does the suite run on drafts, which paths are inert) are in `.github/ci-plan.json`.
-- **Unaffected still reports.** If every changed file matches the suite's inert globs (now `docs/**`
-  and root-level `*.md`), the suite's job still runs under its **existing check name**, on ubuntu,
-  skips its steps and reports success, with the reason in the job summary. There are no workflow-level
-  path filters, so no check is left pending, and no check is renamed or removed. Only list a path as
-  inert if nothing compiles, embeds or reads it in tests: `roles/*.md` is embedded with `include_str!`
-  and `tools/role-contracts/README.md` is read by a Rust test, which is why `*.md` covers the repo
-  root only.
+- **Unaffected still reports.** If every changed file is inert for the suite (it matches an `inert`
+  glob, now `docs/**` and root-level `*.md`, and no `exclude` glob), the suite's job still runs under
+  its **existing check name**, skips its steps and reports success, with the reason in the job summary.
+  Frontend, macOS and Render Check do this on ubuntu in seconds. Rust Tests stays on Windows and skips
+  only the cargo steps: its Python gates always run, because the Reachability gate
+  (`tools/codegraph/codegraph_rs.py`) reads markdown and `docs/` across the whole repo, and a doc edit
+  can change its verdict. There are no workflow-level path filters, so no check is left pending, and no check is
+  renamed or removed. Only treat a path as inert if nothing compiles, embeds or reads it:
+  - `roles/*.md` is embedded with `include_str!` and `tools/role-contracts/README.md` is read by a Rust
+    test, which is why `*.md` covers the repo root only.
+  - `docs/wiki-starter/**`, `docs/pty-submit-sweep.md` and `docs/judgment-two-sided-qa.md` are named by
+    Rust or Python tests, so they are in `exclude`.
+- **Drift guard.** `scripts/ci-plan.test.mjs` fails Content Gate if any non-comment line of code names an
+  inert file or one of its parent folders (for example `include_str!("../../../docs/x.md")` or
+  `repo.join("docs/wiki-starter")`). Add the path to `exclude`, or stop reading it. Root-level files are
+  only checked for `../NAME`. The heuristic can miss a path built at runtime, and the push run on `main`
+  is the backstop.
 - **Skipped never shadows a result.** A job skipped by `if:` posts a check under its literal name. The
   gated jobs are named `<existing name>${{ needs.plan.outputs.check_suffix }}`, and the suffix is
   always empty, so a running job reports the existing name. A skipped job's name is never evaluated, so
   it posts the raw template and can't hide an earlier failure on the same commit (`smoke.yml` already
   relies on this).
 - **Fails toward testing.** If the plan job fails, the gated jobs run the full suite. If the diff can't
-  be read or is empty, the suite runs too.
+  be read or is empty, the suite runs too. So does a path Windows or macOS can't check out (`:`, `?`,
+  a trailing dot, `con.md` and the like): the ubuntu stand-in would hide that failure.
 - **Concurrency.** Each workflow keeps a per-workflow, per-ref group that cancels superseded runs.
-  A title or body edit gets a group of its own, so it can't cancel a real run of the same commit.
-  Release has no group and is never cancelled.
+  In the four gated workflows, a title or body edit gets a group of its own, so it can't cancel a real
+  run of the same commit. Content Gate and Smoke keep their shared group: an edit still cancels and
+  reruns them, which takes seconds and always reports. Release has no group and is never cancelled.
 - **High risk.** `.github/ci-plan.json` and `scripts/ci-plan.mjs` are in `high_risk_paths`, like the
   workflows: changing them changes what CI tests.
 
@@ -78,13 +94,31 @@ What any merge candidate is tested against doesn't change.
 ### Rolling this out to another repo
 
 1. Copy `scripts/ci-plan.mjs`, its test and `.github/ci-plan.json`. Name one suite per gated workflow,
-   and keep the inert lists to paths nothing builds or tests.
-2. In each gated workflow, add the `plan` job, `needs: plan`, the job `if`, the `check_suffix` name,
-   the `runs-on` switch and a per-step `if: needs.plan.outputs.unaffected != 'true'`, exactly as in
-   `rust-tests.yml`. Keep `edited` in the PR types only if the workflow should rerun on a base change,
-   and use the edit-aware concurrency group.
+   start with inert lists of paths nothing builds or tests, and let the drift-guard test tell you
+   what to `exclude`. Run the test in a light workflow.
+2. In each gated workflow, follow `macos.yml`. Add:
+   - the `plan` job, `needs: plan` and the job `if`;
+   - the `check_suffix` name and the `runs-on` switch;
+   - a first "Suite unaffected by this diff" step with `shell: bash`, plus `working-directory:
+     ${{ github.workspace }}` when the job sets `defaults.run` (the stand-in has no checkout and may run
+     on another OS);
+   - `if: needs.plan.outputs.unaffected != 'true'` on every other step.
+
+   Any step whose result can change from a non-code file (a repo-wide text scan such as Reachability)
+   stays ungated, on the real runner, as in `rust-tests.yml`. Keep `edited` in the PR types, with the
+   edit-aware concurrency group, so a base change reruns the suite.
 3. Add both files to that repo's `high_risk_paths`. Don't touch rulesets: the existing check names keep
    reporting.
+4. **If the repo's ruleset requires these checks by name** (hive-manager's doesn't), verify one thing on
+   a ready test PR before relying on the pattern: after a body edit, the required check must still show
+   its earlier result, not "Expected". The edit run is a newer check suite for the same commit that
+   doesn't contain the required job (it is skipped under the template name). If GitHub evaluates only
+   the newest suite, drop `edited` from that repo's gated workflows instead. A retarget then gets no
+   new run, and the gate has to rerun CI by hand (close and reopen, or push).
+
+Known gaps, unchanged by this pilot: Render Check's `feat/**` push trigger still runs the full job on
+every push to such a branch, including while its PR is a draft. Moving macOS Tests off PRs (option 4
+in #535) was not done.
 
 ## Local job coverage
 

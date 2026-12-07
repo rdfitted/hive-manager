@@ -2,8 +2,8 @@ name: macOS Tests
 
 # CI cost controls (#535, CONTRIBUTING-CI.md "CI cost controls"): the plan job decides whether this
 # run tests anything. Draft PRs and PR title/body edits skip the suite. A PR that only changes
-# inert files (.github/ci-plan.json) reports "Svelte and Rust tests" as success without running it, on
-# ubuntu. Pushes always run the full suite.
+# files that are inert per .github/ci-plan.json reports "Svelte and Rust tests" as success without running it, on
+# ubuntu. Its push trigger (push to main/staging) always runs the full suite.
 on:
   push:
     branches: [main, staging]

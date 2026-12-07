@@ -2,8 +2,11 @@
 
     python scripts/ci_usage.py --since 2026-12-02 --until 2026-12-05 [--repo owner/name] [--json]
 
-Read-only; needs an authenticated GitHub CLI. Job-minutes are completed_at - started_at per job, unrounded;
-"weighted" multiplies by the private-repo runner rates (Linux 1, Windows 2, macOS 10).
+Read-only; needs an authenticated GitHub CLI. Job-minutes are completed_at - started_at per job, unrounded,
+over every attempt of each run; "weighted" multiplies by the private-repo runner rates (Linux 1, Windows 2,
+macOS 10). Runs are selected by creation time and PRs by merge time, so per-PR ratios are window averages:
+compare windows of similar length with several merged PRs each. A run counts as executed when at least one
+non-plan job ran (a gated run whose suite was skipped for a draft or a PR edit is not a rerun).
 """
 import argparse
 import collections
@@ -11,6 +14,7 @@ import datetime as dt
 import json
 import os
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 WEIGHT = {'linux': 1, 'windows': 2, 'macos': 10}
@@ -48,12 +52,15 @@ def collect(repo, since, until):
     runs = [json.loads(line) for line in lines.splitlines() if line.strip()]
 
     def jobs(run):
-        out = gh(['api', f'repos/{repo}/actions/runs/{run["id"]}/jobs?per_page=100', '--jq', '.jobs'])
-        return run['id'], json.loads(out or '[]')
+        out = gh(['api', f'repos/{repo}/actions/runs/{run["id"]}/jobs?per_page=100&filter=all',
+                   '--paginate', '--jq', '.jobs[]'])
+        return run['id'], [json.loads(line) for line in out.splitlines() if line.strip()]
 
     with ThreadPoolExecutor(8) as pool:
         by_run = dict(pool.map(jobs, runs))
-    merged = json.loads(gh(['pr', 'list', '--repo', repo, '--state', 'merged', '--limit', '200',
+    if len(runs) >= 1000:
+        print('warning: the runs API caps filtered listings at 1000 runs; use a shorter window', file=sys.stderr)
+    merged = json.loads(gh(['pr', 'list', '--repo', repo, '--state', 'merged', '--limit', '1000',
                             '--search', f'merged:{since}..{until}', '--json', 'number,headRefName']))
     return runs, by_run, merged
 
@@ -73,16 +80,23 @@ def summarize(runs, by_run, merged):
             mins[(kind, run['name'])] += m
             weighted[kind] += m * WEIGHT[runner_os(job)]
             if kind == 'pull_request' and run['name'] in HEAVY and job['name'] and not job['name'].startswith('plan'):
-                if job.get('conclusion') in ('success', 'failure', 'cancelled') and m > 0:
-                    # A heavy job on Linux is the unaffected stand-in that only reports success.
-                    (unaffected if runner_os(job) == 'linux' else full_suites)[run['name']] += 1
-    executed = collections.Counter((r['name'], r['head_sha']) for r in pr_runs if r['conclusion'] != 'skipped')
+                if job.get('conclusion') in ('success', 'failure', 'cancelled') and job.get('started_at'):
+                    # The ci-plan stand-in runs a step named "... unaffected by this diff" instead of the suite.
+                    stand_in = any('unaffected by this diff' in (step.get('name') or '') and
+                                   step.get('conclusion') == 'success' for step in job.get('steps') or [])
+                    (unaffected if stand_in else full_suites)[run['name']] += 1
+    def ran(run):
+        return any(job.get('conclusion') not in (None, 'skipped') and not job['name'].startswith('plan')
+                   for job in by_run.get(run['id'], []))
+
+    executed = collections.Counter((r['name'], r['head_sha']) for r in pr_runs if ran(r))
     reruns = sum(count - 1 for count in executed.values())
     pr_minutes = sum(v for (kind, _), v in mins.items() if kind == 'pull_request')
     return {
         'merged_prs': len(merged),
         'pr_runs_per_merged_pr': round(len(pr_runs) / prs, 1),
         'pr_run_conclusions': dict(conclusions),
+        'pr_runs_executed_per_merged_pr': round(sum(executed.values()) / prs, 1),
         'cancelled_per_merged_pr': round(conclusions.get('cancelled', 0) / prs, 1),
         'same_commit_reruns': reruns,
         'pr_job_minutes': round(pr_minutes),
@@ -98,8 +112,9 @@ def summarize(runs, by_run, merged):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--repo', default='rdfitted/hive-manager')
-    parser.add_argument('--since', required=True, help='YYYY-MM-DD (inclusive)')
-    parser.add_argument('--until', default=dt.date.today().isoformat(), help='YYYY-MM-DD (inclusive)')
+    parser.add_argument('--since', required=True, help='YYYY-MM-DD, UTC (inclusive)')
+    parser.add_argument('--until', default=dt.datetime.now(dt.timezone.utc).date().isoformat(),
+                        help='YYYY-MM-DD, UTC (inclusive; default: today in UTC)')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args()
     summary = summarize(*collect(args.repo, args.since, args.until))

@@ -1,12 +1,13 @@
 name: Render Check
 
 # CI cost controls (#535, CONTRIBUTING-CI.md "CI cost controls"): the plan job decides whether this
-# run tests anything. Draft PRs skip it (ready_for_review starts it). A PR that only changes inert
-# files (.github/ci-plan.json) reports "Isolated Windows WebView" as success without running it.
-# Pushes always run it.
+# run tests anything. Draft PRs and PR title/body edits skip it (ready_for_review and a base change
+# start it). A PR that only changes files
+# that are inert per .github/ci-plan.json reports "Isolated Windows WebView" as success without running it.
+# Its push trigger (push to feat/**) always runs it.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     branches: [main]
   push:
     branches: ["feat/**"]
@@ -15,7 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A title/body edit that leaves the base alone gets its own group, so it never cancels a real run of the same head.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && format('-edit-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:

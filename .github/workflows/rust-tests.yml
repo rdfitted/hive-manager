@@ -2,8 +2,9 @@ name: Rust Tests
 
 # CI cost controls (#535, CONTRIBUTING-CI.md "CI cost controls"): the plan job decides whether this
 # run tests anything. Draft PRs and PR title/body edits skip the suite. A PR that only changes
-# inert files (.github/ci-plan.json) reports "Cargo test" as success without running it. Pushes always
-# run the full suite.
+# files that are inert per .github/ci-plan.json skips only the cargo steps: the Python gates (vendored
+# tooling, the Reachability gate, which reads markdown across the repo, and the judgment tests) always run, on
+# the real Windows runner. Its push trigger (push to main) always runs the full suite.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -46,7 +47,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.run != 'false' }}
     # check_suffix is always empty. A skipped job posts this name unevaluated, so it never shadows "Cargo test".
     name: Cargo test${{ needs.plan.outputs.check_suffix }}
-    runs-on: ${{ needs.plan.outputs.unaffected == 'true' && 'ubuntu-latest' || 'windows-latest' }}
+    # Always Windows: the Python gates run even when the diff can't affect the Rust build.
+    runs-on: windows-latest
     timeout-minutes: 36
 
     defaults:
@@ -54,45 +56,39 @@ jobs:
         working-directory: src-tauri
 
     steps:
-      - name: Suite unaffected by this diff
+      - name: Cargo steps unaffected by this diff
         if: needs.plan.outputs.unaffected == 'true'
         shell: bash
         working-directory: ${{ github.workspace }}
         env:
           REASON: ${{ needs.plan.outputs.reason }}
-        run: echo "Not run, reported as success. $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: echo "Cargo steps not run; the Python gates still run. $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout
-        if: needs.plan.outputs.unaffected != 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
 
       - name: Setup Python
-        if: needs.plan.outputs.unaffected != 'true'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
 
       # Analyzer provenance and update policy: docs/reachability-gate.md
       - name: Verify vendored codegraph
-        if: needs.plan.outputs.unaffected != 'true'
         working-directory: ${{ github.workspace }}
         run: python tools/codegraph/verify_vendor.py
 
       # Reachability policy and rationale: docs/reachability-gate.md
       - name: Reachability
-        if: needs.plan.outputs.unaffected != 'true'
         working-directory: ${{ github.workspace }}
         run: python tools/codegraph/ci_gate.py --lang rs --root .
 
       - name: Verify vendored judgment tooling
-        if: needs.plan.outputs.unaffected != 'true'
         working-directory: ${{ github.workspace }}
         run: python tools/judgment/verify_vendor.py
 
       - name: Judgment tooling tests
-        if: needs.plan.outputs.unaffected != 'true'
         working-directory: ${{ github.workspace }}
         run: python -m unittest discover -s tools/judgment/tests -v
 

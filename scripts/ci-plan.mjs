@@ -3,7 +3,8 @@
 //   run         false skips the suite's job (draft PR for a heavy suite, or a PR title/body edit that
 //               leaves the base alone: that head was already tested). The job then posts no result
 //               under its real check name (see check_suffix below).
-//   unaffected  true when every file the PR changes is inert for the suite (.github/ci-plan.json).
+//   unaffected  true when every file the PR changes is inert for the suite (matches an "inert" glob and no
+//               "exclude" glob in .github/ci-plan.json).
 //               The job still runs under its real check name, skips its steps and reports success.
 // Pushes, tags and dispatches always get the full suite. Anything unexpected also falls back to the full
 // suite: an unreadable diff, an empty diff, or an error here (the workflow runs the suite when this job fails).
@@ -38,13 +39,31 @@ export function validateConfig(config) {
   if (config?.version !== 1 || typeof config.suites !== 'object' || config.suites === null) {
     throw new Error('ci-plan config: expected {"version": 1, "suites": {...}}');
   }
+  const badGlobs = (globs) => !Array.isArray(globs) ||
+    globs.some((glob) => typeof glob !== 'string' || !glob || glob.startsWith('/') || glob.includes('\\'));
   for (const [name, suite] of Object.entries(config.suites)) {
-    if (typeof suite.drafts !== 'boolean' || !Array.isArray(suite.inert) ||
-        suite.inert.some((glob) => typeof glob !== 'string' || !glob || glob.startsWith('/') || glob.includes('\\'))) {
-      throw new Error(`ci-plan config: suite ${name} needs "drafts" (boolean) and "inert" (relative globs)`);
+    if (typeof suite.drafts !== 'boolean' || badGlobs(suite.inert) || badGlobs(suite.exclude ?? [])) {
+      throw new Error(`ci-plan config: suite ${name} needs "drafts" (boolean), "inert" and optional "exclude" (relative globs)`);
     }
   }
   return config;
+}
+
+/**
+ * False for a path that may check out on Linux but not on Windows or macOS (reserved characters, a trailing dot
+ * or space, a reserved device name, control characters). An unaffected suite runs on ubuntu, so such a path must
+ * get the real runner instead of a stand-in.
+ */
+export function isPortablePath(file) {
+  return file.split('/').every((part) => part.length > 0 &&
+    !/[<>:"|?*\\\x00-\x1f]/.test(part) && !/[. ]$/.test(part) &&
+    !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i.test(part));
+}
+
+/** True when `file` can't change the suite's result: it matches an inert glob and no exclude glob. */
+export function isInert(file, settings) {
+  const matches = (globs) => (globs ?? []).some((glob) => globToRegExp(glob).test(file));
+  return isPortablePath(file) && matches(settings.inert) && !matches(settings.exclude);
 }
 
 /**
@@ -69,20 +88,23 @@ export function plan({ eventName, event, suite, config, changedFiles }) {
   if (!Array.isArray(changedFiles) || changedFiles.length === 0) {
     return full('changed files unknown or empty: full suite');
   }
-  const inert = settings.inert.map(globToRegExp);
-  const affecting = changedFiles.filter((file) => !inert.some((pattern) => pattern.test(file)));
-  if (affecting.length === 0 && inert.length > 0) {
+  const affecting = changedFiles.filter((file) => !isInert(file, settings));
+  if (affecting.length === 0) {
     return { run: true, unaffected: true,
-             reason: `all ${changedFiles.length} changed file(s) match this suite's inert paths (${settings.inert.join(', ')})` };
+             reason: `all ${changedFiles.length} changed file(s) match this suite's inert paths (${settings.inert.join(', ')}; ` +
+                     `except ${(settings.exclude ?? []).join(', ') || 'nothing'})` };
   }
   return full(`${affecting.length} changed file(s) can affect this suite, e.g. ${affecting.slice(0, 3).join(', ')}`);
 }
 
 /** The PR's changes relative to its base: the merge commit actions/checkout makes for pull_request runs, against its first parent. */
 export function readChangedFiles(cwd = REPO_ROOT) {
+  const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true };
   try {
-    const out = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'],
-      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    // Only a merge commit's first parent is the PR base. On any other checkout (a head SHA, say) HEAD^1 is just
+    // the previous commit, so give up and let the full suite run.
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', 'HEAD^2'], options);
+    const out = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD'], options);
     return out.split('\0').filter(Boolean);
   } catch {
     return null;
