@@ -135,6 +135,9 @@ export function parseRawDiff(out) {
     if (!header || !fields[i + 1]) throw new Error(`unexpected git diff --raw record: ${JSON.stringify(fields[i])}`);
     changes.push({ path: fields[i + 1], status: header[3], oldMode: header[1], newMode: header[2] });
   }
+  // A header without its path means truncated output: refuse rather than decide on part of the diff.
+  // Complete output is pairs of NUL-terminated fields, so splitting leaves an odd count ending in ''.
+  if (fields.length % 2 === 0 || fields[fields.length - 1] !== '') throw new Error('truncated git diff --raw output');
   return changes;
 }
 

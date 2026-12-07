@@ -44,7 +44,7 @@ Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes
 
 - **Plan job.** Each gated workflow starts with a `plan (<suite>)` job (ubuntu, seconds). It runs
   `node scripts/ci-plan.mjs --suite <suite>`, which reads the event and the PR's changed files
-  (`git diff --no-renames --name-only HEAD^1 HEAD` on the merge commit) and outputs `run` and `unaffected`.
+  (`git diff --raw --no-renames HEAD^1 HEAD` on GitHub's PR merge commit, whose second parent must be the PR head, or else the full suite runs) and outputs `run` and `unaffected`.
   The rules and their unit tests are in `scripts/ci-plan.mjs` and `scripts/ci-plan.test.mjs`. The
   per-suite settings (does the suite run on drafts, which paths are inert) are in `.github/ci-plan.json`.
 - **Unaffected still reports.** If every change is inert for the suite, the suite's job still runs under
@@ -86,8 +86,8 @@ Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes
   In the four gated workflows, a title or body edit gets a group of its own, so it can't cancel a real
   run of the same commit. Content Gate and Smoke keep their shared group: an edit still cancels and
   reruns them, which takes seconds and always reports. Release has no group and is never cancelled.
-- **High risk.** `.github/ci-plan.json` and `scripts/ci-plan.mjs` are in `high_risk_paths`, like the
-  workflows: changing them changes what CI tests.
+- **High risk.** `.github/ci-plan.json`, `scripts/ci-plan.mjs` and `scripts/ci-plan.test.mjs` are in
+  `high_risk_paths`, like the workflows: changing them changes what CI tests.
 
 ### Working with it
 
@@ -121,7 +121,8 @@ Frontend Tests, Rust Tests and Smoke on pushes to `main`; Render Check on pushes
    Any step whose result can change from a non-code file (a repo-wide text scan such as Reachability)
    stays ungated, on the real runner, as in `rust-tests.yml`. Keep `edited` in the PR types, with the
    edit-aware concurrency group, so a base change reruns the suite.
-3. Add both files to that repo's `high_risk_paths`. Don't touch rulesets: the existing check names keep
+3. Add all three files (`.github/ci-plan.json`, `scripts/ci-plan.mjs`, `scripts/ci-plan.test.mjs`) to that
+   repo's `high_risk_paths`. Don't touch rulesets: the existing check names keep
    reporting.
 4. **If the repo's ruleset requires these checks by name** (hive-manager's doesn't), verify one thing on
    a ready test PR before relying on the pattern: after a body edit, the required check must still show

@@ -110,6 +110,9 @@ test('git diff --raw -z output is parsed per change and malformed output throws'
   ]);
   assert.deepEqual(parseRawDiff(''), []);
   assert.throws(() => parseRawDiff('docs/a.md\0'));
+  // A trailing header with no path (truncated output) must not yield a partial, possibly inert, list.
+  assert.throws(() => parseRawDiff(`:100644 100644 ${sha} ${sha} M\0docs/a.md\0:100644 100644 ${sha} ${sha} M\0`));
+  assert.throws(() => parseRawDiff(`:100644 100644 ${sha} ${sha} M\0docs/a.md`));
 });
 
 test('code under docs/ is never inert, and workflow or planner changes run everything whatever the config says', () => {
@@ -177,7 +180,10 @@ test('no code names a file that the CI plan treats as inert', () => {
     const lines = readFileSync(path.join(root, file), 'utf8').split('\n');
     lines.forEach((line, index) => {
       // `#` starts a comment only in hash-comment languages; in Rust it starts #[doc = include_str!(...)].
-      const comment = /\.(py|toml|ya?ml|ps1|psm1|sh|bash)$/.test(file) ? /^\s*#/ : /^\s*(\/\/(?!\/|!)|\*|\/\*)/;
+      const comment = /\.(py|toml|ya?ml|ps1|psm1|sh|bash)$/.test(file) ? /^\s*#/
+        // `*` only as a block-comment continuation ("* text"), never a Rust deref (`*include_bytes!`); `/* ... */`
+        // only when nothing follows the closing `*/` on that line, and never Rust doc blocks (`/**`, `/*!`).
+        : /^\s*(\/\/(?!\/|!)|\*(\s|\/|$)|\/\*(?![*!])(?!.*\*\/\s*\S))/;
       if (comment.test(line)) return;
       for (const [needle, target] of needles) {
         if (line.includes(needle)) hits.push(`${file}:${index + 1} names ${needle} (inert: ${target})`);

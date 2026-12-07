@@ -79,7 +79,7 @@ def summarize(runs, by_run, merged):
             m = minutes(job)
             mins[(kind, run['name'])] += m
             weighted[kind] += m * WEIGHT[runner_os(job)]
-            if kind == 'pull_request' and run['name'] in HEAVY and job['name'] and not job['name'].startswith('plan'):
+            if kind == 'pull_request' and run['name'] in HEAVY and job.get('name') and not job['name'].startswith('plan'):
                 if job.get('conclusion') in ('success', 'failure', 'cancelled', 'timed_out') and job.get('started_at'):
                     # The ci-plan stand-in runs a step named "... unaffected by this diff" instead of the suite.
                     stand_in = any('unaffected by this diff' in (step.get('name') or '') and
@@ -90,11 +90,16 @@ def summarize(runs, by_run, merged):
                    and not (job.get('name') or '').startswith('plan')
                    for job in by_run.get(run['id'], []))
 
-    # Each attempt of a run executes again (a "Re-run jobs" keeps the run id), so attempts count separately.
+    # A re-run keeps the run id, so count the attempts in which a non-plan job actually ran.
+    def executed_attempts(run):
+        return len({job.get('run_attempt') or 1 for job in by_run.get(run['id'], [])
+                    if job.get('started_at') and job.get('conclusion') not in (None, 'skipped')
+                    and not (job.get('name') or '').startswith('plan')})
+
     executed = collections.Counter()
     for run in pr_runs:
         if ran(run):
-            executed[(run['name'], run['head_sha'])] += run.get('run_attempt') or 1
+            executed[(run['name'], run['head_sha'])] += executed_attempts(run)
     reruns = sum(count - 1 for count in executed.values())
     pr_minutes = sum(v for (kind, _), v in mins.items() if kind == 'pull_request')
     return {
