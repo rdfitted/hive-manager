@@ -9,6 +9,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, edited]
     branches:
       - main
+      - ci-pilot/proof-base  # THROWAWAY proof harness for #537, never merged
   push:
     branches: [main]
 
