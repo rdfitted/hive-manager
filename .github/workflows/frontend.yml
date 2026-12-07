@@ -1,5 +1,9 @@
 name: Frontend Tests
 
+# CI cost controls (#535, CONTRIBUTING-CI.md "CI cost controls"): this is a light suite, so it also
+# runs on draft PRs. PR title/body edits skip it. A PR that only changes inert files
+# (.github/ci-plan.json) reports "Svelte check and vitest" as success without running it.
+# Pushes always run the full suite.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
@@ -12,50 +16,89 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A title/body edit that leaves the base alone gets its own group, so it never cancels a real run of the same head.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && format('-edit-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: plan (frontend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      unaffected: ${{ steps.plan.outputs.unaffected }}
+      reason: ${{ steps.plan.outputs.reason }}
+      check_suffix: ${{ steps.plan.outputs.check_suffix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Plan
+        id: plan
+        run: node scripts/ci-plan.mjs --suite frontend
+
   frontend-test:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    name: Svelte check and vitest
-    runs-on: windows-latest
+    needs: plan
+    # If the plan job fails, run the full suite rather than skip it.
+    if: ${{ !cancelled() && needs.plan.outputs.run != 'false' }}
+    # check_suffix is always empty. A skipped job posts this name unevaluated, so it never shadows the real check.
+    name: Svelte check and vitest${{ needs.plan.outputs.check_suffix }}
+    runs-on: ${{ needs.plan.outputs.unaffected == 'true' && 'ubuntu-latest' || 'windows-latest' }}
     timeout-minutes: 15
 
     steps:
+      - name: Suite unaffected by this diff
+        if: needs.plan.outputs.unaffected == 'true'
+        shell: bash
+        env:
+          REASON: ${{ needs.plan.outputs.reason }}
+        run: echo "Not run, reported as success. $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout
+        if: needs.plan.outputs.unaffected != 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
 
       - name: Setup Python
+        if: needs.plan.outputs.unaffected != 'true'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
 
       - name: Slop-check skill tests
+        if: needs.plan.outputs.unaffected != 'true'
         run: python -I -m unittest discover -s workflow-pack/skills/slop-check/tests
 
       - name: Maintain-check skill tests
+        if: needs.plan.outputs.unaffected != 'true'
         run: python -I -m unittest discover -s workflow-pack/skills/maintain-check/tests
 
       # Advisory: codegraph does not parse .svelte; baseline is 65 .svelte vs 69 .ts,
       # and all 3/3 uncapped `certain` findings are false positives.
       # Policy and promotion criteria: docs/reachability-gate.md
       - name: Reachability (advisory)
+        if: needs.plan.outputs.unaffected != 'true'
         run: python tools/codegraph/ci_gate.py --lang ts --root . --advisory
 
       - name: Setup Node
+        if: needs.plan.outputs.unaffected != 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 20
           cache: npm
 
       - name: Install dependencies
+        if: needs.plan.outputs.unaffected != 'true'
         run: npm ci
 
       - name: Svelte check
+        if: needs.plan.outputs.unaffected != 'true'
         run: npm run check
 
       - name: Vitest
+        if: needs.plan.outputs.unaffected != 'true'
         run: npm test

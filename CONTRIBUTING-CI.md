@@ -23,6 +23,68 @@ The attestation is audit evidence, not an independent security boundary. A PR
 comment cannot replace required GitHub checks. Each head/base update requires
 a fresh gate. Keep GitHub checks on ready_for_review and synchronize; preserve
 existing integration push checks. Do not cancel deployments or release jobs.
+Draft PRs run only the light suites; see "CI cost controls" below.
+
+## CI cost controls (pilot, #535)
+
+The full suite runs on the commit that is about to merge, not on every commit or PR edit on the way.
+What any merge candidate is tested against doesn't change.
+
+| Event | Content Gate, Frontend Tests (light) | Rust Tests, macOS Tests, Render Check (heavy) | Smoke |
+|---|---|---|---|
+| Draft PR: open or push | run | skipped | skipped |
+| Ready PR: `opened`, `synchronize`, `reopened`, `ready_for_review` | run | run | run |
+| PR title or body edited, base unchanged | Content Gate reruns (seconds); Frontend skipped | skipped | reruns |
+| PR base changed (`edited` with `changes.base`) | run | run | run |
+| Push to `main`/`staging`, tag, Release, dispatch | run | run | run |
+
+- **Plan job.** Each gated workflow starts with a `plan (<suite>)` job (ubuntu, seconds). It runs
+  `node scripts/ci-plan.mjs --suite <suite>`, which reads the event and the PR's changed files
+  (`git diff --no-renames --name-only HEAD^1 HEAD` on the merge commit) and outputs `run` and `unaffected`.
+  The rules and their unit tests are in `scripts/ci-plan.mjs` and `scripts/ci-plan.test.mjs`. The
+  per-suite settings (does the suite run on drafts, which paths are inert) are in `.github/ci-plan.json`.
+- **Unaffected still reports.** If every changed file matches the suite's inert globs (now `docs/**`
+  and root-level `*.md`), the suite's job still runs under its **existing check name**, on ubuntu,
+  skips its steps and reports success, with the reason in the job summary. There are no workflow-level
+  path filters, so no check is left pending, and no check is renamed or removed. Only list a path as
+  inert if nothing compiles, embeds or reads it in tests: `roles/*.md` is embedded with `include_str!`
+  and `tools/role-contracts/README.md` is read by a Rust test, which is why `*.md` covers the repo
+  root only.
+- **Skipped never shadows a result.** A job skipped by `if:` posts a check under its literal name. The
+  gated jobs are named `<existing name>${{ needs.plan.outputs.check_suffix }}`, and the suffix is
+  always empty, so a running job reports the existing name. A skipped job's name is never evaluated, so
+  it posts the raw template and can't hide an earlier failure on the same commit (`smoke.yml` already
+  relies on this).
+- **Fails toward testing.** If the plan job fails, the gated jobs run the full suite. If the diff can't
+  be read or is empty, the suite runs too.
+- **Concurrency.** Each workflow keeps a per-workflow, per-ref group that cancels superseded runs.
+  A title or body edit gets a group of its own, so it can't cancel a real run of the same commit.
+  Release has no group and is never cancelled.
+- **High risk.** `.github/ci-plan.json` and `scripts/ci-plan.mjs` are in `high_risk_paths`, like the
+  workflows: changing them changes what CI tests.
+
+### Working with it
+
+- Iterate in draft, where only the light suites run. Mark the PR ready when its head is the one you
+  intend to merge. That starts the full suite.
+- **One push per review round.** When `review-gate` returns findings, put the PR back in draft
+  (`gh pr ready --undo N`), fix every finding of the round, push once, then `gh pr ready N`. That is one
+  full suite per round, not one per finding.
+- Record gate evidence, review summaries and status in **PR comments**, not PR body edits. Body edits
+  no longer rerun the heavy suites, but they still rerun Content Gate and Smoke.
+- Measure it: `python scripts/ci_usage.py --since YYYY-MM-DD [--until YYYY-MM-DD]` prints runs,
+  job-minutes and full suites per merged PR for the window. Compare it with the #535 baseline.
+
+### Rolling this out to another repo
+
+1. Copy `scripts/ci-plan.mjs`, its test and `.github/ci-plan.json`. Name one suite per gated workflow,
+   and keep the inert lists to paths nothing builds or tests.
+2. In each gated workflow, add the `plan` job, `needs: plan`, the job `if`, the `check_suffix` name,
+   the `runs-on` switch and a per-step `if: needs.plan.outputs.unaffected != 'true'`, exactly as in
+   `rust-tests.yml`. Keep `edited` in the PR types only if the workflow should rerun on a base change,
+   and use the edit-aware concurrency group.
+3. Add both files to that repo's `high_risk_paths`. Don't touch rulesets: the existing check names keep
+   reporting.
 
 ## Local job coverage
 

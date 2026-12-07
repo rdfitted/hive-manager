@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "_comment": "Read by scripts/ci-plan.mjs (#535). drafts: run the suite on draft PRs. inert: globs for files that cannot change the suite's result; a PR whose every changed file matches skips the suite's steps and reports success under the same check name. Keep inert lists to files nothing compiles, embeds or reads in tests (roles/*.md and tools/**/README.md are embedded or read, so *.md is root-only).",
+  "suites": {
+    "frontend": { "drafts": true, "inert": ["docs/**", "*.md"] },
+    "rust": { "drafts": false, "inert": ["docs/**", "*.md"] },
+    "macos": { "drafts": false, "inert": ["docs/**", "*.md"] },
+    "render": { "drafts": false, "inert": ["docs/**", "*.md"] }
+  }
+}
