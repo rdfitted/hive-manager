@@ -232,3 +232,5 @@ under the unchanged credential scrubber.
 - **Slow first launch or build:** wait for build completion and the driver's
   readiness checks. Inspect `build.log` or the report's failure URL, ready state,
   and text. Do not start a second debug app to test readiness.
+
+<!-- #537 docs-only proof harness; never merged -->

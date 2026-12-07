@@ -210,3 +210,5 @@ MIT License - see [LICENSE](LICENSE) for details.
 ## Acknowledgments
 
 Built with [Tauri](https://tauri.app/), [SvelteKit](https://kit.svelte.dev/), and [xterm.js](https://xtermjs.org/).
+
+<!-- #537 docs-only proof harness -->
