@@ -153,10 +153,59 @@ test('config is validated and unknown suites fail loudly', () => {
   for (const name of ['frontend', 'rust', 'macos', 'render']) assert.ok(config.suites[name], name);
 });
 
+// The lines of a code file that the drift guard scans, as [line number, text]. Only comment lines are dropped:
+// `#` lines in hash-comment languages (in Rust `#` starts #[doc = include_str!(...)]), `//` lines, and plain
+// `/* ... */` blocks. Everything else is scanned, which errs toward running the suite: strings and docstrings,
+// Rust doc comments (`///`, `//!`, `/**`, `/*!`, which can hold doctests), code after a closing `*/`, and any
+// line that merely starts with `*` (`* include_bytes!(...)` is a valid Rust deref).
+function scannedLines(file, text) {
+  const hashComments = /\.(py|toml|ya?ml|ps1|psm1|sh|bash)$/.test(file);
+  const kept = [];
+  let inBlock = false;
+  text.split('\n').forEach((line, index) => {
+    if (hashComments) {
+      if (/^\s*#/.test(line)) return;
+    } else if (inBlock) {
+      const end = line.indexOf('*/');
+      if (end === -1) return;
+      inBlock = false;
+      if (!line.slice(end + 2).trim()) return;
+    } else if (/^\s*\/\/(?!\/|!)/.test(line)) {
+      return;
+    } else if (/^\s*\/\*(?![*!])/.test(line)) {
+      const end = line.indexOf('*/', line.indexOf('/*') + 2);
+      if (end === -1) { inBlock = true; return; }
+      if (!line.slice(end + 2).trim()) return;
+    }
+    kept.push([index + 1, line]);
+  });
+  return kept;
+}
+
+test('the drift guard drops only comment lines', () => {
+  const rust = [
+    '// docs/a.md',                                   // 1 dropped
+    '/// docs/b.md',                                  // 2 scanned: doc comment
+    '/* docs/c.md */',                                // 3 dropped
+    '/* start',                                       // 4 dropped
+    '   * docs/d.md',                                 // 5 dropped: inside a block
+    ' */ let x = include_str!("docs/e.md");',         // 6 scanned: code after */
+    '    * include_bytes!("../docs/f.png")',          // 7 scanned: deref
+    '    *include_bytes!("../docs/g.png")',           // 8 scanned
+    '/** docs/h.md',                                  // 9 scanned: doc block
+    ' * docs/i.md',                                   // 10 scanned
+    ' */',                                            // 11 scanned (harmless)
+    '#[doc = include_str!("../docs/j.md")]',          // 12 scanned: Rust attribute
+    '/* x */ include_str!("docs/k.md")',              // 13 scanned
+  ].join('\n');
+  assert.deepEqual(scannedLines('src/lib.rs', rust).map(([n]) => n), [2, 6, 7, 8, 9, 10, 11, 12, 13]);
+  assert.deepEqual(scannedLines('tool.py', '# docs/a.md\nopen("docs/b.md")').map(([n]) => n), [2]);
+});
+
 // Drift guard: a file the config calls inert must not be named by code. It catches include_str!("../../../docs/x.md"),
-// repo.join("docs/wiki-starter") and the like. Comment-only lines are ignored; anything else (docstrings,
-// strings) counts, which errs toward running the suite. Root-level files are checked for ../NAME only, because
-// their bare names (README.md) are common fixture names in temp repos. The push run on main stays the backstop.
+// repo.join("docs/wiki-starter") and the like; scannedLines() says which lines count. Root-level files are checked
+// for ../NAME only, because their bare names (README.md) are common fixture names in temp repos. The push run on
+// main stays the backstop.
 test('no code names a file that the CI plan treats as inert', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8', windowsHide: true })
@@ -177,18 +226,11 @@ test('no code names a file that the CI plan treats as inert', () => {
     !ownFiles.has(file) && !inertFiles.includes(file) && existsSync(path.join(root, file)));
   const hits = [];
   for (const file of code) {
-    const lines = readFileSync(path.join(root, file), 'utf8').split('\n');
-    lines.forEach((line, index) => {
-      // `#` starts a comment only in hash-comment languages; in Rust it starts #[doc = include_str!(...)].
-      const comment = /\.(py|toml|ya?ml|ps1|psm1|sh|bash)$/.test(file) ? /^\s*#/
-        // `*` only as a block-comment continuation ("* text"), never a Rust deref (`*include_bytes!`); `/* ... */`
-        // only when nothing follows the closing `*/` on that line, and never Rust doc blocks (`/**`, `/*!`).
-        : /^\s*(\/\/(?!\/|!)|\*(\s|\/|$)|\/\*(?![*!])(?!.*\*\/\s*\S))/;
-      if (comment.test(line)) return;
+    for (const [lineNumber, line] of scannedLines(file, readFileSync(path.join(root, file), 'utf8'))) {
       for (const [needle, target] of needles) {
-        if (line.includes(needle)) hits.push(`${file}:${index + 1} names ${needle} (inert: ${target})`);
+        if (line.includes(needle)) hits.push(`${file}:${lineNumber} names ${needle} (inert: ${target})`);
       }
-    });
+    }
   }
   assert.deepEqual(hits, [], 'Add these paths to the suites\' "exclude" in .github/ci-plan.json, or stop reading them');
 });
