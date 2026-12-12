@@ -42,7 +42,8 @@ class ReplayIsolationTests(unittest.TestCase):
                     return b"Job succeeded"
                 raise AssertionError(args)
 
-            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
+            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                    patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
                     patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
                     patch.object(gate, "ensure_disk_space"), \
@@ -125,7 +126,8 @@ class ArtifactPortTests(unittest.TestCase):
                 raise AssertionError(args)
 
             free_port = patch.object(gate, "free_port", side_effect=ports) if ports else patch.object(gate, "free_port", wraps=gate.free_port)
-            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
+            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                    patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
                     patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
                     patch.object(gate, "ensure_disk_space"), \

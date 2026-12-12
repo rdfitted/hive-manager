@@ -39,43 +39,70 @@ def process_options(cwd):
 
 def _terminate_process_tree(proc):
     """Stop a subprocess and its entire process tree so no child holds workspace files open."""
+    prev_signals = {}
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, 'SIGBREAK'):
+        sigs.append(signal.SIGBREAK)
+    for sig in sigs:
+        try:
+            prev_signals[sig] = signal.getsignal(sig)
+            signal.signal(sig, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
     try:
-        if proc.poll() is not None:
-            return
         if os.name == 'nt':
-            subprocess.run(
-                ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-                **process_options(ROOT),
-                timeout=10,
-            )
+            if proc.poll() is None:
+                try:
+                    subprocess.run(
+                        ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                        **process_options(ROOT),
+                        timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
         else:
+            # Always signal the entire POSIX process group even if the leader already exited
+            # while descendants still hold files or inherited pipes open.
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return
-            try:
-                proc.wait(timeout=3)
-                return
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    return
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+            except (ProcessLookupError, OSError):
                 pass
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(proc.pid, 0)
+                except (ProcessLookupError, OSError):
+                    break
+                time.sleep(0.05)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    finally:
+        for sig, prev in prev_signals.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
 
 def _terminate_active_children():
     for proc in list(_ACTIVE_CHILDREN):
         _terminate_process_tree(proc)
+        if proc.poll() is not None:
+            _ACTIVE_CHILDREN.discard(proc)
 
 
 def run(args, cwd=ROOT):
@@ -87,7 +114,8 @@ def run(args, cwd=ROOT):
         _terminate_process_tree(proc)
         raise
     finally:
-        _ACTIVE_CHILDREN.discard(proc)
+        if proc.poll() is not None:
+            _ACTIVE_CHILDREN.discard(proc)
     if proc.returncode:
         raise RuntimeError(f'{args[0]} failed ({proc.returncode}); no attestation written.\n'
                            + (output or b'').decode('utf-8', errors='replace'))
@@ -102,8 +130,9 @@ def _handle_remove_readonly(func, path, exc_info):
             parent = os.path.dirname(path)
             if parent and os.path.isdir(parent):
                 os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
-        func(path)
-    except OSError:
+        if func is not os.open:
+            func(path)
+    except (OSError, TypeError):
         pass
 
 
@@ -197,7 +226,11 @@ def run_janitor():
         return False
     script, cmd = entry
     print(f'Low disk space detected; running janitor: {script}', flush=True)
-    proc = subprocess.run(cmd, **process_options(ROOT))
+    try:
+        proc = subprocess.run(cmd, **process_options(ROOT), timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'Warning: janitor failed ({exc}); continuing to disk check.', file=sys.stderr, flush=True)
+        return False
     if proc.stdout:
         print(proc.stdout.decode('utf-8', errors='replace').strip(), flush=True)
     return proc.returncode == 0
@@ -293,12 +326,15 @@ def managed_gate_dir(parent=None):
                 signal.signal(sig, signal.SIG_IGN)
             except (ValueError, OSError):
                 pass
-        removed = cleanup()
-        for sig, prev in prev_handlers.items():
-            try:
-                signal.signal(sig, prev)
-            except (ValueError, OSError):
-                pass
+        removed = False
+        try:
+            removed = cleanup()
+        finally:
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
         if removed:
             atexit.unregister(cleanup)
 
