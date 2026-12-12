@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -52,22 +53,35 @@ def _terminate_process_tree(proc):
     try:
         if os.name == 'nt':
             if proc.poll() is None:
+                # First try graceful termination (no /F) so tools like act can stop/remove
+                # Docker containers before forced process-tree kill.
                 try:
                     subprocess.run(
-                        ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                        ['taskkill', '/PID', str(proc.pid), '/T'],
                         **process_options(ROOT),
-                        timeout=10,
+                        timeout=5,
                     )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
                 try:
-                    proc.wait(timeout=3)
+                    proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     try:
-                        proc.kill()
-                        proc.wait(timeout=3)
+                        subprocess.run(
+                            ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                            **process_options(ROOT),
+                            timeout=10,
+                        )
                     except (OSError, subprocess.TimeoutExpired):
                         pass
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
         else:
             # Always signal the entire POSIX process group even if the leader already exited
             # while descendants still hold files or inherited pipes open.
@@ -76,16 +90,20 @@ def _terminate_process_tree(proc):
             except (ProcessLookupError, OSError):
                 pass
             deadline = time.monotonic() + 3.0
+            alive = True
             while time.monotonic() < deadline:
+                proc.poll()
                 try:
                     os.killpg(proc.pid, 0)
                 except (ProcessLookupError, OSError):
+                    alive = False
                     break
                 time.sleep(0.05)
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, OSError):
-                pass
+            if alive:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
             try:
                 proc.wait(timeout=3)
             except (OSError, subprocess.TimeoutExpired):
@@ -108,24 +126,51 @@ def _terminate_active_children():
 def run(args, cwd=ROOT):
     proc = subprocess.Popen(args, **process_options(cwd))
     _ACTIVE_CHILDREN.add(proc)
+    chunks = []
+
+    def _drain():
+        if proc.stdout is None:
+            return
+        try:
+            while True:
+                data = proc.stdout.read(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
     try:
-        output, _ = proc.communicate()
+        # Poll with a short timeout so Windows console interrupts wake the main thread promptly
+        # instead of blocking inside an uninterruptible anonymous-pipe read.
+        while proc.poll() is None:
+            reader.join(timeout=0.1)
+        reader.join(timeout=5.0)
     except BaseException:
         _terminate_process_tree(proc)
         raise
     finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if proc.poll() is not None:
             _ACTIVE_CHILDREN.discard(proc)
+    output = b''.join(chunks)
     if proc.returncode:
         raise RuntimeError(f'{args[0]} failed ({proc.returncode}); no attestation written.\n'
-                           + (output or b'').decode('utf-8', errors='replace'))
-    return output or b''
+                           + output.decode('utf-8', errors='replace'))
+    return output
 
 
 def _handle_remove_readonly(func, path, exc_info):
     try:
-        mode = stat.S_IRWXU if os.path.isdir(path) else (stat.S_IWRITE | stat.S_IREAD)
-        os.chmod(path, mode)
+        if not os.path.islink(path):
+            mode = stat.S_IRWXU if os.path.isdir(path) else (stat.S_IWRITE | stat.S_IREAD)
+            os.chmod(path, mode)
         if os.name != 'nt':
             parent = os.path.dirname(path)
             if parent and os.path.isdir(parent):
