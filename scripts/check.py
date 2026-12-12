@@ -1,19 +1,27 @@
 """Replay the committed credential-free GitHub gate; attest only a clean PR head."""
 import argparse
+import atexit
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIND_ERRORS = ('only one usage of each socket address', 'address already in use',
                'forbidden by its access permissions')
+DEFAULT_MIN_FREE_GB = 20.0
+DEFAULT_HARD_MIN_FREE_GB = 10.0
+_ACTIVE_CHILDREN = set()
 
 
 def process_options(cwd):
@@ -27,12 +35,226 @@ def process_options(cwd):
     return options
 
 
+def _terminate_active_children():
+    for proc in list(_ACTIVE_CHILDREN):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+        except OSError:
+            pass
+
+
 def run(args, cwd=ROOT):
-    result = subprocess.run(args, **process_options(cwd))
-    if result.returncode:
-        raise RuntimeError(f'{args[0]} failed ({result.returncode}); no attestation written.\n'
-                           + result.stdout.decode('utf-8', errors='replace'))
-    return result.stdout
+    proc = subprocess.Popen(args, **process_options(cwd))
+    _ACTIVE_CHILDREN.add(proc)
+    try:
+        output, _ = proc.communicate()
+    except BaseException:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+        except OSError:
+            pass
+        raise
+    finally:
+        _ACTIVE_CHILDREN.discard(proc)
+    if proc.returncode:
+        raise RuntimeError(f'{args[0]} failed ({proc.returncode}); no attestation written.\n'
+                           + (output or b'').decode('utf-8', errors='replace'))
+    return output or b''
+
+
+def _handle_remove_readonly(func, path, exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def robust_rmtree(path, retries=3):
+    """Remove a gate temp directory cleanly on Windows (handles read-only .git packfiles)."""
+    target = Path(path)
+    if not target.exists():
+        return True
+    for attempt in range(retries + 1):
+        try:
+            shutil.rmtree(target, onexc=_handle_remove_readonly)
+            if not target.exists():
+                return True
+        except OSError:
+            pass
+        if attempt < retries:
+            time.sleep(0.25)
+    return not target.exists()
+
+
+def gate_temp_parent():
+    """Return configured parent dir for local-gate-* workspaces, or None for system temp."""
+    explicit = os.environ.get('LOCAL_GATE_TEMP_DIR', '').strip()
+    if explicit:
+        parent = Path(explicit)
+        parent.mkdir(parents=True, exist_ok=True)
+        return parent
+    scratch = os.environ.get('AGENT_SCRATCH_DIR', '').strip()
+    if scratch:
+        parent = Path(scratch) / 'local-gate'
+        parent.mkdir(parents=True, exist_ok=True)
+        return parent
+    return None
+
+
+def act_cache_args():
+    """Return act cache path flags when scratch/cache env vars are configured."""
+    args = []
+    scratch = os.environ.get('AGENT_SCRATCH_DIR', '').strip()
+    action_cache = os.environ.get('ACT_ACTION_CACHE_DIR', '').strip()
+    if not action_cache and scratch:
+        action_cache = str(Path(scratch) / 'act-cache' / 'actions')
+    if action_cache:
+        Path(action_cache).mkdir(parents=True, exist_ok=True)
+        args.extend(['--action-cache-path', action_cache])
+
+    cache_server = os.environ.get('ACT_CACHE_SERVER_DIR', '').strip()
+    if not cache_server and scratch:
+        cache_server = str(Path(scratch) / 'act-cache' / 'cache')
+    if cache_server:
+        Path(cache_server).mkdir(parents=True, exist_ok=True)
+        args.extend(['--cache-server-path', cache_server])
+    return args
+
+
+def disk_free_bytes(path):
+    return shutil.disk_usage(path).free
+
+
+def _janitor_command():
+    override = os.environ.get('LOCAL_GATE_JANITOR_SCRIPT', '').strip()
+    if override:
+        script = Path(override)
+    elif os.name == 'nt':
+        script = Path.home() / 'scripts' / 'agent-janitor.py'
+    else:
+        return None
+    if not script.is_file():
+        return None
+    if script.suffix.lower() == '.py':
+        return [sys.executable, str(script), '--apply', '--fast', '--quiet']
+    if script.suffix.lower() == '.ps1' and os.name == 'nt':
+        return ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                '-WindowStyle', 'Hidden', '-File', str(script), '-Apply', '-Fast', '-Quiet']
+    return None
+
+
+def run_janitor():
+    cmd = _janitor_command()
+    if not cmd:
+        return False
+    print(f'Low disk space detected; running janitor: {cmd[1]}', flush=True)
+    proc = subprocess.run(cmd, **process_options(ROOT))
+    if proc.stdout:
+        print(proc.stdout.decode('utf-8', errors='replace').strip(), flush=True)
+    return proc.returncode == 0
+
+
+def ensure_disk_space(temp_parent=None):
+    """Guard against starting a gate on a nearly full disk.
+
+    If C: (or root on POSIX) has under 20 GB free, run the janitor first.
+    If free space is still under 10 GB (on C: or the gate temp drive), fail fast.
+    """
+    warn_gb = float(os.environ.get('LOCAL_GATE_MIN_FREE_GB', str(DEFAULT_MIN_FREE_GB)))
+    hard_gb = float(os.environ.get('LOCAL_GATE_HARD_MIN_FREE_GB', str(DEFAULT_HARD_MIN_FREE_GB)))
+    sys_drive = (os.environ.get('SystemDrive', 'C:') + '\\') if os.name == 'nt' else '/'
+
+    sys_free_gb = disk_free_bytes(sys_drive) / (1024 ** 3)
+    if sys_free_gb < warn_gb:
+        run_janitor()
+        sys_free_gb = disk_free_bytes(sys_drive) / (1024 ** 3)
+
+    if sys_free_gb < hard_gb:
+        raise SystemExit(
+            f'Refusing to start local gate: {sys_drive} has only {sys_free_gb:.1f} GB free '
+            f'(minimum {hard_gb:.0f} GB required after janitor). Free disk space and retry.'
+        )
+
+    if temp_parent is not None:
+        temp_free_gb = disk_free_bytes(temp_parent) / (1024 ** 3)
+        if temp_free_gb < hard_gb:
+            raise SystemExit(
+                f'Refusing to start local gate: {temp_parent} has only {temp_free_gb:.1f} GB free '
+                f'(minimum {hard_gb:.0f} GB required). Free disk space and retry.'
+            )
+
+
+@contextmanager
+def scoped_env(overrides):
+    previous = {k: os.environ.get(k) for k in overrides}
+    try:
+        for k, v in overrides.items():
+            os.environ[k] = v
+        yield
+    finally:
+        for k, old in previous.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old
+
+
+@contextmanager
+def managed_gate_dir(parent=None):
+    """Create a local-gate-* temp dir and delete it (plus act tarballs) on exit, error, or cancel."""
+    temp = Path(tempfile.mkdtemp(prefix='local-gate-', dir=str(parent) if parent else None))
+    cleaned = False
+
+    def cleanup():
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
+        _terminate_active_children()
+        robust_rmtree(temp)
+
+    atexit.register(cleanup)
+    prev_handlers = {}
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, 'SIGBREAK'):
+        signals.append(signal.SIGBREAK)
+
+    def _on_signal(signum, _frame):
+        cleanup()
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    for sig in signals:
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        yield temp
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        atexit.unregister(cleanup)
+        cleanup()
 
 
 def free_port():
@@ -81,10 +303,13 @@ def snapshot_checkout(temp, sha, base_sha, base_ref, repository):
     return snapshot
 
 
-def replay_jobs(jobs, temp, logs):
-    snapshot = temp / 'checkout'
+def replay_jobs(jobs, temp, logs, snapshot=None):
+    snapshot = snapshot if snapshot is not None else (temp / 'checkout')
     event = temp / 'event.json'
     empty = temp / 'empty'
+    act_tmp = temp / 'act-tmp'
+    act_tmp.mkdir(parents=True, exist_ok=True)
+    cache_args = act_cache_args()
     results = []
     for job in jobs:
         workflow = snapshot / job['workflow']
@@ -96,23 +321,28 @@ def replay_jobs(jobs, temp, logs):
                    '--artifact-server-path', str(temp / 'artifacts'),
                    '--container-architecture', 'linux/amd64',
                    '-P', 'ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-latest',
-                   '-P', 'ubuntu-24.04=ghcr.io/catthehacker/ubuntu:act-24.04']
+                   '-P', 'ubuntu-24.04=ghcr.io/catthehacker/ubuntu:act-24.04',
+                   *cache_args]
         print(f'Replaying {job["workflow"]}: {job["job"]}', flush=True)
-        # Own artifact-server port per replay; retry once if another process wins the bind race.
-        port, retry = free_port(), None
-        try:
-            output = run(command + ['--artifact-server-port', str(port)], cwd=snapshot)
-        except RuntimeError as error:
-            if not bind_failed(error, port):
-                raise
-            # Keep the failed attempt's output too: evidence must show a retry happened.
-            first = str(error).encode('utf-8')
-            first_sha = hashlib.sha256(first).hexdigest()
-            first_log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.attempt1-' + first_sha[:12] + '.log')
-            first_log.write_bytes(first)
-            retry = {'failed_attempt_port': port, 'failed_attempt_output_sha256': first_sha,
-                     'failed_attempt_log': str(first_log)}
-            output = run(command + ['--artifact-server-port', str(free_port())], cwd=snapshot)
+        # Route act's workspace tarballs (os.TempDir()) into act-tmp so they stay off C:
+        # and are always deleted with this run's temp directory.
+        tmp_str = str(act_tmp)
+        with scoped_env({'TEMP': tmp_str, 'TMP': tmp_str, 'TMPDIR': tmp_str}):
+            # Own artifact-server port per replay; retry once if another process wins the bind race.
+            port, retry = free_port(), None
+            try:
+                output = run(command + ['--artifact-server-port', str(port)], cwd=snapshot)
+            except RuntimeError as error:
+                if not bind_failed(error, port):
+                    raise
+                # Keep the failed attempt's output too: evidence must show a retry happened.
+                first = str(error).encode('utf-8')
+                first_sha = hashlib.sha256(first).hexdigest()
+                first_log = logs / (Path(job['workflow']).name + '-' + job['job'] + '.attempt1-' + first_sha[:12] + '.log')
+                first_log.write_bytes(first)
+                retry = {'failed_attempt_port': port, 'failed_attempt_output_sha256': first_sha,
+                         'failed_attempt_log': str(first_log)}
+                output = run(command + ['--artifact-server-port', str(free_port())], cwd=snapshot)
         # A zero exit with every job skipped is not evidence of a passing gate.
         if b'Job succeeded' not in output:
             raise RuntimeError('Replay did not report a successful job; no attestation written.')
@@ -136,20 +366,24 @@ def gate_executable():
     return str(Path(guard).resolve())
 
 
-def replay_with_gate(jobs, temp, logs, sha):
+def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
     guard = gate_executable()
     if guard is None:
         print('hive-guard gate unavailable; no heavy gate taken.', flush=True)
-        return replay_jobs(jobs, temp, logs)
+        return replay_jobs(jobs, temp, logs, snapshot=snapshot)
     print('Running the replay through the hive-guard heavy gate.', flush=True)
     command = [guard, 'gate', 'run', 'heavy', '--', sys.executable, str(Path(__file__).resolve()),
                '--replay-jobs', str(temp), sha]
     with subprocess.Popen(command, **process_options(ROOT)) as process:
-        while chunk := process.stdout.read1(65536):
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-        if process.wait():
-            raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
+        _ACTIVE_CHILDREN.add(process)
+        try:
+            while chunk := process.stdout.read1(65536):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            if process.wait():
+                raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
+        finally:
+            _ACTIVE_CHILDREN.discard(process)
     return json.loads((temp / 'replay-jobs.json').read_text(encoding='utf-8'))
 
 
@@ -195,6 +429,8 @@ def main(argv=None):
         raise SystemExit('The PR head must match the clean local HEAD in this repository.')
     if not config['jobs']:
         raise SystemExit('No credential-free local jobs configured; use the hosted gate.')
+    temp_parent = gate_temp_parent()
+    ensure_disk_space(temp_parent)
     evidence = {'sha': sha, 'base_sha': pr['base']['sha'], 'command':
                 f'python scripts/check.py --pr {args.pr}', 'jobs': [], 'hosted_only': config['hosted_only']}
     gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
@@ -209,16 +445,15 @@ def main(argv=None):
                  Path(os.environ.get('APPDATA', str(Path.home() / 'AppData/Roaming'))) / 'act/actrc']:
         if path.exists():
             raise SystemExit(f'Review/remove act configuration before replay: {path}')
-    with tempfile.TemporaryDirectory(prefix='local-gate-') as temp:
-        temp = Path(temp)
+    with managed_gate_dir(temp_parent) as temp:
         event = temp / 'event.json'
         local_pr = dict(pr, draft=False)
         event.write_text(json.dumps({'action': 'ready_for_review', 'number': args.pr,
                                      'pull_request': local_pr, 'repository': pr['base']['repo']}), encoding='utf-8')
         empty = temp / 'empty'
         empty.write_text('', encoding='utf-8')
-        snapshot_checkout(temp, sha, pr['base']['sha'], pr['base']['ref'], config['repository'])
-        evidence['jobs'] = replay_with_gate(config['jobs'], temp, logs, sha)
+        snapshot = snapshot_checkout(temp, sha, pr['base']['sha'], pr['base']['ref'], config['repository'])
+        evidence['jobs'] = replay_with_gate(config['jobs'], temp, logs, sha, snapshot=snapshot)
         if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha or run(['git', 'status', '--porcelain']).strip():
             raise SystemExit('The checkout changed during replay; no attestation written.')
         latest = json.loads(run(['gh', 'api', f'repos/{config["repository"]}/pulls/{args.pr}']))

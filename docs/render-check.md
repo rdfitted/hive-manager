@@ -29,8 +29,9 @@ source guard also checks that CI still includes the proof in its serial command.
 
 The command builds a debug executable with bundled frontend assets and the Tauri
 custom protocol. It does not use a Vite dev server or install the app. The build
-wrapper uses one Cargo job and a shared target under
-`%LOCALAPPDATA%\hive-manager-target\loop1`.
+wrapper uses one Cargo job and a shared target under `HIVE_MANAGER_TARGET_DIR`
+(when set, e.g. `D:\agent-scratch\cargo-target\hive-manager-loop1`), falling back
+to `%LOCALAPPDATA%\hive-manager-target\loop1`.
 
 The build receipt is `tools/render/out/build-state.json`. Reuse requires matching
 source/configuration input hashes, the expected executable path, and the executable

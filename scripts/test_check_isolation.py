@@ -43,8 +43,9 @@ class ReplayIsolationTests(unittest.TestCase):
                 raise AssertionError(args)
 
             with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
-                    patch.object(gate.shutil, "which", return_value="act"), \
+                    patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
+                    patch.object(gate, "ensure_disk_space"), \
                     patch.object(Path, "home", return_value=root), \
                     patch.object(sys, "argv", ["check.py", "--pr", "1"]):
                 gate.main()
@@ -124,7 +125,12 @@ class ArtifactPortTests(unittest.TestCase):
                 raise AssertionError(args)
 
             free_port = patch.object(gate, "free_port", side_effect=ports) if ports else patch.object(gate, "free_port", wraps=gate.free_port)
-            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run),                     patch.object(gate.shutil, "which", return_value="act"),                     patch.object(gate, "snapshot_checkout", return_value=root),                     patch.object(Path, "home", return_value=root),                     patch.object(sys, "argv", ["check.py", "--pr", "1"]), free_port:
+            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
+                    patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
+                    patch.object(gate, "snapshot_checkout", return_value=root), \
+                    patch.object(gate, "ensure_disk_space"), \
+                    patch.object(Path, "home", return_value=root), \
+                    patch.object(sys, "argv", ["check.py", "--pr", "1"]), free_port:
                 try:
                     gate.main()
                 finally:
@@ -174,6 +180,91 @@ class ArtifactPortTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.replay([RuntimeError(other), b"Job succeeded"], ports=[40001, 40002])
         self.assertEqual(len(self.replayed), 1)
+
+
+class DiskHygieneTests(unittest.TestCase):
+    """Local gate must stay off C:, clean up on failure/read-only files, and enforce low-disk guard."""
+
+    def test_managed_gate_dir_cleans_readonly_files_and_tarballs_on_failure(self):
+        import os, stat
+        created = []
+        with tempfile.TemporaryDirectory() as parent:
+            with self.assertRaises(RuntimeError):
+                with gate.managed_gate_dir(Path(parent)) as temp:
+                    created.append(temp)
+                    pack = temp / "checkout" / ".git" / "objects" / "pack"
+                    pack.mkdir(parents=True)
+                    ro = pack / "pack-test.pack"
+                    ro.write_bytes(b"packdata")
+                    os.chmod(ro, stat.S_IREAD)
+                    act_tmp = temp / "act-tmp"
+                    act_tmp.mkdir()
+                    (act_tmp / "act123456789").write_bytes(b"tarball")
+                    raise RuntimeError("simulated gate failure")
+            self.assertEqual(len(created), 1)
+            self.assertFalse(created[0].exists(), "gate temp dir must be deleted after failure")
+
+    def test_gate_temp_parent_and_act_cache_args_honor_env(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            env = {
+                "AGENT_SCRATCH_DIR": scratch,
+                "LOCAL_GATE_TEMP_DIR": "",
+                "ACT_ACTION_CACHE_DIR": "",
+                "ACT_CACHE_SERVER_DIR": "",
+            }
+            with patch.dict("os.environ", env, clear=False):
+                parent = gate.gate_temp_parent()
+                self.assertEqual(parent, Path(scratch) / "local-gate")
+                self.assertTrue(parent.is_dir())
+                cache_args = gate.act_cache_args()
+                self.assertIn("--action-cache-path", cache_args)
+                self.assertIn("--cache-server-path", cache_args)
+                self.assertEqual(
+                    Path(cache_args[cache_args.index("--action-cache-path") + 1]),
+                    Path(scratch) / "act-cache" / "actions",
+                )
+
+    def test_replay_routes_act_temp_into_gate_dir_and_restores_env(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            (temp_path / "checkout").mkdir()
+            (temp_path / "checkout" / "ci.yml").write_text("jobs: {}", encoding="utf-8")
+            (temp_path / "event.json").write_text("{}", encoding="utf-8")
+            (temp_path / "empty").write_text("", encoding="utf-8")
+            logs = temp_path / "logs"
+            logs.mkdir()
+            seen_temp = []
+            orig_temp = os.environ.get("TEMP")
+
+            def fake_run(args, cwd=None):
+                seen_temp.append(os.environ.get("TEMP"))
+                return b"Job succeeded"
+
+            with patch.object(gate, "run", side_effect=fake_run):
+                gate.replay_jobs([{"workflow": "ci.yml", "job": "test"}], temp_path, logs)
+            self.assertEqual(seen_temp, [str(temp_path / "act-tmp")])
+            self.assertEqual(os.environ.get("TEMP"), orig_temp)
+
+    def test_low_disk_guard_skips_janitor_above_20gb(self):
+        with patch.object(gate, "disk_free_bytes", return_value=25 * 1024 ** 3), \
+                patch.object(gate, "run_janitor") as janitor:
+            gate.ensure_disk_space()
+            janitor.assert_not_called()
+
+    def test_low_disk_guard_runs_janitor_under_20gb_and_passes_above_10gb(self):
+        with patch.object(gate, "disk_free_bytes", side_effect=[15 * 1024 ** 3, 22 * 1024 ** 3]), \
+                patch.object(gate, "run_janitor", return_value=True) as janitor:
+            gate.ensure_disk_space()
+            janitor.assert_called_once()
+
+    def test_low_disk_guard_fails_fast_under_10gb_after_janitor(self):
+        with patch.object(gate, "disk_free_bytes", side_effect=[8 * 1024 ** 3, 9 * 1024 ** 3]), \
+                patch.object(gate, "run_janitor", return_value=True) as janitor:
+            with self.assertRaises(SystemExit) as ctx:
+                gate.ensure_disk_space()
+            janitor.assert_called_once()
+            self.assertIn("Refusing to start local gate", str(ctx.exception))
 
 
 if __name__ == "__main__":

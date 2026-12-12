@@ -15,13 +15,42 @@
 
 use std::path::{Path, PathBuf};
 
+/// Root directory for Hive Manager's temporary files (Windows agent batch wrappers and
+/// per-agent CLI state stores).
+///
+/// Honors `HIVE_MANAGER_TEMP_DIR`, then `AGENT_SCRATCH_DIR/hive-manager`, falling back
+/// to `<system-temp>/hive-manager`. Isolated fixture instances always stay inside their
+/// own re-rooted `std::env::temp_dir()` so containment holds.
+pub fn hive_temp_root() -> PathBuf {
+    hive_temp_root_with(
+        crate::instance::is_isolated(),
+        |key| std::env::var_os(key),
+        std::env::temp_dir(),
+    )
+}
+
+fn hive_temp_root_with<F>(isolated: bool, mut env_lookup: F, fallback_temp: PathBuf) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if !isolated {
+        if let Some(dir) = env_lookup("HIVE_MANAGER_TEMP_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        if let Some(scratch) = env_lookup("AGENT_SCRATCH_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(scratch).join("hive-manager");
+        }
+    }
+    fallback_temp.join("hive-manager")
+}
+
 /// Root directory holding every per-agent CLI state store.
 ///
 /// Follows the same temp-dir convention the Windows batch writer already uses. These
 /// stores are regenerable caches, and keeping worker traffic out of the operator's real
 /// `~/.codex` is what stops that store from growing without bound.
 pub fn store_root() -> PathBuf {
-    std::env::temp_dir().join("hive-manager").join("cli-state")
+    hive_temp_root().join("cli-state")
 }
 
 /// Restrict the store root to the current user on platforms with a shared, world-writable
@@ -139,6 +168,44 @@ pub fn cleanup_stale_stores() {
             "removed stale per-agent CLI state stores"
         );
     }
+
+    // Best-effort removal of stale Windows agent batch launchers alongside cli-state.
+    let temp_root = hive_temp_root();
+    if let Ok(entries) = std::fs::read_dir(&temp_root) {
+        let mut removed_bats = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !(name_str.starts_with("agent-") || name_str.starts_with("hive_agent_"))
+                || !name_str.ends_with(".bat")
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > STALE_STORE_RETENTION);
+            if expired && std::fs::remove_file(entry.path()).is_ok() {
+                removed_bats += 1;
+            }
+        }
+        if removed_bats > 0 {
+            tracing::info!(
+                removed_bats,
+                root = %temp_root.display(),
+                "removed stale agent batch wrappers"
+            );
+        }
+    }
 }
 
 /// Agent ids are `{session-uuid}-worker-{n}` today, but they reach the filesystem here, so
@@ -224,5 +291,47 @@ mod tests {
         let escaped = store_dir_for("../../etc/passwd");
         assert!(escaped.starts_with(store_root()));
         assert_eq!(escaped.components().count(), store_root().components().count() + 1);
+    }
+
+    #[test]
+    fn hive_temp_root_prefers_explicit_env_then_agent_scratch_then_fallback() {
+        use std::ffi::OsString;
+        let fallback = PathBuf::from("/sys/tmp");
+
+        let explicit = hive_temp_root_with(
+            false,
+            |k| match k {
+                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from("/d/custom-hive")),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                _ => None,
+            },
+            fallback.clone(),
+        );
+        assert_eq!(explicit, PathBuf::from("/d/custom-hive"));
+
+        let from_scratch = hive_temp_root_with(
+            false,
+            |k| match k {
+                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                _ => None,
+            },
+            fallback.clone(),
+        );
+        assert_eq!(from_scratch, PathBuf::from("/d/agent-scratch").join("hive-manager"));
+
+        let default_root = hive_temp_root_with(false, |_| None, fallback.clone());
+        assert_eq!(default_root, fallback.join("hive-manager"));
+
+        // Isolated fixture instances must ignore host scratch overrides.
+        let isolated = hive_temp_root_with(
+            true,
+            |k| match k {
+                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from("/d/custom-hive")),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                _ => None,
+            },
+            fallback.clone(),
+        );
+        assert_eq!(isolated, fallback.join("hive-manager"));
     }
 }

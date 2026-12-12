@@ -20,7 +20,7 @@ if ($gate.kind -eq 'fifo') {
 } else { throw 'Unknown build gate' }
 Set-Location -LiteralPath $Repo
 $env:CARGO_BUILD_JOBS='1'
-$env:CARGO_TARGET_DIR=Join-Path $env:LOCALAPPDATA 'hive-manager-target\loop1'
+$env:CARGO_TARGET_DIR = if ($env:HIVE_MANAGER_TARGET_DIR) { $env:HIVE_MANAGER_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA 'hive-manager-target\loop1' }
 $cargoPath=Join-Path $Repo 'src-tauri\Cargo.toml'
 $before=[IO.File]::ReadAllBytes($cargoPath)
 $code=1

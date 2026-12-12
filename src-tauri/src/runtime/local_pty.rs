@@ -203,7 +203,9 @@ impl PtySession {
         use std::fs::File;
         use std::io::Write as IoWrite;
 
-        let temp_dir = std::env::temp_dir();
+        let temp_dir = crate::cli::agent_store::hive_temp_root();
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| RuntimeError::launch(format!("Failed to create temp dir: {}", e)))?;
         let batch_name = format!("hive_agent_{}.bat", uuid::Uuid::new_v4());
         let batch_path = temp_dir.join(batch_name);
 

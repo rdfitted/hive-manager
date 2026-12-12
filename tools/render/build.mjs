@@ -6,7 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { identity, killOwned } from './windows.mjs';
 export const repo = fileURLToPath(new URL('../../', import.meta.url));
-export const target = path.join(process.env.LOCALAPPDATA ?? '', 'hive-manager-target/loop1/debug/hive-manager.exe');
+const targetDir = process.env.HIVE_MANAGER_TARGET_DIR?.trim() || path.join(process.env.LOCALAPPDATA ?? '', 'hive-manager-target/loop1');
+export const target = path.join(targetDir, 'debug/hive-manager.exe');
 const folders = ['src', 'src-tauri/src', 'src-tauri/capabilities', 'src-tauri/permissions', 'src-tauri/icons', 'static'];
 const files = ['package.json', 'package-lock.json', 'svelte.config.js', 'vite.config.js', 'tsconfig.json', 'src-tauri/Cargo.toml', 'src-tauri/Cargo.lock', 'src-tauri/tauri.conf.json', 'src-tauri/build.rs', 'tools/render/build.mjs', 'tools/render/build.ps1', 'tools/render/frontend.mjs', 'tools/render/html-probe.mjs'];
 async function walk(relative) {
