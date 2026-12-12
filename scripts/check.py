@@ -313,11 +313,43 @@ def scoped_env(overrides):
                 os.environ[k] = old
 
 
-def _cleanup_run_containers(run_id):
-    """Force-remove Docker containers tagged with this replay's unique LOCAL_GATE_RUN_ID."""
-    if not run_id or not shutil.which('docker'):
+def _to_act_container_path(path_str):
+    """Match nektos/act LinuxContainerEnvironmentExtensions.ToContainerPath()."""
+    match = re.match(r'^([a-zA-Z]):\\(.+)$', path_str)
+    if match:
+        drive = match.group(1).lower()
+        rest = match.group(2).replace('\\', '/')
+        return f'/mnt/{drive}/{rest}'
+    return path_str.replace('\\', '/')
+
+
+def _act_container_workdirs(snapshot):
+    """Candidate container WorkingDir paths act assigns to job, service, and step containers."""
+    snap = Path(snapshot)
+    candidates = set()
+    for raw in (os.path.abspath(str(snap)), str(snap.resolve())):
+        converted = _to_act_container_path(raw).rstrip('/')
+        if converted:
+            candidates.add(converted.lower() if os.name == 'nt' else converted)
+    return candidates
+
+
+def _matches_workdir(path_value, workdirs):
+    if not path_value:
+        return False
+    norm = path_value.rstrip('/')
+    if os.name == 'nt':
+        norm = norm.lower()
+    return any(norm == candidate or norm.startswith(candidate + '/') for candidate in workdirs)
+
+
+def _cleanup_run_containers(snapshot):
+    """Force-remove Docker containers, named act volumes, and networks belonging to this replay."""
+    if not snapshot or not shutil.which('docker'):
         return
-    marker = f'LOCAL_GATE_RUN_ID={run_id}'
+    workdirs = _act_container_workdirs(snapshot)
+    if not workdirs:
+        return
     try:
         listing = subprocess.run(
             ['docker', 'ps', '-aq'],
@@ -330,28 +362,73 @@ def _cleanup_run_containers(run_id):
         if not ids:
             return
         inspected = subprocess.run(
-            ['docker', 'inspect', '--format', '{{.Id}}\t{{json .Config.Env}}', *ids],
+            [
+                'docker', 'inspect', '--format',
+                '{{.Id}}\t{{.Name}}\t{{.Config.WorkingDir}}\t{{.HostConfig.NetworkMode}}\t{{json .Mounts}}',
+                *ids,
+            ],
             **process_options(ROOT),
             timeout=20,
         )
         if inspected.returncode != 0:
             return
-        owned = []
+        records = []
         for line in (inspected.stdout or b'').decode('utf-8', errors='replace').splitlines():
-            if '\t' not in line:
+            parts = line.split('\t', 4)
+            if len(parts) != 5:
                 continue
-            cid, env_raw = line.split('\t', 1)
+            cid, name, wd, net_mode, mounts_raw = parts
             try:
-                env_list = json.loads(env_raw) or []
+                mounts = json.loads(mounts_raw) or []
             except json.JSONDecodeError:
+                mounts = []
+            records.append((cid.strip(), name.strip().lstrip('/'), wd.strip(), net_mode.strip(), mounts))
+
+        owned_ids = set()
+        owned_networks = []
+        for cid, _cname, wd, net_mode, mounts in records:
+            mount_hit = any(_matches_workdir(m.get('Destination', ''), workdirs) for m in mounts if isinstance(m, dict))
+            if _matches_workdir(wd, workdirs) or mount_hit:
+                owned_ids.add(cid)
+                if net_mode.startswith('act-') and net_mode.endswith('-network') and net_mode not in owned_networks:
+                    owned_networks.append(net_mode)
+
+        # Include any service container whose --workdir was overridden but shares this job's act network.
+        if owned_networks:
+            for cid, _cname, _wd, net_mode, _mounts in records:
+                if net_mode in owned_networks:
+                    owned_ids.add(cid)
+
+        owned_containers = []
+        owned_volumes = []
+        for cid, cname, _wd, _net_mode, mounts in records:
+            if cid not in owned_ids:
                 continue
-            if marker in env_list:
-                owned.append(cid.strip())
-        if owned:
+            owned_containers.append(cid)
+            for m in mounts:
+                if not isinstance(m, dict) or m.get('Type') != 'volume':
+                    continue
+                vname = m.get('Name', '')
+                if vname in (cname, f'{cname}-env') and vname not in owned_volumes:
+                    owned_volumes.append(vname)
+
+        if owned_containers:
             subprocess.run(
-                ['docker', 'rm', '-f', *owned],
+                ['docker', 'rm', '-f', '-v', *owned_containers],
                 **process_options(ROOT),
                 timeout=30,
+            )
+        if owned_volumes:
+            subprocess.run(
+                ['docker', 'volume', 'rm', '-f', *owned_volumes],
+                **process_options(ROOT),
+                timeout=20,
+            )
+        if owned_networks:
+            subprocess.run(
+                ['docker', 'network', 'rm', *owned_networks],
+                **process_options(ROOT),
+                timeout=20,
             )
     except (OSError, subprocess.SubprocessError):
         pass
@@ -369,7 +446,7 @@ def managed_gate_dir(parent=None):
             return True
         _terminate_active_children()
         if remove_containers:
-            _cleanup_run_containers(temp.name)
+            _cleanup_run_containers(temp / 'checkout')
         if robust_rmtree(temp):
             cleaned = True
             return True
@@ -481,8 +558,7 @@ def replay_jobs(jobs, temp, logs, snapshot=None):
                    '--eventpath', str(event), '--secret-file', str(empty),
                    '--env-file', str(empty), '--var-file', str(empty),
                    '--secret', 'GITHUB_TOKEN=', '--env', 'GITHUB_TOKEN=',
-                   '--env', f'LOCAL_GATE_RUN_ID={temp.name}',
-                   '--container-daemon-socket', '-',
+                   '--rm', '--container-daemon-socket', '-',
                    '--artifact-server-path', str(temp / 'artifacts'),
                    '--container-architecture', 'linux/amd64',
                    '-P', 'ubuntu-latest=ghcr.io/catthehacker/ubuntu:act-latest',

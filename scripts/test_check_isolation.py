@@ -278,6 +278,52 @@ class DiskHygieneTests(unittest.TestCase):
             janitor.assert_called_once()
             self.assertIn("Refusing to start local gate", str(ctx.exception))
 
+    def test_cleanup_run_containers_removes_job_service_volumes_and_network(self):
+        with tempfile.TemporaryDirectory() as parent:
+            snapshot = Path(parent) / "local-gate-run42" / "checkout"
+            snapshot.mkdir(parents=True)
+            expected_wd = gate._to_act_container_path(str(snapshot.resolve()))
+            other_wd = gate._to_act_container_path(str((Path(parent) / "local-gate-other" / "checkout").resolve()))
+            job_name = "act-CI-test-deadbeef"
+            net_name = f"{job_name}-test-network"
+            job_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": expected_wd},
+                {"Type": "volume", "Name": f"{job_name}-env", "Destination": "/var/run/act"},
+                {"Type": "volume", "Name": "act-toolcache", "Destination": "/opt/hostedtoolcache"},
+            ])
+            svc1_mounts = json.dumps([])
+            svc2_mounts = json.dumps([])
+            other_mounts = json.dumps([
+                {"Type": "volume", "Name": "act-other-1234", "Destination": other_wd},
+            ])
+            inspect_stdout = "\n".join([
+                f"cid-job\t/{job_name}\t{expected_wd}\t{net_name}\t{job_mounts}",
+                f"cid-svc1\t/{job_name}-postgres\t{expected_wd}\t{net_name}\t{svc1_mounts}",
+                f"cid-svc2\t/{job_name}-redis\t/data\t{net_name}\t{svc2_mounts}",
+                f"cid-other\t/act-other-1234\t{other_wd}\thost\t{other_mounts}",
+            ]).encode("utf-8")
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd == ["docker", "ps", "-aq"]:
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-svc2\ncid-other\n"})()
+                if cmd[:2] == ["docker", "inspect"]:
+                    return type("R", (), {"returncode": 0, "stdout": inspect_stdout})()
+                return type("R", (), {"returncode": 0, "stdout": b""})()
+
+            with patch.object(gate.shutil, "which", return_value="docker"), \
+                    patch.object(gate.subprocess, "run", side_effect=fake_run):
+                gate._cleanup_run_containers(snapshot)
+
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1", "cid-svc2"], calls)
+            self.assertIn(["docker", "volume", "rm", "-f", job_name, f"{job_name}-env"], calls)
+            self.assertIn(["docker", "network", "rm", net_name], calls)
+            for cmd in calls:
+                self.assertNotIn("cid-other", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
+                self.assertNotIn("act-toolcache", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
