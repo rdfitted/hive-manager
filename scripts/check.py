@@ -32,7 +32,10 @@ def process_options(cwd):
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
-        options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
+        options.update(
+            startupinfo=startup,
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
     else:
         options['start_new_session'] = True
     return options
@@ -53,15 +56,12 @@ def _terminate_process_tree(proc):
     try:
         if os.name == 'nt':
             if proc.poll() is None:
-                # First try graceful termination (no /F) so tools like act can stop/remove
-                # Docker containers before forced process-tree kill.
+                # Send CTRL_BREAK_EVENT to the child's own process group (CREATE_NEW_PROCESS_GROUP)
+                # so console tools like nektos/act (Go) catch graceful shutdown and remove Docker
+                # containers even under CREATE_NO_WINDOW, before escalating to forced tree kill.
                 try:
-                    subprocess.run(
-                        ['taskkill', '/PID', str(proc.pid), '/T'],
-                        **process_options(ROOT),
-                        timeout=5,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                except (OSError, ValueError):
                     pass
                 try:
                     proc.wait(timeout=5)
@@ -152,7 +152,7 @@ def run(args, cwd=ROOT):
         _terminate_process_tree(proc)
         raise
     finally:
-        if proc.stdout is not None:
+        if proc.stdout is not None and not reader.is_alive():
             try:
                 proc.stdout.close()
             except OSError:
