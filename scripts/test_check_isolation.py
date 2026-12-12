@@ -182,6 +182,16 @@ class ArtifactPortTests(unittest.TestCase):
         self.assertEqual(len(self.replayed), 1)
 
 
+ISOLATED_GATE_ENV = {
+    "AGENT_SCRATCH_DIR": "",
+    "LOCAL_GATE_TEMP_DIR": "",
+    "ACT_ACTION_CACHE_DIR": "",
+    "ACT_CACHE_SERVER_DIR": "",
+    "LOCAL_GATE_MIN_FREE_GB": "",
+    "LOCAL_GATE_HARD_MIN_FREE_GB": "",
+}
+
+
 class DiskHygieneTests(unittest.TestCase):
     """Local gate must stay off C:, clean up on failure/read-only files, and enforce low-disk guard."""
 
@@ -207,22 +217,17 @@ class DiskHygieneTests(unittest.TestCase):
 
     def test_gate_temp_parent_and_act_cache_args_honor_env(self):
         with tempfile.TemporaryDirectory() as scratch:
-            env = {
-                "AGENT_SCRATCH_DIR": scratch,
-                "LOCAL_GATE_TEMP_DIR": "",
-                "ACT_ACTION_CACHE_DIR": "",
-                "ACT_CACHE_SERVER_DIR": "",
-            }
+            env = dict(ISOLATED_GATE_ENV, AGENT_SCRATCH_DIR=scratch)
             with patch.dict("os.environ", env, clear=False):
                 parent = gate.gate_temp_parent()
-                self.assertEqual(parent, Path(scratch) / "local-gate")
+                self.assertEqual(parent, (Path(scratch) / "local-gate").resolve())
                 self.assertTrue(parent.is_dir())
                 cache_args = gate.act_cache_args()
                 self.assertIn("--action-cache-path", cache_args)
                 self.assertIn("--cache-server-path", cache_args)
                 self.assertEqual(
                     Path(cache_args[cache_args.index("--action-cache-path") + 1]),
-                    Path(scratch) / "act-cache" / "actions",
+                    (Path(scratch) / "act-cache" / "actions").resolve(),
                 )
 
     def test_replay_routes_act_temp_into_gate_dir_and_restores_env(self):
@@ -242,25 +247,29 @@ class DiskHygieneTests(unittest.TestCase):
                 seen_temp.append(os.environ.get("TEMP"))
                 return b"Job succeeded"
 
-            with patch.object(gate, "run", side_effect=fake_run):
+            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                    patch.object(gate, "run", side_effect=fake_run):
                 gate.replay_jobs([{"workflow": "ci.yml", "job": "test"}], temp_path, logs)
             self.assertEqual(seen_temp, [str(temp_path / "act-tmp")])
             self.assertEqual(os.environ.get("TEMP"), orig_temp)
 
     def test_low_disk_guard_skips_janitor_above_20gb(self):
-        with patch.object(gate, "disk_free_bytes", return_value=25 * 1024 ** 3), \
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", return_value=25 * 1024 ** 3), \
                 patch.object(gate, "run_janitor") as janitor:
             gate.ensure_disk_space()
             janitor.assert_not_called()
 
     def test_low_disk_guard_runs_janitor_under_20gb_and_passes_above_10gb(self):
-        with patch.object(gate, "disk_free_bytes", side_effect=[15 * 1024 ** 3, 22 * 1024 ** 3]), \
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", side_effect=[15 * 1024 ** 3, 22 * 1024 ** 3, 22 * 1024 ** 3]), \
                 patch.object(gate, "run_janitor", return_value=True) as janitor:
             gate.ensure_disk_space()
             janitor.assert_called_once()
 
     def test_low_disk_guard_fails_fast_under_10gb_after_janitor(self):
-        with patch.object(gate, "disk_free_bytes", side_effect=[8 * 1024 ** 3, 9 * 1024 ** 3]), \
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", side_effect=[8 * 1024 ** 3, 9 * 1024 ** 3]), \
                 patch.object(gate, "run_janitor", return_value=True) as janitor:
             with self.assertRaises(SystemExit) as ctx:
                 gate.ensure_disk_space()

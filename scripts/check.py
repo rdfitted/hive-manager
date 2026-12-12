@@ -32,21 +32,50 @@ def process_options(cwd):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
         options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        options['start_new_session'] = True
     return options
+
+
+def _terminate_process_tree(proc):
+    """Stop a subprocess and its entire process tree so no child holds workspace files open."""
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == 'nt':
+            subprocess.run(
+                ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                **process_options(ROOT),
+                timeout=10,
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            try:
+                proc.wait(timeout=3)
+                return
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _terminate_active_children():
     for proc in list(_ACTIVE_CHILDREN):
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-        except OSError:
-            pass
+        _terminate_process_tree(proc)
 
 
 def run(args, cwd=ROOT):
@@ -55,16 +84,7 @@ def run(args, cwd=ROOT):
     try:
         output, _ = proc.communicate()
     except BaseException:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-        except OSError:
-            pass
+        _terminate_process_tree(proc)
         raise
     finally:
         _ACTIVE_CHILDREN.discard(proc)
@@ -76,20 +96,28 @@ def run(args, cwd=ROOT):
 
 def _handle_remove_readonly(func, path, exc_info):
     try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        mode = stat.S_IRWXU if os.path.isdir(path) else (stat.S_IWRITE | stat.S_IREAD)
+        os.chmod(path, mode)
+        if os.name != 'nt':
+            parent = os.path.dirname(path)
+            if parent and os.path.isdir(parent):
+                os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
         func(path)
     except OSError:
         pass
 
 
 def robust_rmtree(path, retries=3):
-    """Remove a gate temp directory cleanly on Windows (handles read-only .git packfiles)."""
+    """Remove a gate temp directory cleanly on Windows/POSIX (handles read-only .git packfiles)."""
     target = Path(path)
     if not target.exists():
         return True
+    rmtree_kwargs = ({'onexc': _handle_remove_readonly}
+                     if sys.version_info >= (3, 12)
+                     else {'onerror': _handle_remove_readonly})
     for attempt in range(retries + 1):
         try:
-            shutil.rmtree(target, **({'onexc': _handle_remove_readonly} if sys.version_info >= (3, 12) else {'onerror': _handle_remove_readonly}))
+            shutil.rmtree(target, **rmtree_kwargs)
             if not target.exists():
                 return True
         except OSError:
@@ -100,37 +128,39 @@ def robust_rmtree(path, retries=3):
 
 
 def gate_temp_parent():
-    """Return configured parent dir for local-gate-* workspaces, or None for system temp."""
+    """Return configured absolute parent dir for local-gate-* workspaces, or None for system temp."""
     explicit = os.environ.get('LOCAL_GATE_TEMP_DIR', '').strip()
     if explicit:
-        parent = Path(explicit)
+        parent = Path(explicit).resolve()
         parent.mkdir(parents=True, exist_ok=True)
         return parent
     scratch = os.environ.get('AGENT_SCRATCH_DIR', '').strip()
     if scratch:
-        parent = Path(scratch) / 'local-gate'
+        parent = (Path(scratch) / 'local-gate').resolve()
         parent.mkdir(parents=True, exist_ok=True)
         return parent
     return None
 
 
 def act_cache_args():
-    """Return act cache path flags when scratch/cache env vars are configured."""
+    """Return act cache path flags (absolute paths) when scratch/cache env vars are configured."""
     args = []
     scratch = os.environ.get('AGENT_SCRATCH_DIR', '').strip()
     action_cache = os.environ.get('ACT_ACTION_CACHE_DIR', '').strip()
     if not action_cache and scratch:
         action_cache = str(Path(scratch) / 'act-cache' / 'actions')
     if action_cache:
-        Path(action_cache).mkdir(parents=True, exist_ok=True)
-        args.extend(['--action-cache-path', action_cache])
+        resolved = Path(action_cache).resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        args.extend(['--action-cache-path', str(resolved)])
 
     cache_server = os.environ.get('ACT_CACHE_SERVER_DIR', '').strip()
     if not cache_server and scratch:
         cache_server = str(Path(scratch) / 'act-cache' / 'cache')
     if cache_server:
-        Path(cache_server).mkdir(parents=True, exist_ok=True)
-        args.extend(['--cache-server-path', cache_server])
+        resolved = Path(cache_server).resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        args.extend(['--cache-server-path', str(resolved)])
     return args
 
 
@@ -138,29 +168,35 @@ def disk_free_bytes(path):
     return shutil.disk_usage(path).free
 
 
+def _float_env(name, default):
+    raw = os.environ.get(name, '').strip()
+    return float(raw) if raw else float(default)
+
+
 def _janitor_command():
     override = os.environ.get('LOCAL_GATE_JANITOR_SCRIPT', '').strip()
     if override:
-        script = Path(override)
+        script = Path(override).resolve()
     elif os.name == 'nt':
-        script = Path.home() / 'scripts' / 'agent-janitor.py'
+        script = (Path.home() / 'scripts' / 'agent-janitor.py').resolve()
     else:
         return None
     if not script.is_file():
         return None
     if script.suffix.lower() == '.py':
-        return [sys.executable, str(script), '--apply', '--fast', '--quiet']
+        return script, [sys.executable, str(script), '--apply', '--fast', '--quiet']
     if script.suffix.lower() == '.ps1' and os.name == 'nt':
-        return ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-                '-WindowStyle', 'Hidden', '-File', str(script), '-Apply', '-Fast', '-Quiet']
+        return script, ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                        '-WindowStyle', 'Hidden', '-File', str(script), '-Apply', '-Fast', '-Quiet']
     return None
 
 
 def run_janitor():
-    cmd = _janitor_command()
-    if not cmd:
+    entry = _janitor_command()
+    if not entry:
         return False
-    print(f'Low disk space detected; running janitor: {cmd[1]}', flush=True)
+    script, cmd = entry
+    print(f'Low disk space detected; running janitor: {script}', flush=True)
     proc = subprocess.run(cmd, **process_options(ROOT))
     if proc.stdout:
         print(proc.stdout.decode('utf-8', errors='replace').strip(), flush=True)
@@ -171,10 +207,10 @@ def ensure_disk_space(temp_parent=None):
     """Guard against starting a gate on a nearly full disk.
 
     If C: (or root on POSIX) has under 20 GB free, run the janitor first.
-    If free space is still under 10 GB (on C: or the gate temp drive), fail fast.
+    If free space is still under 10 GB (on C: or the effective temp volume), fail fast.
     """
-    warn_gb = float(os.environ.get('LOCAL_GATE_MIN_FREE_GB', str(DEFAULT_MIN_FREE_GB)))
-    hard_gb = float(os.environ.get('LOCAL_GATE_HARD_MIN_FREE_GB', str(DEFAULT_HARD_MIN_FREE_GB)))
+    warn_gb = _float_env('LOCAL_GATE_MIN_FREE_GB', DEFAULT_MIN_FREE_GB)
+    hard_gb = _float_env('LOCAL_GATE_HARD_MIN_FREE_GB', DEFAULT_HARD_MIN_FREE_GB)
     sys_drive = (os.environ.get('SystemDrive', 'C:') + '\\') if os.name == 'nt' else '/'
 
     sys_free_gb = disk_free_bytes(sys_drive) / (1024 ** 3)
@@ -188,13 +224,13 @@ def ensure_disk_space(temp_parent=None):
             f'(minimum {hard_gb:.0f} GB required after janitor). Free disk space and retry.'
         )
 
-    if temp_parent is not None:
-        temp_free_gb = disk_free_bytes(temp_parent) / (1024 ** 3)
-        if temp_free_gb < hard_gb:
-            raise SystemExit(
-                f'Refusing to start local gate: {temp_parent} has only {temp_free_gb:.1f} GB free '
-                f'(minimum {hard_gb:.0f} GB required). Free disk space and retry.'
-            )
+    effective_temp = Path(temp_parent) if temp_parent is not None else Path(tempfile.gettempdir())
+    temp_free_gb = disk_free_bytes(effective_temp) / (1024 ** 3)
+    if temp_free_gb < hard_gb:
+        raise SystemExit(
+            f'Refusing to start local gate: {effective_temp} has only {temp_free_gb:.1f} GB free '
+            f'(minimum {hard_gb:.0f} GB required). Free disk space and retry.'
+        )
 
 
 @contextmanager
@@ -221,10 +257,13 @@ def managed_gate_dir(parent=None):
     def cleanup():
         nonlocal cleaned
         if cleaned:
-            return
-        cleaned = True
+            return True
         _terminate_active_children()
-        robust_rmtree(temp)
+        if robust_rmtree(temp):
+            cleaned = True
+            return True
+        print(f'Warning: failed to remove local-gate workspace: {temp}', file=sys.stderr, flush=True)
+        return False
 
     atexit.register(cleanup)
     prev_handlers = {}
@@ -233,7 +272,7 @@ def managed_gate_dir(parent=None):
         signals.append(signal.SIGBREAK)
 
     def _on_signal(signum, _frame):
-        cleanup()
+        # Unwind cleanly through finally blocks instead of running rmtree inside the signal handler.
         if signum == signal.SIGINT:
             raise KeyboardInterrupt
         raise SystemExit(128 + signum)
@@ -248,13 +287,20 @@ def managed_gate_dir(parent=None):
     try:
         yield temp
     finally:
+        # Ignore repeat signals while cleanup runs so a second Ctrl+C cannot abandon rmtree.
+        for sig in prev_handlers:
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (ValueError, OSError):
+                pass
+        removed = cleanup()
         for sig, prev in prev_handlers.items():
             try:
                 signal.signal(sig, prev)
             except (ValueError, OSError):
                 pass
-        atexit.unregister(cleanup)
-        cleanup()
+        if removed:
+            atexit.unregister(cleanup)
 
 
 def free_port():
