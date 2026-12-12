@@ -1,7 +1,6 @@
 """Replay the committed credential-free GitHub gate; attest only a clean PR head."""
 import argparse
 import atexit
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,7 +89,7 @@ def robust_rmtree(path, retries=3):
         return True
     for attempt in range(retries + 1):
         try:
-            shutil.rmtree(target, onexc=_handle_remove_readonly)
+            shutil.rmtree(target, **({'onexc': _handle_remove_readonly} if sys.version_info >= (3, 12) else {'onerror': _handle_remove_readonly}))
             if not target.exists():
                 return True
         except OSError:

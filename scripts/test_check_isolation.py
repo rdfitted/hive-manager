@@ -186,7 +186,8 @@ class DiskHygieneTests(unittest.TestCase):
     """Local gate must stay off C:, clean up on failure/read-only files, and enforce low-disk guard."""
 
     def test_managed_gate_dir_cleans_readonly_files_and_tarballs_on_failure(self):
-        import os, stat
+        import os
+        import stat
         created = []
         with tempfile.TemporaryDirectory() as parent:
             with self.assertRaises(RuntimeError):
