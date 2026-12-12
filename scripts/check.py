@@ -32,10 +32,7 @@ def process_options(cwd):
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
-        options.update(
-            startupinfo=startup,
-            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
+        options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         options['start_new_session'] = True
     return options
@@ -56,32 +53,22 @@ def _terminate_process_tree(proc):
     try:
         if os.name == 'nt':
             if proc.poll() is None:
-                # Send CTRL_BREAK_EVENT to the child's own process group (CREATE_NEW_PROCESS_GROUP)
-                # so console tools like nektos/act (Go) catch graceful shutdown and remove Docker
-                # containers even under CREATE_NO_WINDOW, before escalating to forced tree kill.
                 try:
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
-                except (OSError, ValueError):
+                    subprocess.run(
+                        ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                        **process_options(ROOT),
+                        timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
                     pass
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     try:
-                        subprocess.run(
-                            ['taskkill', '/PID', str(proc.pid), '/T', '/F'],
-                            **process_options(ROOT),
-                            timeout=10,
-                        )
+                        proc.kill()
+                        proc.wait(timeout=3)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=3)
-                        except (OSError, subprocess.TimeoutExpired):
-                            pass
         else:
             # Always signal the entire POSIX process group even if the leader already exited
             # while descendants still hold files or inherited pipes open.
@@ -326,24 +313,70 @@ def scoped_env(overrides):
                 os.environ[k] = old
 
 
+def _cleanup_run_containers(run_id):
+    """Force-remove Docker containers tagged with this replay's unique LOCAL_GATE_RUN_ID."""
+    if not run_id or not shutil.which('docker'):
+        return
+    marker = f'LOCAL_GATE_RUN_ID={run_id}'
+    try:
+        listing = subprocess.run(
+            ['docker', 'ps', '-aq'],
+            **process_options(ROOT),
+            timeout=15,
+        )
+        if listing.returncode != 0:
+            return
+        ids = [cid.strip() for cid in (listing.stdout or b'').decode('utf-8', errors='replace').splitlines() if cid.strip()]
+        if not ids:
+            return
+        inspected = subprocess.run(
+            ['docker', 'inspect', '--format', '{{.Id}}\t{{json .Config.Env}}', *ids],
+            **process_options(ROOT),
+            timeout=20,
+        )
+        if inspected.returncode != 0:
+            return
+        owned = []
+        for line in (inspected.stdout or b'').decode('utf-8', errors='replace').splitlines():
+            if '\t' not in line:
+                continue
+            cid, env_raw = line.split('\t', 1)
+            try:
+                env_list = json.loads(env_raw) or []
+            except json.JSONDecodeError:
+                continue
+            if marker in env_list:
+                owned.append(cid.strip())
+        if owned:
+            subprocess.run(
+                ['docker', 'rm', '-f', *owned],
+                **process_options(ROOT),
+                timeout=30,
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 @contextmanager
 def managed_gate_dir(parent=None):
-    """Create a local-gate-* temp dir and delete it (plus act tarballs) on exit, error, or cancel."""
+    """Create a local-gate-* temp dir and delete it (plus act tarballs & run containers) on exit, error, or cancel."""
     temp = Path(tempfile.mkdtemp(prefix='local-gate-', dir=str(parent) if parent else None))
     cleaned = False
 
-    def cleanup():
+    def cleanup(remove_containers=False):
         nonlocal cleaned
         if cleaned:
             return True
         _terminate_active_children()
+        if remove_containers:
+            _cleanup_run_containers(temp.name)
         if robust_rmtree(temp):
             cleaned = True
             return True
         print(f'Warning: failed to remove local-gate workspace: {temp}', file=sys.stderr, flush=True)
         return False
 
-    atexit.register(cleanup)
+    atexit.register(cleanup, True)
     prev_handlers = {}
     signals = [signal.SIGINT, signal.SIGTERM]
     if hasattr(signal, 'SIGBREAK'):
@@ -362,8 +395,12 @@ def managed_gate_dir(parent=None):
         except (ValueError, OSError):
             pass
 
+    failed = False
     try:
         yield temp
+    except BaseException:
+        failed = True
+        raise
     finally:
         # Ignore repeat signals while cleanup runs so a second Ctrl+C cannot abandon rmtree.
         for sig in prev_handlers:
@@ -373,7 +410,7 @@ def managed_gate_dir(parent=None):
                 pass
         removed = False
         try:
-            removed = cleanup()
+            removed = cleanup(remove_containers=failed)
         finally:
             for sig, prev in prev_handlers.items():
                 try:
@@ -444,6 +481,7 @@ def replay_jobs(jobs, temp, logs, snapshot=None):
                    '--eventpath', str(event), '--secret-file', str(empty),
                    '--env-file', str(empty), '--var-file', str(empty),
                    '--secret', 'GITHUB_TOKEN=', '--env', 'GITHUB_TOKEN=',
+                   '--env', f'LOCAL_GATE_RUN_ID={temp.name}',
                    '--container-daemon-socket', '-',
                    '--artifact-server-path', str(temp / 'artifacts'),
                    '--container-architecture', 'linux/amd64',
