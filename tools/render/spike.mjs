@@ -23,7 +23,8 @@ try {
   report.localDirectoryBeforeLaunch = !!(await stat(path.join(root, 'home/AppData/Local')).catch(() => null));
   const api = await port(), cdp = await port();
   report.ports = { api, cdp };
-  const exe = path.join(process.env.LOCALAPPDATA, 'hive-manager-target/loop1/debug/hive-manager.exe');
+  const targetDir = process.env.HIVE_MANAGER_TARGET_DIR?.trim() || path.join(process.env.LOCALAPPDATA, 'hive-manager-target/loop1');
+  const exe = path.join(targetDir, 'debug/hive-manager.exe');
   const env = { ...process.env, HIVE_MANAGER_INSTANCE_DIR: root, HIVE_MANAGER_INSTANCE_PORT: String(api), HIVE_MANAGER_INSTANCE_CDP_PORT: String(cdp) };
   if (process.argv.includes('--webdriver')) {
     const driverPort = await port(), nativePort = await port();

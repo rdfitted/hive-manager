@@ -299,7 +299,15 @@ fn scrub_key(key: &str) -> bool {
         || key == "GITHUB_TOKEN"
         || key.starts_with("GIT_")
         || key.starts_with("WEBVIEW2_")
-        || ["HOMEDRIVE", "HOMEPATH", "ZDOTDIR", "ENV", "BASH_ENV"].contains(&key.as_str())
+        || [
+            "AGENT_SCRATCH_DIR",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "ZDOTDIR",
+            "ENV",
+            "BASH_ENV",
+        ]
+        .contains(&key.as_str())
 }
 
 fn reject_links(path: &Path) -> Result<(), String> {
