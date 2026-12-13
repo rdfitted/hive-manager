@@ -42,7 +42,7 @@ class ReplayIsolationTests(unittest.TestCase):
                     return b"Job succeeded"
                 raise AssertionError(args)
 
-            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+            with patch.dict("os.environ", dict(ISOLATED_GATE_ENV, LOCAL_GATE_TEMP_DIR=str(root / "gate-tmp")), clear=False), \
                     patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
                     patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
@@ -126,7 +126,7 @@ class ArtifactPortTests(unittest.TestCase):
                 raise AssertionError(args)
 
             free_port = patch.object(gate, "free_port", side_effect=ports) if ports else patch.object(gate, "free_port", wraps=gate.free_port)
-            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+            with patch.dict("os.environ", dict(ISOLATED_GATE_ENV, LOCAL_GATE_TEMP_DIR=str(root / "gate-tmp")), clear=False), \
                     patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
                     patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
@@ -299,7 +299,7 @@ class DiskHygieneTests(unittest.TestCase):
             inspect_stdout = "\n".join([
                 f"cid-job\t/{job_name}\t{expected_wd}\t{net_name}\t{job_mounts}",
                 f"cid-svc1\t/{job_name}-postgres\t{expected_wd}\t{net_name}\t{svc1_mounts}",
-                f"cid-svc2\t/{job_name}-redis\t/data\t{net_name}\t{svc2_mounts}",
+                f"cid-foreign\t/debug-helper\t/data\t{net_name}\t{svc2_mounts}",
                 f"cid-other\t/act-other-1234\t{other_wd}\thost\t{other_mounts}",
             ]).encode("utf-8")
 
@@ -308,7 +308,7 @@ class DiskHygieneTests(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 calls.append(cmd)
                 if cmd == ["docker", "ps", "-aq"]:
-                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-svc2\ncid-other\n"})()
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-foreign\ncid-other\n"})()
                 if cmd[:2] == ["docker", "inspect"]:
                     return type("R", (), {"returncode": 0, "stdout": inspect_stdout})()
                 return type("R", (), {"returncode": 0, "stdout": b""})()
@@ -317,10 +317,11 @@ class DiskHygieneTests(unittest.TestCase):
                     patch.object(gate.subprocess, "run", side_effect=fake_run):
                 gate._cleanup_run_containers(snapshot)
 
-            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1", "cid-svc2"], calls)
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1"], calls)
             self.assertIn(["docker", "volume", "rm", "-f", job_name, f"{job_name}-env"], calls)
             self.assertIn(["docker", "network", "rm", net_name], calls)
             for cmd in calls:
+                self.assertNotIn("cid-foreign", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
                 self.assertNotIn("cid-other", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
                 self.assertNotIn("act-toolcache", cmd)
 

@@ -15,12 +15,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// Root directory for Hive Manager's temporary files (Windows agent batch wrappers and
-/// per-agent CLI state stores).
+/// Root directory for Hive Manager's heavy temporary state (`cli-state` SQLite stores).
 ///
-/// Honors `HIVE_MANAGER_TEMP_DIR`, then `AGENT_SCRATCH_DIR/hive-manager`, falling back
-/// to `<system-temp>/hive-manager`. Isolated fixture instances always stay inside their
-/// own re-rooted `std::env::temp_dir()` so containment holds.
+/// Honors absolute `HIVE_MANAGER_TEMP_DIR`, then absolute `AGENT_SCRATCH_DIR/hive-manager`,
+/// falling back to `<system-temp>/hive-manager`. Relative overrides are ignored so child
+/// processes with a different working directory never resolve to the wrong path. Isolated
+/// fixture instances always stay inside their own re-rooted `std::env::temp_dir()`.
 pub fn hive_temp_root() -> PathBuf {
     hive_temp_root_with(
         crate::instance::is_isolated(),
@@ -35,10 +35,24 @@ where
 {
     if !isolated {
         if let Some(dir) = env_lookup("HIVE_MANAGER_TEMP_DIR").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                return path;
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring relative HIVE_MANAGER_TEMP_DIR override; falling back to next candidate"
+            );
         }
         if let Some(scratch) = env_lookup("AGENT_SCRATCH_DIR").filter(|v| !v.is_empty()) {
-            return PathBuf::from(scratch).join("hive-manager");
+            let path = PathBuf::from(scratch);
+            if path.is_absolute() {
+                return path.join("hive-manager");
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "ignoring relative AGENT_SCRATCH_DIR override; falling back to system temp"
+            );
         }
     }
     fallback_temp.join("hive-manager")
@@ -119,10 +133,15 @@ fn is_codex(command: &str) -> bool {
 const STALE_STORE_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Dedicated subdirectory for Windows agent batch launchers (`agent-<uuid>.bat` /
-/// `hive_agent_<uuid>.bat`), keeping them isolated from shared scratch directories.
+/// Dedicated subdirectory inside the current user's private `%TEMP%` for tiny executable
+/// Windows agent batch launchers (`agent-<uuid>.bat` / `hive_agent_<uuid>.bat`).
+///
+/// Keeping launchers in the user's private temp directory avoids inheriting looser ACLs
+/// from a shared scratch volume while still letting startup cleanup sweep expired files.
 pub fn batch_launcher_root() -> PathBuf {
-    hive_temp_root().join("batch-launchers")
+    std::env::temp_dir()
+        .join("hive-manager")
+        .join("batch-launchers")
 }
 
 /// Whether `name` matches one of Hive Manager's exact UUID-based Windows batch launchers.
@@ -154,7 +173,13 @@ pub fn cleanup_stale_stores() {
     let now = std::time::SystemTime::now();
     cleanup_stale_cli_stores_in(&store_root(), now);
     #[cfg(windows)]
-    cleanup_stale_batch_wrappers_in(&[batch_launcher_root(), hive_temp_root()], now);
+    cleanup_stale_batch_wrappers_in(
+        &[
+            batch_launcher_root(),
+            std::env::temp_dir().join("hive-manager"),
+        ],
+        now,
+    );
 }
 
 fn cleanup_stale_cli_stores_in(root: &Path, now: std::time::SystemTime) {
@@ -326,38 +351,64 @@ mod tests {
     #[test]
     fn hive_temp_root_prefers_explicit_env_then_agent_scratch_then_fallback() {
         use std::ffi::OsString;
-        let fallback = PathBuf::from("/sys/tmp");
+        let fallback = if cfg!(windows) {
+            PathBuf::from(r"C:\sys\tmp")
+        } else {
+            PathBuf::from("/sys/tmp")
+        };
+        let custom = if cfg!(windows) {
+            r"D:\custom-hive"
+        } else {
+            "/d/custom-hive"
+        };
+        let scratch = if cfg!(windows) {
+            r"D:\agent-scratch"
+        } else {
+            "/d/agent-scratch"
+        };
 
         let explicit = hive_temp_root_with(
             false,
             |k| match k {
-                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from("/d/custom-hive")),
-                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from(custom)),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from(scratch)),
                 _ => None,
             },
             fallback.clone(),
         );
-        assert_eq!(explicit, PathBuf::from("/d/custom-hive"));
+        assert_eq!(explicit, PathBuf::from(custom));
 
         let from_scratch = hive_temp_root_with(
             false,
             |k| match k {
-                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from(scratch)),
                 _ => None,
             },
             fallback.clone(),
         );
-        assert_eq!(from_scratch, PathBuf::from("/d/agent-scratch").join("hive-manager"));
+        assert_eq!(from_scratch, PathBuf::from(scratch).join("hive-manager"));
 
         let default_root = hive_temp_root_with(false, |_| None, fallback.clone());
         assert_eq!(default_root, fallback.join("hive-manager"));
+
+        // Relative overrides must be ignored so child processes with a different cwd never break.
+        let relative = hive_temp_root_with(
+            false,
+            |k| match k {
+                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from("relative/hive")),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from("relative/scratch")),
+                _ => None,
+            },
+            fallback.clone(),
+        );
+        assert_eq!(relative, fallback.join("hive-manager"));
 
         // Isolated fixture instances must ignore host scratch overrides.
         let isolated = hive_temp_root_with(
             true,
             |k| match k {
-                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from("/d/custom-hive")),
-                "AGENT_SCRATCH_DIR" => Some(OsString::from("/d/agent-scratch")),
+                "HIVE_MANAGER_TEMP_DIR" => Some(OsString::from(custom)),
+                "AGENT_SCRATCH_DIR" => Some(OsString::from(scratch)),
                 _ => None,
             },
             fallback.clone(),

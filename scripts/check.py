@@ -3,6 +3,7 @@ import argparse
 import atexit
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ BIND_ERRORS = ('only one usage of each socket address', 'address already in use'
 DEFAULT_MIN_FREE_GB = 20.0
 DEFAULT_HARD_MIN_FREE_GB = 10.0
 _ACTIVE_CHILDREN = set()
+_IN_REPLAY_WORKER = False
 
 
 def process_options(cwd):
@@ -33,7 +35,7 @@ def process_options(cwd):
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = 0
         options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
+    elif not _IN_REPLAY_WORKER:
         options['start_new_session'] = True
     return options
 
@@ -139,6 +141,10 @@ def run(args, cwd=ROOT):
             except subprocess.TimeoutExpired:
                 pass
         reader.join(timeout=5.0)
+        if reader.is_alive():
+            _terminate_process_tree(proc)
+            reader.join(timeout=5.0)
+            raise RuntimeError(f'{args[0]} output stream did not close; no attestation written.')
     except BaseException:
         _terminate_process_tree(proc)
         raise
@@ -247,8 +253,8 @@ def _float_env(name, default):
         value = float(raw)
     except ValueError:
         raise SystemExit(f'{name} must be a non-negative number of GB, got {raw!r}')
-    if value < 0:
-        raise SystemExit(f'{name} must be a non-negative number of GB, got {raw!r}')
+    if not math.isfinite(value) or value < 0:
+        raise SystemExit(f'{name} must be a non-negative finite number of GB, got {raw!r}')
     return value
 
 
@@ -410,27 +416,18 @@ def _cleanup_run_containers(snapshot):
                 mounts = []
             records.append((cid.strip(), name.strip().lstrip('/'), wd.strip(), net_mode.strip(), mounts))
 
-        owned_ids = set()
-        owned_networks = []
-        for cid, _cname, wd, net_mode, mounts in records:
-            mount_hit = any(_matches_workdir(m.get('Destination', ''), workdirs) for m in mounts if isinstance(m, dict))
-            if _matches_workdir(wd, workdirs) or mount_hit:
-                owned_ids.add(cid)
-                if net_mode.startswith('act-') and net_mode.endswith('-network') and net_mode not in owned_networks:
-                    owned_networks.append(net_mode)
-
-        # Include any service container whose --workdir was overridden but shares this job's act network.
-        if owned_networks:
-            for cid, _cname, _wd, net_mode, _mounts in records:
-                if net_mode in owned_networks:
-                    owned_ids.add(cid)
-
         owned_containers = []
         owned_volumes = []
-        for cid, cname, _wd, _net_mode, mounts in records:
-            if cid not in owned_ids:
+        owned_networks = []
+        for cid, cname, wd, net_mode, mounts in records:
+            if not cname.startswith('act-'):
+                continue
+            mount_hit = any(_matches_workdir(m.get('Destination', ''), workdirs) for m in mounts if isinstance(m, dict))
+            if not (_matches_workdir(wd, workdirs) or mount_hit):
                 continue
             owned_containers.append(cid)
+            if net_mode.startswith('act-') and net_mode.endswith('-network') and net_mode not in owned_networks:
+                owned_networks.append(net_mode)
             for m in mounts:
                 if not isinstance(m, dict) or m.get('Type') != 'volume':
                     continue
@@ -664,6 +661,10 @@ def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
             except subprocess.TimeoutExpired:
                 pass
         reader.join(timeout=5.0)
+        if reader.is_alive():
+            _terminate_process_tree(process)
+            reader.join(timeout=5.0)
+            raise RuntimeError('Heavy gate output stream did not close; no attestation written.')
         if rc:
             raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
     except BaseException:
@@ -682,10 +683,14 @@ def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
 
 def replay_worker(temp, sha):
     # The private worker replays the checked-out job list. Attestation remains with the parent.
+    global _IN_REPLAY_WORKER
     if os.environ.get('HIVE_GATE_HELD') != '1':
         raise SystemExit('The replay worker requires a held gate.')
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise SystemExit('Invalid replay HEAD.')
+    # Keep child processes (including act) in the parent hive-guard POSIX process group
+    # so a single parent killpg terminates the whole replay tree together on cancel.
+    _IN_REPLAY_WORKER = True
 
     def _on_worker_signal(signum, _frame):
         if signum == signal.SIGINT:
