@@ -352,6 +352,67 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
     ),
     preset!(
         "codex",
+        "codex-gpt-6-3-astra",
+        "GPT-6.3 Astra",
+        "gpt-6.3-astra",
+        3
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-low",
+        "GPT-6.3 Astra (Low effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"low\""
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-medium",
+        "GPT-6.3 Astra (Medium effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"medium\""
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-high",
+        "GPT-6.3 Astra (High effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"high\""
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-xhigh",
+        "GPT-6.3 Astra (Extra high effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"xhigh\""
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-max",
+        "GPT-6.3 Astra (Max effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"max\""
+    ),
+    preset!(
+        "codex",
+        "codex-gpt-6-3-astra-ultra",
+        "GPT-6.3 Astra (Ultra effort)",
+        "gpt-6.3-astra",
+        3,
+        "-c",
+        "model_reasoning_effort=\"ultra\""
+    ),
+    preset!(
+        "codex",
         "codex-gpt-6-2-sol",
         "GPT-6.2 Sol",
         "gpt-6.2-sol",
@@ -1737,13 +1798,13 @@ mod tests {
             assert_eq!(expansion.resolved.flags, preset.flags.to_vec());
         }
 
-        assert_eq!(preset_catalogue().len(), 115);
+        assert_eq!(preset_catalogue().len(), 122);
         assert_eq!(
             provider_counts,
             std::collections::BTreeMap::from([
                 ("antigravity", 20),
                 ("claude", 22),
-                ("codex", 68),
+                ("codex", 75),
                 ("cursor", 5),
             ])
         );
@@ -1761,12 +1822,12 @@ mod tests {
             .filter(|preset| preset.provider == "codex")
             .map(|preset| preset.id)
             .collect();
-        assert_eq!(codex_ids.first(), Some(&"codex-gpt-6-2-sol"));
+        assert_eq!(codex_ids.first(), Some(&"codex-gpt-6-3-astra"));
         let first_legacy = codex_ids
             .iter()
             .position(|id| id.starts_with("codex-gpt-5-6-"))
             .unwrap();
-        assert_eq!(first_legacy, 41, "GPT-6.x presets must precede legacy 5.6");
+        assert_eq!(first_legacy, 48, "GPT-6.x presets must precede legacy 5.6");
         assert_eq!(
             expand_preset("codex", "codex-gpt-5-6-sol-medium")
                 .unwrap()
@@ -1861,6 +1922,7 @@ mod tests {
             }
         }
         for (base_id, model) in [
+            ("codex-gpt-6-3-astra", "gpt-6.3-astra"),
             ("codex-gpt-6-2-sol", "gpt-6.2-sol"),
             ("codex-gpt-6-2-astra", "gpt-6.2-astra"),
             ("codex-gpt-6-1-sol", "gpt-6.1-sol"),
