@@ -1091,7 +1091,7 @@ impl PtySession {
     fn write_temp_batch(content: &str) -> Result<std::path::PathBuf, PtyError> {
         use std::io::Write;
 
-        let temp_dir = std::env::temp_dir().join("hive-manager");
+        let temp_dir = crate::cli::agent_store::batch_launcher_root();
         std::fs::create_dir_all(&temp_dir)
             .map_err(|e| PtyError::CreateError(format!("Failed to create temp dir: {}", e)))?;
 

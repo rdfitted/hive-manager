@@ -42,9 +42,11 @@ class ReplayIsolationTests(unittest.TestCase):
                     return b"Job succeeded"
                 raise AssertionError(args)
 
-            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
-                    patch.object(gate.shutil, "which", return_value="act"), \
+            with patch.dict("os.environ", dict(ISOLATED_GATE_ENV, LOCAL_GATE_TEMP_DIR=str(root / "gate-tmp")), clear=False), \
+                    patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
+                    patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
                     patch.object(gate, "snapshot_checkout", return_value=root), \
+                    patch.object(gate, "ensure_disk_space"), \
                     patch.object(Path, "home", return_value=root), \
                     patch.object(sys, "argv", ["check.py", "--pr", "1"]):
                 gate.main()
@@ -124,7 +126,13 @@ class ArtifactPortTests(unittest.TestCase):
                 raise AssertionError(args)
 
             free_port = patch.object(gate, "free_port", side_effect=ports) if ports else patch.object(gate, "free_port", wraps=gate.free_port)
-            with patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run),                     patch.object(gate.shutil, "which", return_value="act"),                     patch.object(gate, "snapshot_checkout", return_value=root),                     patch.object(Path, "home", return_value=root),                     patch.object(sys, "argv", ["check.py", "--pr", "1"]), free_port:
+            with patch.dict("os.environ", dict(ISOLATED_GATE_ENV, LOCAL_GATE_TEMP_DIR=str(root / "gate-tmp")), clear=False), \
+                    patch.object(gate, "ROOT", root), patch.object(gate, "run", side_effect=run), \
+                    patch.object(gate.shutil, "which", side_effect=lambda name: "act" if name == "act" else None), \
+                    patch.object(gate, "snapshot_checkout", return_value=root), \
+                    patch.object(gate, "ensure_disk_space"), \
+                    patch.object(Path, "home", return_value=root), \
+                    patch.object(sys, "argv", ["check.py", "--pr", "1"]), free_port:
                 try:
                     gate.main()
                 finally:
@@ -174,6 +182,200 @@ class ArtifactPortTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.replay([RuntimeError(other), b"Job succeeded"], ports=[40001, 40002])
         self.assertEqual(len(self.replayed), 1)
+
+
+ISOLATED_GATE_ENV = {
+    "AGENT_SCRATCH_DIR": "",
+    "LOCAL_GATE_TEMP_DIR": "",
+    "ACT_ACTION_CACHE_DIR": "",
+    "ACT_CACHE_SERVER_DIR": "",
+    "LOCAL_GATE_MIN_FREE_GB": "",
+    "LOCAL_GATE_HARD_MIN_FREE_GB": "",
+}
+
+
+class DiskHygieneTests(unittest.TestCase):
+    """Local gate must stay off C:, clean up on failure/read-only files, and enforce low-disk guard."""
+
+    def test_managed_gate_dir_cleans_readonly_files_and_tarballs_on_failure(self):
+        import os
+        import stat
+        created = []
+        with tempfile.TemporaryDirectory() as parent:
+            with self.assertRaises(RuntimeError):
+                with gate.managed_gate_dir(Path(parent)) as temp:
+                    created.append(temp)
+                    pack = temp / "checkout" / ".git" / "objects" / "pack"
+                    pack.mkdir(parents=True)
+                    ro = pack / "pack-test.pack"
+                    ro.write_bytes(b"packdata")
+                    os.chmod(ro, stat.S_IREAD)
+                    act_tmp = temp / "act-tmp"
+                    act_tmp.mkdir()
+                    (act_tmp / "act123456789").write_bytes(b"tarball")
+                    raise RuntimeError("simulated gate failure")
+            self.assertEqual(len(created), 1)
+            self.assertFalse(created[0].exists(), "gate temp dir must be deleted after failure")
+
+    def test_gate_temp_parent_and_act_cache_args_honor_env(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            env = dict(ISOLATED_GATE_ENV, AGENT_SCRATCH_DIR=scratch)
+            with patch.dict("os.environ", env, clear=False):
+                parent = gate.gate_temp_parent()
+                self.assertEqual(parent, (Path(scratch) / "local-gate").resolve())
+                self.assertTrue(parent.is_dir())
+                cache_args = gate.act_cache_args()
+                self.assertIn("--action-cache-path", cache_args)
+                self.assertIn("--cache-server-path", cache_args)
+                self.assertEqual(
+                    Path(cache_args[cache_args.index("--action-cache-path") + 1]),
+                    (Path(scratch) / "act-cache" / "actions").resolve(),
+                )
+
+    def test_replay_routes_act_temp_into_gate_dir_and_restores_env(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            (temp_path / "checkout").mkdir()
+            (temp_path / "checkout" / "ci.yml").write_text("jobs: {}", encoding="utf-8")
+            (temp_path / "event.json").write_text("{}", encoding="utf-8")
+            (temp_path / "empty").write_text("", encoding="utf-8")
+            logs = temp_path / "logs"
+            logs.mkdir()
+            seen_temp = []
+            orig_temp = os.environ.get("TEMP")
+
+            def fake_run(args, cwd=None):
+                seen_temp.append(os.environ.get("TEMP"))
+                return b"Job succeeded"
+
+            with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                    patch.object(gate, "run", side_effect=fake_run):
+                gate.replay_jobs([{"workflow": "ci.yml", "job": "test"}], temp_path, logs)
+            self.assertEqual(seen_temp, [str(temp_path / "act-tmp")])
+            self.assertEqual(os.environ.get("TEMP"), orig_temp)
+
+    def test_low_disk_guard_skips_janitor_above_20gb(self):
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", return_value=25 * 1024 ** 3), \
+                patch.object(gate, "run_janitor") as janitor:
+            gate.ensure_disk_space()
+            janitor.assert_not_called()
+
+    def test_low_disk_guard_runs_janitor_under_20gb_and_passes_above_10gb(self):
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", side_effect=[15 * 1024 ** 3, 22 * 1024 ** 3, 22 * 1024 ** 3]), \
+                patch.object(gate, "run_janitor", return_value=True) as janitor:
+            gate.ensure_disk_space()
+            janitor.assert_called_once()
+
+    def test_low_disk_guard_fails_fast_under_10gb_after_janitor(self):
+        with patch.dict("os.environ", ISOLATED_GATE_ENV, clear=False), \
+                patch.object(gate, "disk_free_bytes", side_effect=[8 * 1024 ** 3, 9 * 1024 ** 3]), \
+                patch.object(gate, "run_janitor", return_value=True) as janitor:
+            with self.assertRaises(SystemExit) as ctx:
+                gate.ensure_disk_space()
+            janitor.assert_called_once()
+            self.assertIn("Refusing to start local gate", str(ctx.exception))
+
+    def test_cleanup_run_containers_removes_job_service_volumes_and_network(self):
+        with tempfile.TemporaryDirectory() as parent:
+            snapshot = Path(parent) / "local-gate-run42" / "checkout"
+            snapshot.mkdir(parents=True)
+            expected_wd = gate._to_act_container_path(str(snapshot.resolve()))
+            other_wd = gate._to_act_container_path(str((Path(parent) / "local-gate-other" / "checkout").resolve()))
+            job_name = "act-CI-test-deadbeef"
+            net_name = f"{job_name}-test-network"
+            job_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": expected_wd},
+                {"Type": "volume", "Name": f"{job_name}-env", "Destination": "/var/run/act"},
+                {"Type": "volume", "Name": "act-toolcache", "Destination": "/opt/hostedtoolcache"},
+            ])
+            svc1_mounts = json.dumps([])
+            svc2_mounts = json.dumps([])
+            other_mounts = json.dumps([
+                {"Type": "volume", "Name": "act-other-1234", "Destination": other_wd},
+            ])
+            step_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": "/github/workspace"},
+            ])
+            inspect_stdout = "\n".join([
+                f"cid-job\t/{job_name}\t{expected_wd}\thost\t{job_mounts}",
+                f"cid-svc1\t/{job_name}-postgres\t/\t{net_name}\t{svc1_mounts}",
+                f"cid-step\t/act-step-action-9999\t/github/workspace\thost\t{step_mounts}",
+                f"cid-foreign\t/debug-helper\t/data\t{net_name}\t{svc2_mounts}",
+                f"cid-foreign-act\t/act-unrelated-helper\t/data\t{net_name}\t{svc2_mounts}",
+                f"cid-other\t/act-other-1234\t{other_wd}\thost\t{other_mounts}",
+            ]).encode("utf-8")
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd == ["docker", "ps", "-aq"]:
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-step\ncid-foreign\ncid-foreign-act\ncid-other\n"})()
+                if cmd[:2] == ["docker", "inspect"]:
+                    return type("R", (), {"returncode": 0, "stdout": inspect_stdout})()
+                return type("R", (), {"returncode": 0, "stdout": b""})()
+
+            with patch.object(gate.shutil, "which", return_value="docker"), \
+                    patch.object(gate.subprocess, "run", side_effect=fake_run):
+                gate._cleanup_run_containers(snapshot)
+
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1", "cid-step"], calls)
+            self.assertIn(["docker", "volume", "rm", "-f", job_name, f"{job_name}-env"], calls)
+            self.assertIn(["docker", "network", "rm", net_name], calls)
+            for cmd in calls:
+                self.assertNotIn("cid-foreign", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
+                self.assertNotIn("cid-foreign-act", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
+                self.assertNotIn("cid-other", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
+                self.assertNotIn("act-toolcache", cmd)
+
+    def test_cleanup_run_containers_survives_partial_inspect_failure(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as parent:
+            snapshot = Path(parent) / "local-gate-run99" / "checkout"
+            snapshot.mkdir(parents=True)
+            expected_wd = gate._to_act_container_path(str(snapshot.resolve()))
+            job_name = "act-CI-test-cafebabe"
+            job_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": expected_wd},
+            ])
+            inspect_stdout = f"cid-job\t/{job_name}\t{expected_wd}\thost\t{job_mounts}\n".encode("utf-8")
+
+            calls = []
+            stderr_modes = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                stderr_modes.append(kwargs.get("stderr"))
+                if cmd == ["docker", "ps", "-aq"]:
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-gone\ncid-job\n"})()
+                if cmd[:2] == ["docker", "inspect"]:
+                    return type("R", (), {"returncode": 1, "stdout": inspect_stdout})()
+                return type("R", (), {"returncode": 0, "stdout": b""})()
+
+            with patch.object(gate.shutil, "which", return_value="docker"), \
+                    patch.object(gate.subprocess, "run", side_effect=fake_run):
+                gate._cleanup_run_containers(snapshot)
+
+            self.assertEqual(stderr_modes[:2], [subprocess.DEVNULL, subprocess.DEVNULL])
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job"], calls)
+            self.assertIn(["docker", "volume", "rm", "-f", job_name], calls)
+
+    def test_run_kills_descendant_holding_stdout_after_leader_exits(self):
+        script = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])"
+        )
+        orig_join = gate.threading.Thread.join
+
+        def fast_join(self, timeout=None):
+            return orig_join(self, timeout=0.3 if timeout == 5.0 else timeout)
+
+        with patch.object(gate.threading.Thread, "join", fast_join):
+            with self.assertRaisesRegex(RuntimeError, "output stream did not close"):
+                gate.run([sys.executable, "-c", script])
 
 
 if __name__ == "__main__":
