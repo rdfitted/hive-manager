@@ -24,7 +24,126 @@ BIND_ERRORS = ('only one usage of each socket address', 'address already in use'
 DEFAULT_MIN_FREE_GB = 20.0
 DEFAULT_HARD_MIN_FREE_GB = 10.0
 _ACTIVE_CHILDREN = set()
+_PROCESS_JOBS = {}
 _IN_REPLAY_WORKER = False
+
+
+def _attach_windows_job(proc):
+    """Assign a Windows child process to a kill-on-close Job Object so descendants die even after the leader exits."""
+    if os.name != 'nt' or not hasattr(proc, '_handle'):
+        return None
+    try:
+        handle = int(proc._handle)
+    except (TypeError, ValueError):
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                'ReadOperationCount', 'WriteOperationCount', 'OtherOperationCount',
+                'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount',
+            )]
+
+        class _BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ('PerProcessUserTimeLimit', ctypes.c_int64),
+                ('PerJobUserTimeLimit', ctypes.c_int64),
+                ('LimitFlags', wt.DWORD),
+                ('MinimumWorkingSetSize', ctypes.c_size_t),
+                ('MaximumWorkingSetSize', ctypes.c_size_t),
+                ('ActiveProcessLimit', wt.DWORD),
+                ('Affinity', ctypes.c_size_t),
+                ('PriorityClass', wt.DWORD),
+                ('SchedulingClass', wt.DWORD),
+            ]
+
+        class _ExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ('BasicLimitInformation', _BasicLimit),
+                ('IoInfo', _IoCounters),
+                ('ProcessMemoryLimit', ctypes.c_size_t),
+                ('JobMemoryLimit', ctypes.c_size_t),
+                ('PeakProcessMemoryUsed', ctypes.c_size_t),
+                ('PeakJobMemoryUsed', ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+        k32.CreateJobObjectW.restype = wt.HANDLE
+        k32.SetInformationJobObject.argtypes = [wt.HANDLE, wt.INT, wt.LPVOID, wt.DWORD]
+        k32.SetInformationJobObject.restype = wt.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return None
+        if not k32.AssignProcessToJobObject(job, handle):
+            k32.CloseHandle(job)
+            return None
+        _PROCESS_JOBS[proc] = job
+        return job
+    except Exception:
+        return None
+
+
+def _close_windows_job(proc, terminate=False):
+    job = _PROCESS_JOBS.pop(proc, None)
+    if not job:
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+        k32.TerminateJobObject.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        if terminate:
+            k32.TerminateJobObject(job, 1)
+        k32.CloseHandle(job)
+        return True
+    except Exception:
+        return False
+
+
+@contextmanager
+def _cancellation_signals():
+    """Convert SIGINT/SIGTERM/SIGBREAK into Python exceptions so finally blocks clean up."""
+    prev_handlers = {}
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, 'SIGBREAK'):
+        signals.append(signal.SIGBREAK)
+
+    def _on_signal(signum, _frame):
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    for sig in signals:
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+    try:
+        yield prev_handlers
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
 
 def process_options(cwd):
@@ -54,6 +173,9 @@ def _terminate_process_tree(proc):
             pass
     try:
         if os.name == 'nt':
+            # Always terminate the Job Object even when the leader already exited, so any
+            # surviving descendant still holding stdout or workspace files is killed too.
+            _close_windows_job(proc, terminate=True)
             if proc.poll() is None:
                 try:
                     subprocess.run(
@@ -72,27 +194,52 @@ def _terminate_process_tree(proc):
                     except (OSError, subprocess.TimeoutExpired):
                         pass
         else:
-            # Always signal the entire POSIX process group even if the leader already exited
-            # while descendants still hold files or inherited pipes open.
+            # Signal the child's own POSIX process group when it leads one; otherwise (e.g.
+            # inside replay_worker where start_new_session is omitted so children share the
+            # parent hive-guard group), terminate and kill the child directly.
+            owns_pgroup = False
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                owns_pgroup = (os.getpgid(proc.pid) == proc.pid)
             except (ProcessLookupError, OSError):
-                pass
-            deadline = time.monotonic() + 3.0
-            alive = True
-            while time.monotonic() < deadline:
-                proc.poll()
                 try:
                     os.killpg(proc.pid, 0)
+                    owns_pgroup = True
                 except (ProcessLookupError, OSError):
-                    alive = False
-                    break
-                time.sleep(0.05)
-            if alive:
+                    owns_pgroup = False
+
+            if owns_pgroup:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except (ProcessLookupError, OSError):
                     pass
+                deadline = time.monotonic() + 3.0
+                alive = True
+                while time.monotonic() < deadline:
+                    proc.poll()
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except (ProcessLookupError, OSError):
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                if alive:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, OSError):
+                        pass
+            elif proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and proc.poll() is None:
+                    time.sleep(0.05)
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
             try:
                 proc.wait(timeout=3)
             except (OSError, subprocess.TimeoutExpired):
@@ -112,8 +259,10 @@ def _terminate_active_children():
             _ACTIVE_CHILDREN.discard(proc)
 
 
-def run(args, cwd=ROOT):
+def _run_supervised(args, cwd=ROOT, timeout=None):
+    """Run a child with interruptible draining, Windows Job Object / POSIX group kill, and optional timeout."""
     proc = subprocess.Popen(args, **process_options(cwd))
+    _attach_windows_job(proc)
     _ACTIVE_CHILDREN.add(proc)
     chunks = []
 
@@ -131,12 +280,21 @@ def run(args, cwd=ROOT):
 
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
     try:
         # Poll with a short timeout so Windows console interrupts wake the main thread promptly
         # instead of blocking inside an uninterruptible anonymous-pipe read or busy-spinning on EOF.
         while True:
+            wait_step = 0.1
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_process_tree(proc)
+                    reader.join(timeout=5.0)
+                    raise subprocess.TimeoutExpired(args, timeout, output=b''.join(chunks))
+                wait_step = min(wait_step, remaining)
             try:
-                proc.wait(timeout=0.1)
+                proc.wait(timeout=wait_step)
                 break
             except subprocess.TimeoutExpired:
                 pass
@@ -154,11 +312,16 @@ def run(args, cwd=ROOT):
                 proc.stdout.close()
             except OSError:
                 pass
-        if proc.poll() is not None:
+        if proc.poll() is not None and not reader.is_alive():
+            _close_windows_job(proc, terminate=False)
             _ACTIVE_CHILDREN.discard(proc)
-    output = b''.join(chunks)
-    if proc.returncode:
-        raise RuntimeError(f'{args[0]} failed ({proc.returncode}); no attestation written.\n'
+    return proc.returncode, b''.join(chunks)
+
+
+def run(args, cwd=ROOT):
+    returncode, output = _run_supervised(args, cwd=cwd)
+    if returncode:
+        raise RuntimeError(f'{args[0]} failed ({returncode}); no attestation written.\n'
                            + output.decode('utf-8', errors='replace'))
     return output
 
@@ -283,13 +446,14 @@ def run_janitor():
     script, cmd = entry
     print(f'Low disk space detected; running janitor: {script}', flush=True)
     try:
-        proc = subprocess.run(cmd, **process_options(ROOT), timeout=600)
-    except (OSError, subprocess.SubprocessError) as exc:
+        with _cancellation_signals():
+            returncode, output = _run_supervised(cmd, cwd=ROOT, timeout=600)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         print(f'Warning: janitor failed ({exc}); continuing to disk check.', file=sys.stderr, flush=True)
         return False
-    if proc.stdout:
-        print(proc.stdout.decode('utf-8', errors='replace').strip(), flush=True)
-    return proc.returncode == 0
+    if output:
+        print(output.decode('utf-8', errors='replace').strip(), flush=True)
+    return returncode == 0
 
 
 def ensure_disk_space(temp_parent=None):
@@ -416,16 +580,13 @@ def _cleanup_run_containers(snapshot):
                 mounts = []
             records.append((cid.strip(), name.strip().lstrip('/'), wd.strip(), net_mode.strip(), mounts))
 
-        owned_containers = []
+        owned_ids = set()
         owned_volumes = []
         owned_networks = []
-        for cid, cname, wd, net_mode, mounts in records:
-            if not cname.startswith('act-'):
-                continue
-            mount_hit = any(_matches_workdir(m.get('Destination', ''), workdirs) for m in mounts if isinstance(m, dict))
-            if not (_matches_workdir(wd, workdirs) or mount_hit):
-                continue
-            owned_containers.append(cid)
+        owned_job_cnames = []
+
+        def _record_container(cid, cname, net_mode, mounts):
+            owned_ids.add(cid)
             if net_mode.startswith('act-') and net_mode.endswith('-network') and net_mode not in owned_networks:
                 owned_networks.append(net_mode)
             for m in mounts:
@@ -434,6 +595,36 @@ def _cleanup_run_containers(snapshot):
                 vname = m.get('Name', '')
                 if vname in (cname, f'{cname}-env') and vname not in owned_volumes:
                     owned_volumes.append(vname)
+
+        # Pass 1: match act-* containers directly tied to this replay's unique snapshot workdir/mounts.
+        for cid, cname, wd, net_mode, mounts in records:
+            if not cname.startswith('act-'):
+                continue
+            mount_hit = any(_matches_workdir(m.get('Destination', ''), workdirs) for m in mounts if isinstance(m, dict))
+            if _matches_workdir(wd, workdirs) or mount_hit:
+                _record_container(cid, cname, net_mode, mounts)
+                if cname not in owned_job_cnames:
+                    owned_job_cnames.append(cname)
+
+        # Pass 2: include act service containers (whose --workdir may be overridden by the service image,
+        # e.g. '/', and whose job container may use 'host' networking while services use act-*-network)
+        # that carry nektos/act's job-name prefix on an act-*-network, plus act step containers mounting
+        # this job's named workspace volume (e.g. at /github/workspace).
+        if owned_job_cnames or owned_volumes:
+            svc_prefixes = tuple(jc[:63].rstrip('-') + '-' for jc in owned_job_cnames)
+            for cid, cname, _wd, net_mode, mounts in records:
+                if cid in owned_ids or not cname.startswith('act-'):
+                    continue
+                on_act_net = net_mode.startswith('act-') and net_mode.endswith('-network')
+                same_job_service = bool(on_act_net and svc_prefixes and cname.startswith(svc_prefixes))
+                mounts_job_vol = any(
+                    isinstance(m, dict) and m.get('Type') == 'volume' and m.get('Name', '') in owned_volumes
+                    for m in mounts
+                )
+                if same_job_service or mounts_job_vol:
+                    _record_container(cid, cname, net_mode, mounts)
+
+        owned_containers = [cid for cid, *_ in records if cid in owned_ids]
 
         if owned_containers:
             subprocess.run(
@@ -639,6 +830,7 @@ def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
     command = [guard, 'gate', 'run', 'heavy', '--', sys.executable, str(Path(__file__).resolve()),
                '--replay-jobs', str(temp), sha]
     process = subprocess.Popen(command, **process_options(ROOT))
+    _attach_windows_job(process)
     _ACTIVE_CHILDREN.add(process)
 
     def _pump():
@@ -676,7 +868,8 @@ def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
                 process.stdout.close()
             except OSError:
                 pass
-        if process.poll() is not None:
+        if process.poll() is not None and not reader.is_alive():
+            _close_windows_job(process, terminate=False)
             _ACTIVE_CHILDREN.discard(process)
     return json.loads((temp / 'replay-jobs.json').read_text(encoding='utf-8'))
 
@@ -691,31 +884,22 @@ def replay_worker(temp, sha):
     # Keep child processes (including act) in the parent hive-guard POSIX process group
     # so a single parent killpg terminates the whole replay tree together on cancel.
     _IN_REPLAY_WORKER = True
-
-    def _on_worker_signal(signum, _frame):
-        if signum == signal.SIGINT:
-            raise KeyboardInterrupt
-        raise SystemExit(128 + signum)
-
-    for sig in (signal.SIGINT, signal.SIGTERM, *(s for s in (getattr(signal, 'SIGBREAK', None),) if s is not None)):
-        try:
-            signal.signal(sig, _on_worker_signal)
-        except (ValueError, OSError):
-            pass
-
     try:
-        if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha:
-            raise SystemExit('The checkout changed before replay; no attestation written.')
-        snapshot = temp / 'checkout'
-        if run(['git', '-C', str(snapshot), 'rev-parse', 'HEAD']).decode().strip() != sha:
-            raise SystemExit('The replay snapshot does not match HEAD.')
-        jobs = json.loads((snapshot / 'scripts/local-gate.json').read_text(encoding='utf-8'))['jobs']
-        gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
-        results = replay_jobs(jobs, temp, gitdir / 'local-gate-logs' / sha)
-        (temp / 'replay-jobs.json').write_text(json.dumps(results), encoding='utf-8')
+        with _cancellation_signals():
+            if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha:
+                raise SystemExit('The checkout changed before replay; no attestation written.')
+            snapshot = temp / 'checkout'
+            if run(['git', '-C', str(snapshot), 'rev-parse', 'HEAD']).decode().strip() != sha:
+                raise SystemExit('The replay snapshot does not match HEAD.')
+            jobs = json.loads((snapshot / 'scripts/local-gate.json').read_text(encoding='utf-8'))['jobs']
+            gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
+            results = replay_jobs(jobs, temp, gitdir / 'local-gate-logs' / sha)
+            (temp / 'replay-jobs.json').write_text(json.dumps(results), encoding='utf-8')
     except BaseException:
         _terminate_active_children()
         raise
+    finally:
+        _IN_REPLAY_WORKER = False
 
 
 def main(argv=None):

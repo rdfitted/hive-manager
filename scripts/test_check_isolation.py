@@ -296,10 +296,15 @@ class DiskHygieneTests(unittest.TestCase):
             other_mounts = json.dumps([
                 {"Type": "volume", "Name": "act-other-1234", "Destination": other_wd},
             ])
+            step_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": "/github/workspace"},
+            ])
             inspect_stdout = "\n".join([
-                f"cid-job\t/{job_name}\t{expected_wd}\t{net_name}\t{job_mounts}",
-                f"cid-svc1\t/{job_name}-postgres\t{expected_wd}\t{net_name}\t{svc1_mounts}",
+                f"cid-job\t/{job_name}\t{expected_wd}\thost\t{job_mounts}",
+                f"cid-svc1\t/{job_name}-postgres\t/\t{net_name}\t{svc1_mounts}",
+                f"cid-step\t/act-step-action-9999\t/github/workspace\thost\t{step_mounts}",
                 f"cid-foreign\t/debug-helper\t/data\t{net_name}\t{svc2_mounts}",
+                f"cid-foreign-act\t/act-unrelated-helper\t/data\t{net_name}\t{svc2_mounts}",
                 f"cid-other\t/act-other-1234\t{other_wd}\thost\t{other_mounts}",
             ]).encode("utf-8")
 
@@ -308,7 +313,7 @@ class DiskHygieneTests(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 calls.append(cmd)
                 if cmd == ["docker", "ps", "-aq"]:
-                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-foreign\ncid-other\n"})()
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-job\ncid-svc1\ncid-step\ncid-foreign\ncid-foreign-act\ncid-other\n"})()
                 if cmd[:2] == ["docker", "inspect"]:
                     return type("R", (), {"returncode": 0, "stdout": inspect_stdout})()
                 return type("R", (), {"returncode": 0, "stdout": b""})()
@@ -317,11 +322,12 @@ class DiskHygieneTests(unittest.TestCase):
                     patch.object(gate.subprocess, "run", side_effect=fake_run):
                 gate._cleanup_run_containers(snapshot)
 
-            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1"], calls)
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job", "cid-svc1", "cid-step"], calls)
             self.assertIn(["docker", "volume", "rm", "-f", job_name, f"{job_name}-env"], calls)
             self.assertIn(["docker", "network", "rm", net_name], calls)
             for cmd in calls:
                 self.assertNotIn("cid-foreign", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
+                self.assertNotIn("cid-foreign-act", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
                 self.assertNotIn("cid-other", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
                 self.assertNotIn("act-toolcache", cmd)
 
@@ -356,6 +362,20 @@ class DiskHygieneTests(unittest.TestCase):
             self.assertEqual(stderr_modes[:2], [subprocess.DEVNULL, subprocess.DEVNULL])
             self.assertIn(["docker", "rm", "-f", "-v", "cid-job"], calls)
             self.assertIn(["docker", "volume", "rm", "-f", job_name], calls)
+
+    def test_run_kills_descendant_holding_stdout_after_leader_exits(self):
+        script = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])"
+        )
+        orig_join = gate.threading.Thread.join
+
+        def fast_join(self, timeout=None):
+            return orig_join(self, timeout=0.3 if timeout == 5.0 else timeout)
+
+        with patch.object(gate.threading.Thread, "join", fast_join):
+            with self.assertRaisesRegex(RuntimeError, "output stream did not close"):
+                gate.run([sys.executable, "-c", script])
 
 
 if __name__ == "__main__":

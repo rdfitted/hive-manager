@@ -72,21 +72,147 @@ pub fn store_root() -> PathBuf {
 /// the per-agent paths are predictable, so without this another local user could pre-own
 /// them. Best-effort: isolation still works if the chmod fails, it is just less private.
 #[cfg(unix)]
-fn restrict_to_current_user(dir: &Path) {
+fn restrict_to_current_user(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
-fn restrict_to_current_user(_dir: &Path) {}
+#[cfg(windows)]
+fn current_user_sid_string() -> std::io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// Create the per-agent store directory, tightening permissions on the shared root.
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; OpenProcessToken initializes `token`.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned token handle returned by OpenProcessToken.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    let _guard = TokenGuard(token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: Querying required buffer size for TokenUser.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has size `needed` as reported by GetTokenInformation.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: GetTokenInformation(TokenUser) populates a valid TOKEN_USER header + SID in `buf`.
+    let sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    if sid.is_null() {
+        return Err(std::io::Error::other("TokenUser returned null SID"));
+    }
+
+    // SAFETY: `sid` is a valid Windows SID owned by `buf`.
+    let (authority, sub_count, subs) = unsafe {
+        let auth_ptr = GetSidIdentifierAuthority(sid);
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if auth_ptr.is_null() || count_ptr.is_null() {
+            return Err(std::io::Error::other("invalid Windows SID"));
+        }
+        let v = (*auth_ptr).Value;
+        let auth: u64 = ((v[0] as u64) << 40)
+            | ((v[1] as u64) << 32)
+            | ((v[2] as u64) << 24)
+            | ((v[3] as u64) << 16)
+            | ((v[4] as u64) << 8)
+            | (v[5] as u64);
+        let count = *count_ptr as u32;
+        let mut sub_vals = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let sub_ptr = GetSidSubAuthority(sid, idx);
+            if sub_ptr.is_null() {
+                return Err(std::io::Error::other("invalid Windows SID sub-authority"));
+            }
+            sub_vals.push(*sub_ptr);
+        }
+        (auth, count, sub_vals)
+    };
+
+    let mut sid_str = format!("S-1-{authority}");
+    for idx in 0..sub_count as usize {
+        sid_str.push('-');
+        sid_str.push_str(&subs[idx].to_string());
+    }
+    Ok(sid_str)
+}
+
+#[cfg(windows)]
+fn restrict_to_current_user(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let sid = current_user_sid_string()?;
+    let icacls = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("icacls.exe"))
+        .unwrap_or_else(|| PathBuf::from("icacls.exe"));
+
+    let status = Command::new(&icacls)
+        .arg(dir)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("*{sid}:(OI)(CI)F"))
+        .arg("*S-1-5-18:(OI)(CI)F")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "icacls failed with status {status} while restricting {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restrict_to_current_user(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Create the per-agent store directory, enforcing current-user-only permissions on the
+/// store root and per-agent directory (required on Windows when relocated off `%TEMP%`).
 pub fn ensure_store_dir(store_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(store_dir)?;
     if let Some(root) = store_dir.parent() {
-        restrict_to_current_user(root);
+        restrict_to_current_user(root)?;
     }
-    restrict_to_current_user(store_dir);
+    restrict_to_current_user(store_dir)?;
     Ok(())
 }
 
@@ -159,6 +285,19 @@ fn is_generated_batch_launcher(name: &str) -> bool {
     uuid::Uuid::parse_str(raw_uuid).is_ok()
 }
 
+/// Whether `name` matches legacy `local_pty` Windows batch launchers (`hive_agent_<uuid>.bat`)
+/// that were previously written directly inside `%TEMP%`.
+#[cfg(any(windows, test))]
+fn is_legacy_local_pty_batch_launcher(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".bat") else {
+        return false;
+    };
+    let Some(raw_uuid) = stem.strip_prefix("hive_agent_") else {
+        return false;
+    };
+    uuid::Uuid::parse_str(raw_uuid).is_ok()
+}
+
 /// Best-effort removal of per-agent stores that have not been touched within the
 /// retention window (#207 fix 6, for the stores this app creates).
 ///
@@ -171,15 +310,28 @@ pub fn cleanup_stale_stores() {
         return;
     }
     let now = std::time::SystemTime::now();
-    cleanup_stale_cli_stores_in(&store_root(), now);
+    let current_root = store_root();
+    let legacy_root = std::env::temp_dir().join("hive-manager").join("cli-state");
+    cleanup_stale_cli_stores_in(&current_root, now);
+    if legacy_root != current_root {
+        cleanup_stale_cli_stores_in(&legacy_root, now);
+    }
     #[cfg(windows)]
-    cleanup_stale_batch_wrappers_in(
-        &[
-            batch_launcher_root(),
-            std::env::temp_dir().join("hive-manager"),
-        ],
-        now,
-    );
+    {
+        cleanup_stale_batch_wrappers_in(
+            &[
+                batch_launcher_root(),
+                std::env::temp_dir().join("hive-manager"),
+            ],
+            now,
+            is_generated_batch_launcher,
+        );
+        cleanup_stale_batch_wrappers_in(
+            &[std::env::temp_dir()],
+            now,
+            is_legacy_local_pty_batch_launcher,
+        );
+    }
 }
 
 fn cleanup_stale_cli_stores_in(root: &Path, now: std::time::SystemTime) {
@@ -224,7 +376,11 @@ fn cleanup_stale_cli_stores_in(root: &Path, now: std::time::SystemTime) {
 }
 
 #[cfg(any(windows, test))]
-fn cleanup_stale_batch_wrappers_in(dirs: &[PathBuf], now: std::time::SystemTime) {
+fn cleanup_stale_batch_wrappers_in(
+    dirs: &[PathBuf],
+    now: std::time::SystemTime,
+    matcher: fn(&str) -> bool,
+) {
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -235,7 +391,7 @@ fn cleanup_stale_batch_wrappers_in(dirs: &[PathBuf], now: std::time::SystemTime)
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if !is_generated_batch_launcher(name_str) {
+            if !matcher(name_str) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -434,12 +590,52 @@ mod tests {
             + STALE_STORE_RETENTION
             + std::time::Duration::from_secs(60);
         cleanup_stale_cli_stores_in(&dir.join("cli-state"), future);
-        cleanup_stale_batch_wrappers_in(&[launchers.clone(), dir.clone()], future);
+        cleanup_stale_batch_wrappers_in(
+            &[launchers.clone(), dir.clone()],
+            future,
+            is_generated_batch_launcher,
+        );
 
         assert!(!generated_a.exists(), "expired agent-<uuid>.bat should be removed");
         assert!(!generated_b.exists(), "expired hive_agent_<uuid>.bat should be removed");
         assert!(unrelated.exists(), "non-UUID batch file must never be deleted");
 
+        // Legacy %TEMP% sweep removes only hive_agent_<uuid>.bat and leaves agent-<uuid>.bat untouched.
+        let legacy_temp = dir.join("legacy-temp");
+        std::fs::create_dir_all(&legacy_temp).unwrap();
+        let legacy_hive = legacy_temp.join(format!("hive_agent_{}.bat", uuid::Uuid::new_v4()));
+        let other_agent = legacy_temp.join(format!("agent-{}.bat", uuid::Uuid::new_v4()));
+        std::fs::write(&legacy_hive, b"@echo legacy").unwrap();
+        std::fs::write(&other_agent, b"@echo other").unwrap();
+        cleanup_stale_batch_wrappers_in(
+            &[legacy_temp.clone()],
+            future,
+            is_legacy_local_pty_batch_launcher,
+        );
+        assert!(!legacy_hive.exists(), "expired legacy hive_agent_<uuid>.bat should be removed");
+        assert!(other_agent.exists(), "root temp sweep must not touch non-hive_agent files");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_store_dir_applies_private_windows_acl() {
+        use std::os::windows::process::CommandExt;
+        let root = std::env::temp_dir().join(format!("hive-acl-test-{}", uuid::Uuid::new_v4()));
+        let store = root.join("cli-state").join("agent-1");
+        ensure_store_dir(&store).expect("ensure_store_dir should apply private ACL");
+
+        let out = std::process::Command::new("icacls")
+            .arg(&store)
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("icacls should inspect store");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("BUILTIN\\Users"), "ACL must strip inherited Users access: {text}");
+        assert!(!text.contains("Everyone"), "ACL must strip Everyone access: {text}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
