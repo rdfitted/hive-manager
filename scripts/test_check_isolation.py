@@ -324,6 +324,38 @@ class DiskHygieneTests(unittest.TestCase):
                 self.assertNotIn("cid-other", cmd[2:] if cmd[:2] == ["docker", "rm"] else [])
                 self.assertNotIn("act-toolcache", cmd)
 
+    def test_cleanup_run_containers_survives_partial_inspect_failure(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as parent:
+            snapshot = Path(parent) / "local-gate-run99" / "checkout"
+            snapshot.mkdir(parents=True)
+            expected_wd = gate._to_act_container_path(str(snapshot.resolve()))
+            job_name = "act-CI-test-cafebabe"
+            job_mounts = json.dumps([
+                {"Type": "volume", "Name": job_name, "Destination": expected_wd},
+            ])
+            inspect_stdout = f"cid-job\t/{job_name}\t{expected_wd}\thost\t{job_mounts}\n".encode("utf-8")
+
+            calls = []
+            stderr_modes = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                stderr_modes.append(kwargs.get("stderr"))
+                if cmd == ["docker", "ps", "-aq"]:
+                    return type("R", (), {"returncode": 0, "stdout": b"cid-gone\ncid-job\n"})()
+                if cmd[:2] == ["docker", "inspect"]:
+                    return type("R", (), {"returncode": 1, "stdout": inspect_stdout})()
+                return type("R", (), {"returncode": 0, "stdout": b""})()
+
+            with patch.object(gate.shutil, "which", return_value="docker"), \
+                    patch.object(gate.subprocess, "run", side_effect=fake_run):
+                gate._cleanup_run_containers(snapshot)
+
+            self.assertEqual(stderr_modes[:2], [subprocess.DEVNULL, subprocess.DEVNULL])
+            self.assertIn(["docker", "rm", "-f", "-v", "cid-job"], calls)
+            self.assertIn(["docker", "volume", "rm", "-f", job_name], calls)
+
 
 if __name__ == "__main__":
     unittest.main()

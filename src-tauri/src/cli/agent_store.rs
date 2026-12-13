@@ -119,6 +119,27 @@ fn is_codex(command: &str) -> bool {
 const STALE_STORE_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Dedicated subdirectory for Windows agent batch launchers (`agent-<uuid>.bat` /
+/// `hive_agent_<uuid>.bat`), keeping them isolated from shared scratch directories.
+pub fn batch_launcher_root() -> PathBuf {
+    hive_temp_root().join("batch-launchers")
+}
+
+/// Whether `name` matches one of Hive Manager's exact UUID-based Windows batch launchers.
+#[cfg(any(windows, test))]
+fn is_generated_batch_launcher(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".bat") else {
+        return false;
+    };
+    let Some(raw_uuid) = stem
+        .strip_prefix("agent-")
+        .or_else(|| stem.strip_prefix("hive_agent_"))
+    else {
+        return false;
+    };
+    uuid::Uuid::parse_str(raw_uuid).is_ok()
+}
+
 /// Best-effort removal of per-agent stores that have not been touched within the
 /// retention window (#207 fix 6, for the stores this app creates).
 ///
@@ -127,13 +148,20 @@ const STALE_STORE_RETENTION: std::time::Duration =
 /// `~/.codex` would just relocate the growth here. Every failure is skipped silently — a
 /// janitor must never take the app down.
 pub fn cleanup_stale_stores() {
-    if crate::instance::is_isolated() { return; }
-    let root = store_root();
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    if crate::instance::is_isolated() {
+        return;
+    }
+    let now = std::time::SystemTime::now();
+    cleanup_stale_cli_stores_in(&store_root(), now);
+    #[cfg(windows)]
+    cleanup_stale_batch_wrappers_in(&[batch_launcher_root(), hive_temp_root()], now);
+}
+
+fn cleanup_stale_cli_stores_in(root: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
 
-    let now = std::time::SystemTime::now();
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let Ok(metadata) = entry.metadata() else {
@@ -168,19 +196,21 @@ pub fn cleanup_stale_stores() {
             "removed stale per-agent CLI state stores"
         );
     }
+}
 
-    // Best-effort removal of stale Windows agent batch launchers alongside cli-state.
-    let temp_root = hive_temp_root();
-    if let Ok(entries) = std::fs::read_dir(&temp_root) {
+#[cfg(any(windows, test))]
+fn cleanup_stale_batch_wrappers_in(dirs: &[PathBuf], now: std::time::SystemTime) {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         let mut removed_bats = 0usize;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if !(name_str.starts_with("agent-") || name_str.starts_with("hive_agent_"))
-                || !name_str.ends_with(".bat")
-            {
+            if !is_generated_batch_launcher(name_str) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -201,7 +231,7 @@ pub fn cleanup_stale_stores() {
         if removed_bats > 0 {
             tracing::info!(
                 removed_bats,
-                root = %temp_root.display(),
+                root = %dir.display(),
                 "removed stale agent batch wrappers"
             );
         }
@@ -333,5 +363,32 @@ mod tests {
             fallback.clone(),
         );
         assert_eq!(isolated, fallback.join("hive-manager"));
+    }
+
+    #[test]
+    fn batch_launcher_cleanup_matches_only_uuid_names_and_runs_without_cli_state() {
+        let dir = std::env::temp_dir().join(format!("hive-bat-test-{}", uuid::Uuid::new_v4()));
+        let launchers = dir.join("batch-launchers");
+        std::fs::create_dir_all(&launchers).unwrap();
+
+        let generated_a = launchers.join(format!("agent-{}.bat", uuid::Uuid::new_v4()));
+        let generated_b = dir.join(format!("hive_agent_{}.bat", uuid::Uuid::new_v4()));
+        let unrelated = dir.join("agent-setup.bat");
+        std::fs::write(&generated_a, b"@echo a").unwrap();
+        std::fs::write(&generated_b, b"@echo b").unwrap();
+        std::fs::write(&unrelated, b"@echo keep").unwrap();
+
+        // Simulate a future clock past STALE_STORE_RETENTION; cli-state does not exist.
+        let future = std::time::SystemTime::now()
+            + STALE_STORE_RETENTION
+            + std::time::Duration::from_secs(60);
+        cleanup_stale_cli_stores_in(&dir.join("cli-state"), future);
+        cleanup_stale_batch_wrappers_in(&[launchers.clone(), dir.clone()], future);
+
+        assert!(!generated_a.exists(), "expired agent-<uuid>.bat should be removed");
+        assert!(!generated_b.exists(), "expired hive_agent_<uuid>.bat should be removed");
+        assert!(unrelated.exists(), "non-UUID batch file must never be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

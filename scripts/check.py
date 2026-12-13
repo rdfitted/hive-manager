@@ -131,9 +131,13 @@ def run(args, cwd=ROOT):
     reader.start()
     try:
         # Poll with a short timeout so Windows console interrupts wake the main thread promptly
-        # instead of blocking inside an uninterruptible anonymous-pipe read.
-        while proc.poll() is None:
-            reader.join(timeout=0.1)
+        # instead of blocking inside an uninterruptible anonymous-pipe read or busy-spinning on EOF.
+        while True:
+            try:
+                proc.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
         reader.join(timeout=5.0)
     except BaseException:
         _terminate_process_tree(proc)
@@ -200,6 +204,12 @@ def gate_temp_parent():
         parent = (Path(scratch) / 'local-gate').resolve()
         parent.mkdir(parents=True, exist_ok=True)
         return parent
+    if os.name == 'nt':
+        for candidate in (Path(r'D:\agent-scratch'), Path(r'D:\scratch')):
+            if candidate.is_dir():
+                parent = (candidate / 'local-gate').resolve()
+                parent.mkdir(parents=True, exist_ok=True)
+                return parent
     return None
 
 
@@ -231,7 +241,15 @@ def disk_free_bytes(path):
 
 def _float_env(name, default):
     raw = os.environ.get(name, '').strip()
-    return float(raw) if raw else float(default)
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise SystemExit(f'{name} must be a non-negative number of GB, got {raw!r}')
+    if value < 0:
+        raise SystemExit(f'{name} must be a non-negative number of GB, got {raw!r}')
+    return value
 
 
 def _janitor_command():
@@ -350,15 +368,20 @@ def _cleanup_run_containers(snapshot):
     workdirs = _act_container_workdirs(snapshot)
     if not workdirs:
         return
+    docker_opts = dict(process_options(ROOT), stderr=subprocess.DEVNULL)
     try:
         listing = subprocess.run(
             ['docker', 'ps', '-aq'],
-            **process_options(ROOT),
+            **docker_opts,
             timeout=15,
         )
         if listing.returncode != 0:
             return
-        ids = [cid.strip() for cid in (listing.stdout or b'').decode('utf-8', errors='replace').splitlines() if cid.strip()]
+        ids = [
+            cid.strip()
+            for cid in (listing.stdout or b'').decode('utf-8', errors='replace').splitlines()
+            if cid.strip() and not any(ch.isspace() for ch in cid.strip())
+        ]
         if not ids:
             return
         inspected = subprocess.run(
@@ -367,13 +390,16 @@ def _cleanup_run_containers(snapshot):
                 '{{.Id}}\t{{.Name}}\t{{.Config.WorkingDir}}\t{{.HostConfig.NetworkMode}}\t{{json .Mounts}}',
                 *ids,
             ],
-            **process_options(ROOT),
+            **docker_opts,
             timeout=20,
         )
-        if inspected.returncode != 0:
+        # docker inspect exits non-zero if any unrelated container disappeared between ps and inspect,
+        # while still writing valid rows for all surviving containers to stdout.
+        stdout_text = (inspected.stdout or b'').decode('utf-8', errors='replace')
+        if not stdout_text.strip():
             return
         records = []
-        for line in (inspected.stdout or b'').decode('utf-8', errors='replace').splitlines():
+        for line in stdout_text.splitlines():
             parts = line.split('\t', 4)
             if len(parts) != 5:
                 continue
@@ -615,15 +641,41 @@ def replay_with_gate(jobs, temp, logs, sha, snapshot=None):
     print('Running the replay through the hive-guard heavy gate.', flush=True)
     command = [guard, 'gate', 'run', 'heavy', '--', sys.executable, str(Path(__file__).resolve()),
                '--replay-jobs', str(temp), sha]
-    with subprocess.Popen(command, **process_options(ROOT)) as process:
-        _ACTIVE_CHILDREN.add(process)
+    process = subprocess.Popen(command, **process_options(ROOT))
+    _ACTIVE_CHILDREN.add(process)
+
+    def _pump():
+        if process.stdout is None:
+            return
         try:
             while chunk := process.stdout.read1(65536):
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
-            if process.wait():
-                raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
-        finally:
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
+    try:
+        while True:
+            try:
+                rc = process.wait(timeout=0.1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        reader.join(timeout=5.0)
+        if rc:
+            raise RuntimeError(f'Heavy gate replay failed ({process.returncode}); no attestation written.')
+    except BaseException:
+        _terminate_process_tree(process)
+        raise
+    finally:
+        if process.stdout is not None and not reader.is_alive():
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        if process.poll() is not None:
             _ACTIVE_CHILDREN.discard(process)
     return json.loads((temp / 'replay-jobs.json').read_text(encoding='utf-8'))
 
@@ -634,15 +686,31 @@ def replay_worker(temp, sha):
         raise SystemExit('The replay worker requires a held gate.')
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise SystemExit('Invalid replay HEAD.')
-    if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha:
-        raise SystemExit('The checkout changed before replay; no attestation written.')
-    snapshot = temp / 'checkout'
-    if run(['git', '-C', str(snapshot), 'rev-parse', 'HEAD']).decode().strip() != sha:
-        raise SystemExit('The replay snapshot does not match HEAD.')
-    jobs = json.loads((snapshot / 'scripts/local-gate.json').read_text(encoding='utf-8'))['jobs']
-    gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
-    results = replay_jobs(jobs, temp, gitdir / 'local-gate-logs' / sha)
-    (temp / 'replay-jobs.json').write_text(json.dumps(results), encoding='utf-8')
+
+    def _on_worker_signal(signum, _frame):
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, *(s for s in (getattr(signal, 'SIGBREAK', None),) if s is not None)):
+        try:
+            signal.signal(sig, _on_worker_signal)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        if run(['git', 'rev-parse', 'HEAD']).decode().strip() != sha:
+            raise SystemExit('The checkout changed before replay; no attestation written.')
+        snapshot = temp / 'checkout'
+        if run(['git', '-C', str(snapshot), 'rev-parse', 'HEAD']).decode().strip() != sha:
+            raise SystemExit('The replay snapshot does not match HEAD.')
+        jobs = json.loads((snapshot / 'scripts/local-gate.json').read_text(encoding='utf-8'))['jobs']
+        gitdir = Path(run(['git', 'rev-parse', '--absolute-git-dir']).decode().strip())
+        results = replay_jobs(jobs, temp, gitdir / 'local-gate-logs' / sha)
+        (temp / 'replay-jobs.json').write_text(json.dumps(results), encoding='utf-8')
+    except BaseException:
+        _terminate_active_children()
+        raise
 
 
 def main(argv=None):
