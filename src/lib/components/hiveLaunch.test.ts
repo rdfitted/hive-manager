@@ -68,7 +68,7 @@ describe('default Hive launch contract', () => {
       cli: 'claude', model: 'fable', flags: ['--settings', '{"effortLevel":"low"}'], label: 'Master Planner',
     });
     expect(config.workers.map((worker) => [worker.label, worker.cli, worker.model])).toEqual([
-      ['Coding Principal 1', 'antigravity', 'gemini-4-carbon-high'],
+      ['Coding Principal 1', 'antigravity', 'gemini-pro-orchestrator-neon'],
       ['Coding Principal 2', 'codex', 'gpt-6.2-sol'],
       ['Coding Principal 3', 'antigravity', 'gemini-4-neon-high'],
       ['Coding Principal 4', 'codex', 'gpt-6.2-sol'],
@@ -231,7 +231,7 @@ describe('default Hive launch contract', () => {
   it('marks clis.ts defaultRoles as the explicit offline fallback role map', () => {
     expect(OFFLINE_FALLBACK_ROLES).toBe(defaultRoles);
     expect(OFFLINE_FALLBACK_PRINCIPAL_LINEUP).toEqual([
-      { cli: 'antigravity', model: 'gemini-4-carbon-high' },
+      { cli: 'antigravity', model: 'gemini-pro-orchestrator-neon' },
       { cli: 'codex', model: 'gpt-6.2-sol' },
       { cli: 'antigravity', model: 'gemini-4-neon-high' },
       { cli: 'codex', model: 'gpt-6.2-sol' },

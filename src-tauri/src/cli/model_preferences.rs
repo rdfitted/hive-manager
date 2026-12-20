@@ -958,10 +958,10 @@ pub fn builtin_default_lineup() -> Vec<LineupSlot> {
             slot: "P1".to_string(),
             role: "builtin".to_string(),
             cli: "antigravity".to_string(),
-            model: "gemini-4-carbon-high".to_string(),
-            effort: Some("high".to_string()),
+            model: "gemini-pro-orchestrator-neon".to_string(),
+            effort: None,
             flags: Vec::new(),
-            preset_id: Some("agy-gemini-4-carbon-high".to_string()),
+            preset_id: Some("agy-gemini-pro-orchestrator-neon".to_string()),
             orchestrator: None,
         },
         LineupSlot {
@@ -1749,6 +1749,121 @@ mod tests {
         assert_eq!(
             resolved.flags,
             vec!["-c", "model_reasoning_effort=\"high\""]
+        );
+    }
+
+    #[test]
+    fn builtin_default_lineup_prefers_neon_orchestrator_then_neon_high() {
+        let lineup = builtin_default_lineup();
+        assert_eq!(lineup.len(), 4);
+        assert_eq!(lineup[0].slot, "P1");
+        assert_eq!(lineup[0].cli, "antigravity");
+        assert_eq!(lineup[0].model, "gemini-pro-orchestrator-neon");
+        assert_eq!(lineup[0].effort, None);
+        assert!(lineup[0].flags.is_empty());
+        assert_eq!(
+            lineup[0].preset_id.as_deref(),
+            Some("agy-gemini-pro-orchestrator-neon")
+        );
+
+        assert_eq!(lineup[1].slot, "P2");
+        assert_eq!(lineup[1].cli, "codex");
+        assert_eq!(lineup[1].model, "gpt-6.2-sol");
+
+        assert_eq!(lineup[2].slot, "P3");
+        assert_eq!(lineup[2].cli, "antigravity");
+        assert_eq!(lineup[2].model, "gemini-4-neon-high");
+        assert_eq!(lineup[2].effort.as_deref(), Some("high"));
+        assert!(lineup[2].flags.is_empty());
+        assert_eq!(
+            lineup[2].preset_id.as_deref(),
+            Some("agy-gemini-4-neon-high")
+        );
+
+        assert_eq!(lineup[3].slot, "P4");
+        assert_eq!(lineup[3].cli, "codex");
+        assert_eq!(lineup[3].model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn gemini_helium_presets_resolve_directly_and_by_effort_mapping() {
+        let fixture = r#"{
+  "schema_version": 1,
+  "never": ["gemini-helium-high"],
+  "roles": {
+    "principal_design": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-helium-low" },
+        { "cli": "antigravity", "model": "gemini-helium-medium", "effort": "medium" },
+        { "cli": "antigravity", "model": "gemini-helium-xhigh", "effort": "xhigh" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "low" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "medium" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "xhigh" },
+        { "cli": "antigravity", "model": "gemini-helium-high" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "high" },
+        { "cli": "antigravity", "model": "gemini-helium-medium", "effort": "low" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "ultra" },
+        { "cli": "antigravity", "model": "gemini-helium" }
+      ]
+    }
+  }
+}"#;
+        let (_dir, path) = write_fixture(fixture);
+        let snap = resolve_model_preferences_from_path(Some(&path), None);
+        let candidates = &snap.roles["principal_design"].candidates;
+
+        let expected_ok = [
+            (0, "gemini-helium-low", Some("low"), "agy-gemini-helium-low"),
+            (1, "gemini-helium-medium", Some("medium"), "agy-gemini-helium-medium"),
+            (2, "gemini-helium-xhigh", Some("xhigh"), "agy-gemini-helium-xhigh"),
+            (3, "gemini-helium-low", Some("low"), "agy-gemini-helium-low"),
+            (4, "gemini-helium-medium", Some("medium"), "agy-gemini-helium-medium"),
+            (5, "gemini-helium-xhigh", Some("xhigh"), "agy-gemini-helium-xhigh"),
+        ];
+        for (idx, model, effort, preset_id) in expected_ok {
+            assert_eq!(candidates[idx].status, CandidateStatus::Ok, "idx {idx}");
+            assert_eq!(candidates[idx].model, model, "idx {idx}");
+            assert_eq!(candidates[idx].effort.as_deref(), effort, "idx {idx}");
+            assert_eq!(candidates[idx].preset_id.as_deref(), Some(preset_id), "idx {idx}");
+            assert!(candidates[idx].flags.is_empty(), "idx {idx}");
+        }
+
+        assert_eq!(candidates[6].reason, Some(CandidateSkipReason::NeverListed));
+        assert_eq!(candidates[7].reason, Some(CandidateSkipReason::NeverListed));
+        assert_eq!(candidates[8].reason, Some(CandidateSkipReason::EffortUnavailable));
+        assert_eq!(candidates[9].reason, Some(CandidateSkipReason::EffortUnavailable));
+        assert_eq!(candidates[10].reason, Some(CandidateSkipReason::EffortUnavailable));
+
+        // Direct resolution of gemini-helium-high (when not in `never`)
+        let ok_fixture = r#"{
+  "schema_version": 1,
+  "roles": {
+    "principal_design": {
+      "prefer": [
+        { "cli": "antigravity", "model": "gemini-helium-high" },
+        { "cli": "antigravity", "model": "gemini-helium-high", "effort": "high" },
+        { "cli": "antigravity", "model": "gemini-helium", "effort": "high" }
+      ]
+    }
+  }
+}"#;
+        let (_dir2, path2) = write_fixture(ok_fixture);
+        let ok_snap = resolve_model_preferences_from_path(Some(&path2), None);
+        for candidate in &ok_snap.roles["principal_design"].candidates {
+            assert_eq!(candidate.status, CandidateStatus::Ok);
+            assert_eq!(candidate.model, "gemini-helium-high");
+            assert_eq!(candidate.effort.as_deref(), Some("high"));
+            assert_eq!(candidate.preset_id.as_deref(), Some("agy-gemini-helium-high"));
+            assert!(candidate.flags.is_empty());
+        }
+
+        assert_eq!(
+            resolve_effort_for_cli("antigravity", Some("gemini-helium"), "xhigh").unwrap(),
+            ("gemini-helium-xhigh".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            resolve_effort_for_cli("antigravity", None, "high").unwrap(),
+            ("gemini-pro-orchestrator-neon".to_string(), Vec::<String>::new())
         );
     }
 }

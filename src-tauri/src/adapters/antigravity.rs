@@ -3,7 +3,7 @@
 //! Antigravity CLI-specific behavior (verified against `agy 1.5.12`):
 //! - Binary: `agy`
 //! - Auto-approve: `--dangerously-skip-permissions`
-//! - Model flag: `--model`, taking catalogue IDs such as `gemini-4-neon-high`
+//! - Model flag: `--model`, taking catalogue IDs such as `gemini-pro-orchestrator-neon`, `gemini-4-neon-high`, and `gemini-helium-high`
 //!   (`agy models` lists them; the effort level is part of the ID). Print mode
 //!   hard-fails on an unknown model instead of silently falling back.
 //! - Initial interactive prompt: `-i` (alias for `--prompt-interactive`)
@@ -575,7 +575,7 @@ mod tests {
 
         assert_eq!(cmd.binary, "agy");
         assert_eq!(cmd.args[0], "--dangerously-skip-permissions");
-        assert!(cmd.args.windows(2).any(|pair| pair == ["--model", "gemini-4-neon-high"]));
+        assert!(cmd.args.windows(2).any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"]));
         let prompt_at = cmd.args.iter().position(|arg| arg == "-i").unwrap();
         assert_eq!(cmd.args[prompt_at + 1], "Read /project/task.md and execute.");
         assert!(!cmd.args.contains(&"-p".to_string()));

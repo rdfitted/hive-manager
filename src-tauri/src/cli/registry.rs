@@ -172,7 +172,7 @@ impl CliRegistry {
             "claude" => Some("opus"),
             "codex" => Some("gpt-6.2-sol"),
             "cursor" => Some("composer-2.5"),
-            "antigravity" => Some("gemini-4-neon-high"),
+            "antigravity" => Some("gemini-pro-orchestrator-neon"),
             _ => None,
         }
     }
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(CliRegistry::default_model("unknown"), None);
         assert_eq!(
             CliRegistry::default_model("antigravity"),
-            Some("gemini-4-neon-high")
+            Some("gemini-pro-orchestrator-neon")
         );
         // The removed legacy Gemini CLI must not resolve a default model.
         assert_eq!(CliRegistry::default_model("gemini"), None);

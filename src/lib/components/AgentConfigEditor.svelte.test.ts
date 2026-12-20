@@ -18,6 +18,8 @@ const presets = [
   { provider: 'cursor', id: 'composer-2.5', label: 'Composer 2.5 (latest)', model: 'composer-2.5', flags: [] },
   { provider: 'cursor', id: 'gemini-4-argon-high', label: 'Gemini 4 Argon (High)', model: 'gemini-4-argon-high', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-4-neon-high', label: 'Gemini 4 Neon (High)', model: 'gemini-4-neon-high', flags: [] },
+  { provider: 'antigravity', id: 'agy-gemini-helium-high', label: 'Gemini Helium (High)', model: 'gemini-helium-high', flags: [] },
+  { provider: 'antigravity', id: 'agy-gemini-helium-xhigh', label: 'Gemini Helium (XHigh)', model: 'gemini-helium-xhigh', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)', model: 'gemini-4-hydrogen-xhigh', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator (Carbon → Hydrogen)', model: 'gemini-pro-orchestrator', flags: [] },
   { provider: 'antigravity', id: 'agy-gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator (Neon)', model: 'gemini-pro-orchestrator-neon', flags: [] },
@@ -219,6 +221,15 @@ describe('AgentConfigEditor', () => {
       cli: 'antigravity',
       presetId: 'agy-gemini-4-hydrogen-xhigh',
       model: 'gemini-4-hydrogen-xhigh',
+      flags: [],
+    });
+  });
+
+  it('round-trips a Gemini Helium preset from the server catalogue', async () => {
+    await expectServerPresetRoundTrip({
+      cli: 'antigravity',
+      presetId: 'agy-gemini-helium-xhigh',
+      model: 'gemini-helium-xhigh',
       flags: [],
     });
   });
