@@ -22584,7 +22584,7 @@ mod tests {
 
         let default_model = AgentConfig { cli: "antigravity".to_string(), ..AgentConfig::default() };
         let (_, args) = SessionController::build_command(&default_model);
-        assert!(args.windows(2).any(|pair| pair == ["--model", "gemini-4-neon-high"]));
+        assert!(args.windows(2).any(|pair| pair == ["--model", "gemini-pro-orchestrator-neon"]));
 
         let (command, args) = SessionController::build_solo_command(&config, Some("Fix the bug"));
         assert_eq!(command, "agy");

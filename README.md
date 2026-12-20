@@ -113,7 +113,7 @@ Claude Code, Codex, and Antigravity (`agy`) use their installed native executabl
 | [Claude Code](https://claude.ai/claude-code) | Action-Prone | Anthropic's official CLI. Supports native delegation; Opus is the recommended Queen model. |
 | [Codex](https://github.com/openai/codex) | Explicit-Polling | OpenAI's CLI. Supports native delegation; `gpt-6.2-sol` is the recommended coding-principal model and `gpt-6.3-astra` the frontier model; `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna` (fast), and GPT-5.6 presets remain selectable. Hive task activation uses a durable polling loop. |
 | [Cursor](https://cursor.sh) | Interactive | Runs via WSL on Windows only (unavailable on macOS). Uses global model setting. |
-| [Antigravity](https://antigravity.google) | Action-Prone | Google's `agy` CLI. Takes the model through `--model` with the effort in the ID: `gemini-4-neon-high` is the default, with Gemini 4 Neon/Hydrogen (low to xhigh), Carbon/Argon (low to high), and Gemini 3.8 Flash presets. Run `agy models` to see what your sign-in offers. |
+| [Antigravity](https://antigravity.google) | Action-Prone | Google's `agy` CLI. Takes the model through `--model`: `gemini-pro-orchestrator-neon` (orchestrator preset, no configurable effort) is the default; effort-selectable presets encode the effort in the ID — Gemini Helium (low to xhigh), Gemini 4 Neon/Hydrogen (low to xhigh), Carbon/Argon (low to high), and Gemini 3.8 Flash — plus the Gemini Pro Orchestrator presets. Run `agy models` to see what your sign-in offers. |
 
 **Behavior profiles** guide CLI-specific prompt hardening. Capability cards separately report adapter-declared harness support; delegation policy records operator permission.
 

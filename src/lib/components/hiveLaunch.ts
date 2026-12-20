@@ -150,7 +150,7 @@ function claudeEffortFlags(effort: 'low' | 'medium' | 'high' | 'max'): string[] 
  * before that endpoint responds or when it is unreachable.
  */
 export const OFFLINE_FALLBACK_PRINCIPAL_LINEUP: ReadonlyArray<Pick<AgentConfig, 'cli' | 'model'>> = [
-  { cli: 'antigravity', model: 'gemini-4-carbon-high' },
+  { cli: 'antigravity', model: 'gemini-pro-orchestrator-neon' },
   { cli: defaultRoles.principal.cli, model: defaultRoles.principal.model },
   { cli: 'antigravity', model: 'gemini-4-neon-high' },
   { cli: defaultRoles.principal.cli, model: defaultRoles.principal.model },

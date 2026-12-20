@@ -1070,6 +1070,34 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
     ),
     preset!(
         "antigravity",
+        "agy-gemini-helium-low",
+        "Gemini Helium (Low)",
+        "gemini-helium-low",
+        0
+    ),
+    preset!(
+        "antigravity",
+        "agy-gemini-helium-medium",
+        "Gemini Helium (Medium)",
+        "gemini-helium-medium",
+        1
+    ),
+    preset!(
+        "antigravity",
+        "agy-gemini-helium-high",
+        "Gemini Helium (High)",
+        "gemini-helium-high",
+        2
+    ),
+    preset!(
+        "antigravity",
+        "agy-gemini-helium-xhigh",
+        "Gemini Helium (XHigh)",
+        "gemini-helium-xhigh",
+        3
+    ),
+    preset!(
+        "antigravity",
         "agy-gemini-4-hydrogen-low",
         "Gemini 4 Hydrogen (Low)",
         "gemini-4-hydrogen-low",
@@ -1798,16 +1826,20 @@ mod tests {
             assert_eq!(expansion.resolved.flags, preset.flags.to_vec());
         }
 
-        assert_eq!(preset_catalogue().len(), 122);
+        assert_eq!(preset_catalogue().len(), 126);
         assert_eq!(
             provider_counts,
             std::collections::BTreeMap::from([
-                ("antigravity", 20),
+                ("antigravity", 24),
                 ("claude", 22),
                 ("codex", 75),
                 ("cursor", 5),
             ])
         );
+        assert!(ids.contains("agy-gemini-helium-low"));
+        assert!(ids.contains("agy-gemini-helium-medium"));
+        assert!(ids.contains("agy-gemini-helium-high"));
+        assert!(ids.contains("agy-gemini-helium-xhigh"));
         assert!(ids.contains("agy-gemini-pro-orchestrator"));
         assert!(ids.contains("agy-gemini-pro-orchestrator-neon"));
         assert!(ids.contains("agy-gemini-pro-orchestrator-argon"));
@@ -1895,9 +1927,19 @@ mod tests {
                 assert_eq!(expansion.cost_rank as usize, rank, "{id}");
             }
         }
+        for (rank, effort) in ["low", "medium", "high", "xhigh"].iter().enumerate() {
+            let id = format!("agy-gemini-helium-{effort}");
+            let model = format!("gemini-helium-{effort}");
+            let expansion = expand_preset("antigravity", &id).unwrap();
+            assert_eq!(expansion.resolved.model, model, "{id}");
+            assert!(expansion.resolved.flags.is_empty(), "{id}");
+            assert_eq!(expansion.cost_rank as usize, rank, "{id}");
+        }
         assert!(expand_preset("antigravity", "agy-gemini-3.8-flash-high").is_some());
         assert!(expand_preset("cursor", "agy-gemini-4-neon-high").is_none());
+        assert!(expand_preset("cursor", "agy-gemini-helium-high").is_none());
         assert!(expand_preset("antigravity", "gemini-4-argon-high").is_none());
+        assert!(expand_preset("antigravity", "gemini-helium-high").is_none());
     }
 
     #[test]

@@ -1126,7 +1126,7 @@ impl SessionStorage {
             command: "agy".to_string(),
             auto_approve_flag: Some("--dangerously-skip-permissions".to_string()),
             model_flag: Some("--model".to_string()),
-            default_model: "gemini-4-neon-high".to_string(),
+            default_model: "gemini-pro-orchestrator-neon".to_string(),
             env: None,
         }
     }
@@ -2645,7 +2645,7 @@ mod tests {
         storage.save_config(&config).unwrap();
         let loaded = storage.load_config().unwrap();
         assert_eq!(loaded.clis["antigravity"].model_flag.as_deref(), Some("--model"));
-        assert_eq!(loaded.clis["antigravity"].default_model, "gemini-4-neon-high");
+        assert_eq!(loaded.clis["antigravity"].default_model, "gemini-pro-orchestrator-neon");
 
         // A pre-removal entry with the operator's own executable, approval
         // flag and environment keeps them; only the model fields are filled in.
@@ -2666,7 +2666,7 @@ mod tests {
         assert_eq!(entry.auto_approve_flag, None);
         assert_eq!(entry.env.as_ref().unwrap()["AGY_PROFILE"], "work");
         assert_eq!(entry.model_flag.as_deref(), Some("--model"));
-        assert_eq!(entry.default_model, "gemini-4-neon-high");
+        assert_eq!(entry.default_model, "gemini-pro-orchestrator-neon");
 
         // An operator's current-shape override is kept.
         config.clis.get_mut("antigravity").unwrap().model_flag = Some("--model".to_string());

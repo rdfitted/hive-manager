@@ -104,11 +104,12 @@ describe('ModelPreferenceSummary', () => {
     const slots = within(view.getByRole('list', { name: 'Resolved default principal lineup' }))
       .getAllByRole('listitem');
     expect(slots.map((item) => item.textContent)).toEqual([
-      expect.stringContaining('gemini-4-carbon-high'),
+      expect.stringContaining('gemini-pro-orchestrator-neon'),
       expect.stringContaining('gpt-6.2-sol'),
       expect.stringContaining('gemini-4-neon-high'),
       expect.stringContaining('gpt-6.2-sol'),
     ]);
+    expect(slots[0].textContent).toContain('plans, then executes');
     expect(view.queryByRole('alert')).toBeNull();
   });
 
@@ -177,14 +178,14 @@ const explicitTemplate = {
   name: 'Authored principal',
   cells: [
     ...queenOnlyTemplate.cells,
-    { role: 'principal', cli: 'antigravity', model: 'gemini-4-carbon-high', prompt_template: '' },
+    { role: 'principal', cli: 'antigravity', model: 'gemini-pro-orchestrator-neon', prompt_template: '' },
   ],
 };
-const carbonPreset = {
+const orchestratorNeonPreset = {
   provider: 'antigravity',
-  id: 'agy-gemini-4-carbon-high',
-  label: 'Gemini 4 Carbon (High)',
-  model: 'gemini-4-carbon-high',
+  id: 'agy-gemini-pro-orchestrator-neon',
+  label: 'Gemini Pro Orchestrator (Neon)',
+  model: 'gemini-pro-orchestrator-neon',
   flags: [],
 };
 
@@ -199,7 +200,7 @@ function renderDeferredLaunch(...requests: Promise<Response>[]) {
       return jsonResponse({ templates: [queenOnlyTemplate, explicitTemplate], role_packs: [] });
     }
     if (url.includes('/api/preset-catalogue')) {
-      return jsonResponse({ presets: [carbonPreset] });
+      return jsonResponse({ presets: [orchestratorNeonPreset] });
     }
     return jsonResponse({ clis: [], presets: [] });
   });
@@ -261,7 +262,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     expect(view.getByText(/Model preferences are unavailable/).textContent).toContain('Open Settings');
     await fireEvent.click(view.getByRole('button', { name: 'Launch' }));
     expect(view.launchHive).toHaveBeenCalledOnce();
-    expect(view.launchedTuples()?.[0]).toEqual({ cli: 'antigravity', model: 'gemini-4-carbon-high', flags: [] });
+    expect(view.launchedTuples()?.[0]).toEqual({ cli: 'antigravity', model: 'gemini-pro-orchestrator-neon', flags: [] });
   });
 
   it.each(['before', 'after'])('hydrates a queen-only preset chosen %s the response', async (timing) => {
@@ -283,7 +284,7 @@ describe('LaunchDialog preference request and generated rows', () => {
     const launch = view.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
     expect(launch.disabled).toBe(false);
     await fireEvent.click(launch);
-    const authored = [{ cli: 'antigravity', model: 'gemini-4-carbon-high', flags: [] }];
+    const authored = [{ cli: 'antigravity', model: 'gemini-pro-orchestrator-neon', flags: [] }];
     expect(view.launchedTuples()).toEqual(authored);
 
     request.resolve(jsonResponse(modelPreferencesContractFixture));
@@ -334,7 +335,7 @@ describe('LaunchDialog preference request and generated rows', () => {
 
   it.each([
     { choice: 'CLI', tuple: { cli: 'codex', model: 'gpt-6.2-sol', flags: ['-c', 'model_reasoning_effort="medium"'] } },
-    { choice: 'matching model preset', tuple: { cli: 'antigravity', model: carbonPreset.model, flags: carbonPreset.flags } },
+    { choice: 'matching model preset', tuple: { cli: 'antigravity', model: orchestratorNeonPreset.model, flags: orchestratorNeonPreset.flags } },
   ])('allows pending launch after an explicit $choice selection', async ({ choice, tuple }) => {
     const request = deferredResponse();
     const view = renderDeferredLaunch(request.promise);
@@ -347,10 +348,10 @@ describe('LaunchDialog preference request and generated rows', () => {
       await fireEvent.change(cli, { target: { value: tuple.cli } });
     } else {
       const preset = view.getByLabelText('Model & Effort', { selector: '#launch-principal-0-preset' }) as HTMLSelectElement;
-      await waitFor(() => expect(preset.value).toBe(carbonPreset.id));
+      await waitFor(() => expect(preset.value).toBe(orchestratorNeonPreset.id));
       await fireEvent.change(preset, { target: { value: 'custom' } });
       expect([launch.disabled, smoke.disabled]).toEqual([true, true]);
-      await fireEvent.change(preset, { target: { value: carbonPreset.id } });
+      await fireEvent.change(preset, { target: { value: orchestratorNeonPreset.id } });
     }
     expect([launch.disabled, smoke.disabled]).toEqual([false, false]);
     await fireEvent.click(launch);
@@ -468,7 +469,7 @@ describe('LaunchDialog model preferences integration', () => {
       w.model,
       w.flags,
     ])).toEqual([
-      ['Coding Principal 1', 'antigravity', 'gemini-4-carbon-high', []],
+      ['Coding Principal 1', 'antigravity', 'gemini-pro-orchestrator-neon', []],
       ['Coding Principal 2', 'codex', 'gpt-6.2-sol', []],
       ['Coding Principal 3', 'antigravity', 'gemini-4-neon-high', []],
       ['Coding Principal 4', 'codex', 'gpt-6.2-sol', []],

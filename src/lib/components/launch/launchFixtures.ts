@@ -32,9 +32,9 @@ export const legacyQueen = { cli: 'claude', model: 'opus', flags: ['--settings',
 // A template names its Queen without effort flags, and its planner follows that Queen.
 export const templateQueen = { cli: 'claude', model: 'opus', flags: [], label: 'Queen' };
 export const defaultPlanner = { cli: 'claude', model: 'fable', flags: ['--settings', '{"effortLevel":"low"}'], label: 'Master Planner' };
-// Offline fallback worker lineup by slot when /api/model-preferences is unavailable or builtin: Carbon, Sol, Neon, Sol.
+// Offline fallback worker lineup by slot when /api/model-preferences is unavailable or builtin: Orchestrator (Neon), Sol, Neon, Sol.
 export const defaultLineup = [
-  { cli: 'antigravity', model: 'gemini-4-carbon-high' },
+  { cli: 'antigravity', model: 'gemini-pro-orchestrator-neon' },
   { cli: 'codex', model: 'gpt-6.2-sol' },
   { cli: 'antigravity', model: 'gemini-4-neon-high' },
   { cli: 'codex', model: 'gpt-6.2-sol' },
@@ -233,7 +233,7 @@ export const modelPreferencesBuiltinMissingFixture: ModelPreferencesResponse = {
   snapshotAt: null,
   roles: {},
   defaultLineup: [
-    { slot: 'P1', role: 'builtin', cli: 'antigravity', model: 'gemini-4-carbon-high', effort: null, flags: [], presetId: 'agy-gemini-4-carbon-high', orchestrator: null },
+    { slot: 'P1', role: 'builtin', cli: 'antigravity', model: 'gemini-pro-orchestrator-neon', effort: null, flags: [], presetId: 'agy-gemini-pro-orchestrator-neon', orchestrator: null },
     { slot: 'P2', role: 'builtin', cli: 'codex', model: 'gpt-6.2-sol', effort: null, flags: [], presetId: 'codex-gpt-6-2-sol', orchestrator: null },
     { slot: 'P3', role: 'builtin', cli: 'antigravity', model: 'gemini-4-neon-high', effort: null, flags: [], presetId: 'agy-gemini-4-neon-high', orchestrator: null },
     { slot: 'P4', role: 'builtin', cli: 'codex', model: 'gpt-6.2-sol', effort: null, flags: [], presetId: 'codex-gpt-6-2-sol', orchestrator: null },
