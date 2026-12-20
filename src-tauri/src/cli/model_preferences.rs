@@ -698,6 +698,8 @@ fn match_antigravity_preset(
     ))
 }
 
+const DEFAULT_ANTIGRAVITY_EFFORT_FAMILY: &str = "gemini-4-neon";
+
 /// Map an explicit CLI/model/effort request (without a preset id) to its
 /// catalogued provider-native model and flags.
 pub(crate) fn resolve_effort_for_cli(
@@ -710,7 +712,18 @@ pub(crate) fn resolve_effort_for_cli(
     if effort.is_empty() {
         return Err("Effort must not be empty.".to_string());
     }
-    let raw_model = model.map(str::trim).filter(|v| !v.is_empty()).or_else(|| CliRegistry::default_model(cli))
+    let raw_model = model
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            CliRegistry::default_model(cli).map(|default| {
+                if cli == "antigravity" && is_antigravity_orchestrator(default) {
+                    DEFAULT_ANTIGRAVITY_EFFORT_FAMILY
+                } else {
+                    default
+                }
+            })
+        })
         .ok_or_else(|| format!("CLI '{cli}' requires a model to map effort '{effort}'."))?;
     let normalized = CliRegistry::normalize_model(cli, raw_model);
     let preset = match cli {
@@ -1863,7 +1876,26 @@ mod tests {
         );
         assert_eq!(
             resolve_effort_for_cli("antigravity", None, "high").unwrap(),
-            ("gemini-pro-orchestrator-neon".to_string(), Vec::<String>::new())
+            ("gemini-4-neon-high".to_string(), Vec::<String>::new())
         );
+        assert_eq!(
+            resolve_effort_for_cli("antigravity", None, "low").unwrap(),
+            ("gemini-4-neon-low".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            resolve_effort_for_cli("antigravity", None, "xhigh").unwrap(),
+            ("gemini-4-neon-xhigh".to_string(), Vec::<String>::new())
+        );
+        assert!(resolve_effort_for_cli("antigravity", None, "ultra").is_err());
+        assert_eq!(
+            resolve_effort_for_cli("antigravity", Some("gemini-pro-orchestrator-neon"), "high")
+                .unwrap(),
+            (
+                "gemini-pro-orchestrator-neon".to_string(),
+                Vec::<String>::new()
+            )
+        );
+        assert!(resolve_effort_for_cli("antigravity", Some("gemini-pro-orchestrator-neon"), "low")
+            .is_err());
     }
 }

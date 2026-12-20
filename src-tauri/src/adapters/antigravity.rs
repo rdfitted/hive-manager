@@ -3,8 +3,10 @@
 //! Antigravity CLI-specific behavior (verified against `agy 1.5.12`):
 //! - Binary: `agy`
 //! - Auto-approve: `--dangerously-skip-permissions`
-//! - Model flag: `--model`, taking catalogue IDs such as `gemini-pro-orchestrator-neon`, `gemini-4-neon-high`, and `gemini-helium-high`
-//!   (`agy models` lists them; the effort level is part of the ID). Print mode
+//! - Model flag: `--model`, taking catalogue IDs such as `gemini-pro-orchestrator-neon`
+//!   (orchestrator preset, no configurable effort) or effort-selectable presets that
+//!   encode the effort level in the ID (`gemini-4-neon-high`, `gemini-helium-high`, etc.;
+//!   `agy models` lists them). Print mode
 //!   hard-fails on an unknown model instead of silently falling back.
 //! - Initial interactive prompt: `-i` (alias for `--prompt-interactive`)
 //! - Non-interactive single-shot: `-p` (alias for `--print`). agy 1.5.18+
