@@ -274,6 +274,24 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
     ),
     preset!(
         "claude",
+        "claude-opus-5-6-high",
+        "Opus 5.6 (High effort)",
+        "claude-opus-5-6",
+        2,
+        "--settings",
+        "{\"effortLevel\":\"high\"}"
+    ),
+    preset!(
+        "claude",
+        "claude-opus-5-6-low",
+        "Opus 5.6 (Low effort)",
+        "claude-opus-5-6",
+        2,
+        "--settings",
+        "{\"effortLevel\":\"low\"}"
+    ),
+    preset!(
+        "claude",
         "claude-opus-5-5-high",
         "Opus 5.5 (High effort)",
         "claude-opus-5-5",
@@ -314,6 +332,13 @@ const PRESET_CATALOGUE: &[PresetDefinition] = &[
         "Opus 4.5",
         "claude-opus-4-5",
         2
+    ),
+    preset!(
+        "claude",
+        "claude-sonnet-5-6",
+        "Sonnet 5.6",
+        "claude-sonnet-5-6",
+        1
     ),
     preset!(
         "claude",
@@ -1608,7 +1633,7 @@ mod tests {
                 "claude-haiku-5-5",
                 Vec::<&str>::new(),
             ),
-            ("claude", TaskTier::Medium, "claude-sonnet-5-5", vec![]),
+            ("claude", TaskTier::Medium, "claude-sonnet-5-6", vec![]),
             (
                 "claude",
                 TaskTier::High,
@@ -1826,12 +1851,12 @@ mod tests {
             assert_eq!(expansion.resolved.flags, preset.flags.to_vec());
         }
 
-        assert_eq!(preset_catalogue().len(), 126);
+        assert_eq!(preset_catalogue().len(), 129);
         assert_eq!(
             provider_counts,
             std::collections::BTreeMap::from([
                 ("antigravity", 24),
-                ("claude", 22),
+                ("claude", 25),
                 ("codex", 75),
                 ("cursor", 5),
             ])
@@ -1847,6 +1872,9 @@ mod tests {
         assert!(ids.contains("codex-gpt-5-4-xhigh"));
         assert!(ids.contains("codex-gpt-5-3-xhigh"));
         assert!(ids.contains("claude-fable-5-2-max"));
+        assert!(ids.contains("claude-opus-5-6-high"));
+        assert!(ids.contains("claude-opus-5-6-low"));
+        assert!(ids.contains("claude-sonnet-5-6"));
         assert!(!ids.contains("codex-gpt-6-luna-ultra"));
         assert!(!ids.contains("codex-gpt-6-terra"));
         let codex_ids: Vec<_> = preset_catalogue()
