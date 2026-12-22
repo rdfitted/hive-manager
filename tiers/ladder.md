@@ -3,7 +3,7 @@
   "tier_ladder": {
     "claude": {
       "low": "claude-haiku-5-5",
-      "medium": "claude-sonnet-5-5",
+      "medium": "claude-sonnet-5-6",
       "high": "opus-high",
       "critical": "fable-high"
     },

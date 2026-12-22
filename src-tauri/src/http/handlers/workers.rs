@@ -3436,7 +3436,7 @@ mod tests {
             )
         };
 
-        // Fallback Medium tier on Claude resolves to claude-sonnet-5-5, which has no `high`
+        // Fallback Medium tier on Claude resolves to claude-sonnet-5-6, which has no `high`
         // effort preset. Must reject clearly under Claude without leaking Codex model/flags.
         let unsupported = post(json!({
             "role_type": "backend",
@@ -3446,7 +3446,7 @@ mod tests {
         .expect_err("Claude sonnet has no high effort preset and must reject");
         assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
         assert!(
-            unsupported.message.contains("claude-sonnet-5-5"),
+            unsupported.message.contains("claude-sonnet-5-6"),
             "{}",
             unsupported.message
         );
