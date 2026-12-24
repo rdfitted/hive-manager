@@ -34,6 +34,10 @@
       "workflow": ".github/workflows/smoke.yml",
       "job": "smoke",
       "reason": "installs dependencies and builds the frontend; run scripts/smoke.py on the host for local evidence"
+    },
+    {
+      "workflow": ".github/workflows/repo-scan.yml",
+      "reason": "report-only repo scan; installs Linux scanners and reads the PR event"
     }
   ]
 }

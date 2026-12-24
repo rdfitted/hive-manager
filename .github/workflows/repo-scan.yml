@@ -1,0 +1,63 @@
+# Light checks for leaked secrets, risky Python and risky workflow files.
+# Report mode: findings show in the job summary and never fail the run.
+# Vulnerable packages are covered by Dependabot alerts (a repo setting).
+name: Repo scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '23 9 3 * *' # monthly, whole repo and history
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-scan:
+    name: Repo scan
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Pick the scanner copy
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        # A PR is checked with the base branch's copy of the three files below. It can still edit this workflow
+        # and skip the scan, so this is a report for reviewers. Don't make it a required check as it stands.
+        # The first PR that adds the scanner has only its own copy.
+        run: |
+          set -euo pipefail
+          from=HEAD
+          if [ -n "$BASE_REF" ]; then
+            base=$(git rev-parse --verify "refs/remotes/origin/$BASE_REF^{commit}")
+            echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+            if git cat-file -e "$base:.github/repo-scan/install.sh"; then from=$base; fi
+          fi
+          mkdir "$RUNNER_TEMP/repo-scan"
+          for file in scan.py install.sh bandit-requirements.txt; do
+            git show "$from:.github/repo-scan/$file" > "$RUNNER_TEMP/repo-scan/$file"
+          done
+      - name: Check if the repo is private
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Monthly runs may not carry this in the event. If unknown, the report hides locations.
+        run: if private=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private); then echo "REPO_PRIVATE=$private" >> "$GITHUB_ENV"; fi
+      - name: Install pinned, checksum-verified scanners
+        run: bash "$RUNNER_TEMP/repo-scan/install.sh"
+      - name: Scan
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python "$RUNNER_TEMP/repo-scan/scan.py"
