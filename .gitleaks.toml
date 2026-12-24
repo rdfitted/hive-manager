@@ -1,0 +1,17 @@
+# Known false alarms, checked by hand. Match the exact text in the exact files, never a whole file, rule or commit.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up values in tests and CI config"
+condition = "AND"
+paths = ['''^(b/)?src-tauri/src/guard/adversarial_tests\.rs$''']
+regexTarget = "secret"
+regexes = ['''^secret123$''']
+
+[[allowlists]]
+description = "Made-up values in tests and CI config"
+condition = "AND"
+paths = ['''^(b/)?src-tauri/src/review/action_monitor/tests\.rs$''']
+regexTarget = "secret"
+regexes = ['''^sk-live-secret-key-abcdef123456$''']

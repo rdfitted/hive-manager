@@ -146,6 +146,7 @@ in #535) was not done.
 - .github/workflows/render-check.yml / all: active workflow collision; left untouched
 - .github/workflows/rust-tests.yml / cargo-test: credentials, hosted event policy, original conditional, or OS-specific runner
 - .github/workflows/release.yml / all: release/deploy/manual or unmodified hosted workflow
+- .github/workflows/repo-scan.yml / all: report-only repo scan; installs Linux scanners and reads the PR event
 - .github/workflows/smoke.yml / smoke: installs dependencies and builds the frontend; run scripts/smoke.py on the host for local evidence
 
 ## Promotion gate smoke
