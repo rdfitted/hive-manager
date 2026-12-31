@@ -579,7 +579,7 @@ Run focused `cargo test` filters for changed modules first. Use `cargo check --t
 1. Launch single Hive
 2. Launch Fusion with 2 candidate Hives + Resolver
 3. Launch Solo without creating a managed-principal topology
-4. Confirm Disabled blocks native delegation even on Claude/Codex
+4. Confirm Disabled removes native delegation from the seat's prompt on Claude/Codex (prompt guidance only; harness enforcement is tracked in #546)
 5. Confirm Auto permits known-supported harnesses and leaves unknown harnesses off
 6. Confirm Encouraged authorizes unknown support without relabeling it Supported
 7. Stop one failed Fusion candidate while others continue
@@ -606,7 +606,7 @@ Run focused `cargo test` filters for changed modules first. Use `cargo check --t
 | Resolver with weak inputs | Define artifact contract before building comparison UX |
 | Runtime abstraction too generic too early | Design cleanly, implement only local runtimes for now |
 | Capability mistaken for permission | Persist facts and operator policy separately; cover the full resolver matrix |
-| Native child scope expansion | Inherit the Assignment Contract, carry child/depth values as prompt guidance, and rely on the native harness for hard enforcement |
+| Native child scope expansion | Inherit the Assignment Contract, carry child/depth values as prompt guidance; Hive Manager sets no harness-level cap, so only the harness's own default limits apply (measured in #545, per-seat enforcement in #546) |
 | Swarm compatibility clutter | Keep programmatic backward compatibility; exclude it from the primary launch flow |
 
 ---
