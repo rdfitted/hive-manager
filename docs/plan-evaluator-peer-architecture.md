@@ -320,7 +320,7 @@ Mitigations:
 1. Max QA iterations per milestone (default: 3) — after 3 fails, escalate to human
 2. Evaluator must provide ACTIONABLE feedback (not just "fail") — specific criteria + what to fix
 3. Human override: dashboard button to force-approve a milestone
-4. Evaluator can't raise the bar between iterations — grades against the SAME contract
+4. Evaluator should not raise the bar between iterations: it grades against the SAME contract. This is policy only; nothing enforces it until #296 re-grades a criterion only when its evidence changes
 
 ---
 
